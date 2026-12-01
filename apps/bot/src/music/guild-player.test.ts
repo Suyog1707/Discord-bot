@@ -196,6 +196,8 @@ interface HarnessOptions {
   readonly autoplay?: AutoplayRequest;
   readonly announce?: boolean;
   readonly stayConnected?: boolean;
+  readonly onTrackStarted?: (guildId: string, track: QueuedTrack) => void;
+  readonly onEvent?: (type: string, snapshot: unknown) => void;
 }
 
 interface Harness {
@@ -245,6 +247,8 @@ function harness(options: HarnessOptions = {}): Harness {
     autoplayTargetQueueSize: options.targetQueueSize ?? 4,
     onSelfDestruct: selfDestruct,
     onAutoplayRequest: autoplay,
+    ...(options.onTrackStarted === undefined ? {} : { onTrackStarted: options.onTrackStarted }),
+    ...(options.onEvent === undefined ? {} : { onEvent: options.onEvent }),
   });
 
   player.startQuietly = () => {
@@ -2151,5 +2155,133 @@ describe('GuildPlayer history for plays that never started', () => {
 
     // t2 started a moment ago; the stale 30 s must not be credited to it.
     expect(playedMsOf(h, ids(h).indexOf('t2'))).toBeLessThan(5_000);
+  });
+});
+
+describe('GuildPlayer ignores a start that is not the current play', () => {
+  const recorded = (h: Harness): unknown[][] => h.store.recordHistory.mock.calls as unknown[][];
+  const ids = (h: Harness): unknown[] =>
+    recorded(h).map((call) => (call[2] as { identifier: string }).identifier);
+  const ignoredStart = (): boolean =>
+    info.mock.calls.some(
+      (call) => (call[0] as { event?: string } | undefined)?.event === 'TRACK_START_IGNORED',
+    );
+  const startLogs = (): number =>
+    info.mock.calls.filter(
+      (call) => (call[0] as { event?: string } | undefined)?.event === 'TRACK_START',
+    ).length;
+
+  it('a late start from a replaced play does not mark the new play started', async () => {
+    info.mockClear();
+    const started = vi.fn<(id: string) => void>();
+    const events: string[] = [];
+    const h = harness({
+      announce: true,
+      onTrackStarted: (_guildId, t) => {
+        started(t.identifier);
+      },
+      onEvent: (type) => events.push(type),
+    });
+    await h.gp.enqueue([track('t1', 'One'), track('t2', 'Two'), track('t3', 'Three')]);
+    h.player.emit('start', { track: lastPlayed(h.player) });
+    await h.gp.jumpTo(1);
+    const lateB = lastPlayed(h.player);
+    await h.gp.jumpTo(2);
+    await settle();
+    started.mockClear();
+    events.length = 0;
+    h.fetchChannel.mockClear();
+    const logsBefore = startLogs();
+    // Only the timers the announcement waits on; `settle` needs real setImmediate.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const waiter = h.gp.whenTrackStarts(60_000);
+    let resolved = false;
+    void waiter.then(() => {
+      resolved = true;
+    });
+
+    h.player.emit('start', { track: lateB });
+    await settle();
+    // Past the announcement's link wait, so a (wrong) announcement would have gone out.
+    await vi.advanceTimersByTimeAsync(3_000);
+    vi.useRealTimers();
+
+    expect(ignoredStart()).toBe(true);
+    expect(started).not.toHaveBeenCalled();
+    expect(events).not.toContain('TRACK_START');
+    expect(startLogs()).toBe(logsBefore);
+    expect(h.fetchChannel).not.toHaveBeenCalled();
+    expect(resolved).toBe(false);
+
+    // C never produced audio, so destroying records nothing for it.
+    await h.gp.destroy();
+    expect(ids(h)).toEqual(['t1']);
+  });
+
+  it("then the current play's own start works normally", async () => {
+    const started = vi.fn<(id: string) => void>();
+    const h = harness({
+      onTrackStarted: (_guildId, t) => {
+        started(t.identifier);
+      },
+    });
+    await h.gp.enqueue([track('t1', 'One'), track('t2', 'Two'), track('t3', 'Three')]);
+    h.player.emit('start', { track: lastPlayed(h.player) });
+    await h.gp.jumpTo(1);
+    const lateB = lastPlayed(h.player);
+    await h.gp.jumpTo(2);
+    started.mockClear();
+    const waiter = h.gp.whenTrackStarts(60_000);
+    h.player.emit('start', { track: lateB });
+    h.player.emit('start', { track: lastPlayed(h.player) });
+    await settle();
+
+    expect(await waiter).toBeGreaterThan(0);
+    expect(started).toHaveBeenCalledTimes(1);
+    expect(started).toHaveBeenCalledWith('t3');
+    await h.gp.destroy();
+    expect(ids(h)).toEqual(['t1', 't3']);
+  });
+
+  it('a start carrying the current token behaves as before', async () => {
+    const started = vi.fn<(id: string) => void>();
+    const h = harness({
+      onTrackStarted: (_guildId, t) => {
+        started(t.identifier);
+      },
+    });
+    await h.gp.enqueue([track('t1', 'One')]);
+    h.player.emit('start', { track: lastPlayed(h.player) });
+    await settle();
+
+    expect(started).toHaveBeenCalledWith('t1');
+    expect(h.gp.isPlaying).toBe(true);
+    await h.gp.destroy();
+    expect(ids(h)).toEqual(['t1']);
+  });
+
+  it('without a play token, a mismatched identifier is ignored and a matching one accepted', async () => {
+    info.mockClear();
+    const started = vi.fn<(id: string) => void>();
+    const h = harness({
+      onTrackStarted: (_guildId, t) => {
+        started(t.identifier);
+      },
+    });
+    await h.gp.enqueue([track('t1', 'One'), track('t2', 'Two')]);
+    h.player.emit('start', { track: { encoded: 'x', info: { identifier: 't1' } } });
+    await settle();
+    await h.gp.jumpTo(1);
+    started.mockClear();
+
+    h.player.emit('start', { track: { encoded: 'x', info: { identifier: 't1' } } });
+    await settle();
+    expect(ignoredStart()).toBe(true);
+    expect(started).not.toHaveBeenCalled();
+
+    h.player.emit('start', { track: { encoded: 'y', info: { identifier: 't2' } } });
+    await settle();
+    expect(started).toHaveBeenCalledWith('t2');
+    await h.gp.destroy();
   });
 });

@@ -1117,7 +1117,48 @@ export class GuildPlayer {
       // only a play that has started can own it.
       if (this.#trackStartedAt > 0) this.#positionTrusted = true;
     });
-    this.#player.on('start', () => {
+    this.#player.on('start', (event?: { readonly track?: unknown }) => {
+      // Only the play that is current can start. A late `start` from a play
+      // that was already replaced (a fast double /jump) must not mark the new
+      // play as started: that would credit it to history and resolve the
+      // first-frame waiters for audio that has not begun. Correlated like
+      // `#handleTrackEnd`: the echoed play token when the node sends it,
+      // otherwise the identifier. An event with no track at all carries
+      // nothing to compare and is taken as current.
+      const startedPlay = playTokenOf(event?.track);
+      const startedId = (
+        event?.track as { readonly info?: { readonly identifier?: string } } | undefined
+      )?.info?.identifier;
+      if (startedPlay === undefined && event?.track !== undefined && !this.#warnedNoPlayToken) {
+        this.#warnedNoPlayToken = true;
+        this.#logger.warn(
+          { event: 'PLAY_TOKEN_MISSING', reason: 'start' },
+          'Lavalink did not echo the play token; correlating track events on identifier instead',
+        );
+      }
+      const currentId = this.queue.current?.identifier;
+      const staleStartCause =
+        startedPlay !== undefined
+          ? startedPlay === this.#playSeq
+            ? null
+            : 'not-current-play'
+          : startedId !== undefined && currentId !== undefined && startedId !== currentId
+            ? 'not-current-track'
+            : null;
+      if (staleStartCause !== null) {
+        this.#logger.info(
+          {
+            event: 'TRACK_START_IGNORED',
+            cause: staleStartCause,
+            startedPlay,
+            playSeq: this.#playSeq,
+            started: startedId,
+            current: currentId,
+          },
+          'Ignored a track start for a track that is not the one playing',
+        );
+        return;
+      }
       // Authoritative confirmation from Lavalink — covers any path where
       // playback began without `#playTrack` having set the flag.
       this.#playing = true;
