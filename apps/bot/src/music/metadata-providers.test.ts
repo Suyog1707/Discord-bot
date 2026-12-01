@@ -8,7 +8,15 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { clearMetadataCache, identifyCanonicalTrack } from './metadata-providers.js';
+import type { Redis } from '@discord-music/shared/redis';
+
+import {
+  clearMetadataCache,
+  identifyCanonicalTrack,
+  lookupAppleMusic,
+  setSharedMetadataCache,
+} from './metadata-providers.js';
+import { SharedCacheTier, sharedCacheKey } from './shared-cache.js';
 
 function json(body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -90,5 +98,91 @@ describe('identifyCanonicalTrack', () => {
 
     expect(track?.provider).toBe('apple-music');
     expect(track?.title).toBe('Blinding Lights');
+  });
+});
+
+describe('shared metadata cache', () => {
+  const fakeRedis = (stored: string | null = null) => ({
+    status: 'ready',
+    get: vi.fn().mockResolvedValue(stored),
+    set: vi.fn().mockResolvedValue('OK'),
+  });
+  const attach = (redis: ReturnType<typeof fakeRedis>): void => {
+    setSharedMetadataCache(new SharedCacheTier({ redis: () => redis as unknown as Redis }));
+  };
+
+  beforeEach(() => {
+    clearMetadataCache();
+  });
+  afterEach(() => {
+    clearMetadataCache();
+    vi.unstubAllGlobals();
+  });
+
+  it('writes a positive result to Redis and serves L1 afterwards', async () => {
+    const redis = fakeRedis();
+    attach(redis);
+    const fetchMock = vi.fn(() => Promise.resolve(json({ results: [APPLE_HIT] })));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const first = await lookupAppleMusic('Blinding Lights');
+    await lookupAppleMusic('Blinding Lights');
+
+    expect(first?.provider).toBe('apple-music');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(redis.get).toHaveBeenCalledTimes(1);
+    expect(redis.set).toHaveBeenCalledTimes(1);
+    const call = redis.set.mock.calls[0] as unknown as [string, string, string, number];
+    expect(call[0]).toBe(sharedCacheKey('meta', 'apple:blinding lights'));
+    expect(call[2]).toBe('PX');
+  });
+
+  it('takes an L2 hit without a network call and promotes it to L1', async () => {
+    const track = {
+      title: 'Blinding Lights',
+      primaryArtist: 'The Weeknd',
+      artists: ['The Weeknd'],
+      album: null,
+      durationMs: 200_000,
+      isrc: null,
+      releaseDate: null,
+      provider: 'apple-music',
+      providerId: null,
+      url: null,
+      artworkUrl: null,
+    };
+    const redis = fakeRedis(JSON.stringify({ expiresAt: Date.now() + 60_000, value: track }));
+    attach(redis);
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    expect((await lookupAppleMusic('Blinding Lights'))?.title).toBe('Blinding Lights');
+    await lookupAppleMusic('Blinding Lights');
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(redis.get).toHaveBeenCalledTimes(1);
+  });
+
+  it('treats a malformed L2 value as a miss', async () => {
+    const redis = fakeRedis(
+      JSON.stringify({ expiresAt: Date.now() + 60_000, value: { title: 1 } }),
+    );
+    attach(redis);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => Promise.resolve(json({ results: [APPLE_HIT] }))),
+    );
+    expect((await lookupAppleMusic('Blinding Lights'))?.provider).toBe('apple-music');
+  });
+
+  it('keeps null results out of Redis', async () => {
+    const redis = fakeRedis();
+    attach(redis);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => Promise.resolve(json({ results: [] }))),
+    );
+    expect(await lookupAppleMusic('nothing at all')).toBeNull();
+    expect(redis.set).not.toHaveBeenCalled();
   });
 });

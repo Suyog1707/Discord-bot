@@ -230,6 +230,7 @@ export class BotClient extends Client {
             guilds: this.services.guilds,
             spotify: this.services.spotify,
             resume: { store: resumeStore, tracker: new ResumeTracker(resumeStore) },
+            sharedCacheRedis: () => this.#redis,
             // Realtime events ride the shared Redis connection; without Redis
             // the dashboard simply has no live stream (allowed in development).
             publishEvent: (payload) => {

@@ -304,3 +304,64 @@ describe('MusicManager.resolve speculative search', () => {
     ]);
   });
 });
+
+describe('MusicManager shared search cache', () => {
+  function sharedManager(redis: unknown): InstanceType<typeof MusicManager> {
+    return new MusicManager({
+      client: {} as Client,
+      node: { name: 'main', url: 'localhost:2333', auth: 'x', secure: false },
+      store: {} as never,
+      guilds: {} as never,
+      spotify: {} as never,
+      sharedCacheRedis: () => redis as never,
+    });
+  }
+  const fake = (stored: string | null = null) => ({
+    status: 'ready',
+    get: vi.fn().mockResolvedValue(stored),
+    set: vi.fn().mockResolvedValue('OK'),
+  });
+
+  it('searches once, writes L1 and L2, and then serves L1 without Redis', async () => {
+    const redis = fake();
+    const manager = sharedManager(redis);
+    mocks.searchSpotifyBest.mockResolvedValue(null);
+
+    await manager.resolve('blinding lights the weeknd', requestedBy);
+    const searches = mocks.nodeResolve.mock.calls.length;
+    const gets = redis.get.mock.calls.length;
+    await manager.resolve('blinding lights the weeknd', requestedBy);
+
+    expect(searches).toBeGreaterThan(0);
+    const searchSet = redis.set.mock.calls.find((call) =>
+      String(call[0]).includes(':v1:search:ytsearch:blinding lights the weeknd'),
+    );
+    expect(searchSet?.[2]).toBe('PX');
+    expect(searchSet?.[3]).toBe(30 * 60_000);
+    expect(mocks.nodeResolve.mock.calls.length).toBe(searches);
+    expect(redis.get.mock.calls.length).toBe(gets);
+  });
+
+  it('serves a search from L2 without asking Lavalink', async () => {
+    const stored = JSON.stringify({ expiresAt: Date.now() + 60_000, value: [goodUpload] });
+    const redis = fake(stored);
+    mocks.searchSpotifyBest.mockResolvedValue(null);
+
+    const result = await sharedManager(redis).resolve('blinding lights the weeknd', requestedBy);
+
+    expect(result.tracks[0]?.title).toBe('Blinding Lights (Official Audio)');
+    expect(mocks.nodeResolve).not.toHaveBeenCalled();
+  });
+
+  it('still works when Redis is down or the value is malformed', async () => {
+    mocks.searchSpotifyBest.mockResolvedValue(null);
+    const down = { ...fake(), status: 'end' };
+    await sharedManager(down).resolve('blinding lights the weeknd', requestedBy);
+    expect(down.get).not.toHaveBeenCalled();
+
+    mocks.nodeResolve.mockClear();
+    const bad = fake('{garbage');
+    await sharedManager(bad).resolve('blinding lights the weeknd', requestedBy);
+    expect(mocks.nodeResolve).toHaveBeenCalled();
+  });
+});

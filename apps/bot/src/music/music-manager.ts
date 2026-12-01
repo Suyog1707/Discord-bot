@@ -19,6 +19,7 @@ import {
   type RoomState,
 } from '@discord-music/shared';
 import type { Client } from 'discord.js';
+import { z } from 'zod';
 import {
   Connectors,
   Constants,
@@ -42,6 +43,14 @@ import type { AutoplaySessionStore, SessionEntry } from '../ai/session.js';
 import type { LavalinkNode } from '../config/env.js';
 import { getEnv } from '../config/env.js';
 import { getLogger } from '../lib/logger.js';
+import type { Redis } from '@discord-music/shared/redis';
+import {
+  parseLavalinkTrack,
+  parseLavalinkTracks,
+  SharedCacheTier,
+  sharedCacheKey,
+  type SharedAdapter,
+} from './shared-cache.js';
 import type { GuildService } from '../services/guild-service.js';
 import type { SpotifyService } from '../services/spotify-service.js';
 import { decideHandover } from './channel-handover.js';
@@ -77,7 +86,7 @@ import {
   type PlaybackProvider,
 } from './candidate-matcher.js';
 import { AUTOPLAY_WEIGHTS } from './match-config.js';
-import { identifyCanonicalTrack } from './metadata-providers.js';
+import { identifyCanonicalTrack, setSharedMetadataCache } from './metadata-providers.js';
 import {
   resolvePlayback,
   ResolutionCache,
@@ -263,6 +272,53 @@ function toCandidate(track: LavalinkTrack): LavalinkCandidate {
   };
 }
 
+const resolvedSchema = z.object({
+  track: z.unknown(),
+  provider: z.enum(['youtube', 'soundcloud']),
+  score: z.number(),
+  reasons: z.array(z.string()),
+  authoritative: z.boolean(),
+});
+
+/**
+ * Shares accepted resolutions through Redis. Only the Lavalink track and the
+ * verdict travel; the candidate is rebuilt with {@link toCandidate} so the two
+ * can never disagree about what the scorer saw.
+ */
+function resolutionAdapter(
+  tier: SharedCacheTier,
+): SharedAdapter<ResolvedPlayback<LavalinkCandidate>> {
+  return {
+    read: (key) =>
+      tier.read(sharedCacheKey('resolve', key), (raw) => {
+        const parsed = resolvedSchema.safeParse(raw);
+        if (!parsed.success) return undefined;
+        const track = parseLavalinkTrack(parsed.data.track);
+        if (track === undefined) return undefined;
+        return {
+          candidate: toCandidate(track),
+          provider: parsed.data.provider,
+          score: parsed.data.score,
+          reasons: parsed.data.reasons,
+          authoritative: parsed.data.authoritative,
+        };
+      }),
+    write: (key, value, ttlMs) => {
+      tier.write(
+        sharedCacheKey('resolve', key),
+        {
+          track: value.candidate.track,
+          provider: value.provider,
+          score: value.score,
+          reasons: value.reasons,
+          authoritative: value.authoritative,
+        },
+        ttlMs,
+      );
+    },
+  };
+}
+
 /** Canonical identity for a Spotify recording. */
 function canonicalFromSpotify(meta: SpotifyTrackMeta): CanonicalTrack {
   return canonicalTrack({
@@ -383,7 +439,10 @@ export class MusicManager {
    * the whole provider walk. Only confident matches are ever stored — see
    * `ResolutionCache`.
    */
-  readonly #resolutionCache = new ResolutionCache<LavalinkCandidate>();
+  readonly #resolutionCache: ResolutionCache<LavalinkCandidate>;
+
+  /** Redis-backed L2 under the search cache; absent means memory-only. */
+  readonly #sharedCache: SharedCacheTier | undefined;
 
   /**
    * Queues brought back by the most recent join, waiting to be reported.
@@ -424,6 +483,12 @@ export class MusicManager {
     ) => void;
     /** Resume bookkeeping for restarts; see {@link ResumeTracker}. */
     readonly resume?: { readonly tracker: ResumeTracker; readonly store: ResumeStore };
+    /**
+     * Redis as a shared L2 under the search, resolution and catalogue caches.
+     * A getter because the client may drop its handle after boot. Absent means
+     * every cache stays per-process, which is how tests and bare dev run.
+     */
+    readonly sharedCacheRedis?: () => Redis | undefined;
   }) {
     this.#client = options.client;
     this.#store = options.store;
@@ -433,6 +498,17 @@ export class MusicManager {
     this.#publishEvent = options.publishEvent;
     this.#retainEvent = options.retainEvent;
     this.#resume = options.resume;
+
+    this.#sharedCache =
+      options.sharedCacheRedis === undefined
+        ? undefined
+        : new SharedCacheTier({ redis: options.sharedCacheRedis });
+    this.#resolutionCache = new ResolutionCache<LavalinkCandidate>(
+      undefined,
+      undefined,
+      this.#sharedCache === undefined ? undefined : resolutionAdapter(this.#sharedCache),
+    );
+    setSharedMetadataCache(this.#sharedCache);
 
     this.shoukaku = new Shoukaku(
       new Connectors.DiscordJS(options.client),
@@ -1680,16 +1756,32 @@ export class MusicManager {
       this.#searchCache.delete(prefixed);
     }
 
+    // Another container (or this one before a restart) may already have paid
+    // for this search. The read is time-bounded, so a slow Redis costs less
+    // than the Lavalink round trip it is trying to skip.
+    const sharedKey = sharedCacheKey('search', prefixed);
+    const shared = await this.#sharedCache?.read(sharedKey, (raw) => parseLavalinkTracks(raw));
+    if (shared !== undefined) {
+      const candidates = shared.value.slice(0, SEARCH_CANDIDATE_LIMIT);
+      this.#rememberSearch(prefixed, candidates, shared.expiresAt);
+      return candidates;
+    }
+
     const response = await node.rest.resolve(prefixed);
     if (response?.loadType !== LoadType.SEARCH) return [];
     const candidates = response.data.slice(0, SEARCH_CANDIDATE_LIMIT);
 
+    this.#rememberSearch(prefixed, candidates, Date.now() + SEARCH_CACHE_TTL_MS);
+    this.#sharedCache?.write(sharedKey, candidates, SEARCH_CACHE_TTL_MS);
+    return candidates;
+  }
+
+  #rememberSearch(prefixed: string, candidates: readonly LavalinkTrack[], expiresAt: number): void {
     if (this.#searchCache.size >= SEARCH_CACHE_MAX_ENTRIES) {
       const oldest = this.#searchCache.keys().next();
       if (!(oldest.done ?? false)) this.#searchCache.delete(oldest.value);
     }
-    this.#searchCache.set(prefixed, { candidates, expiresAt: Date.now() + SEARCH_CACHE_TTL_MS });
-    return candidates;
+    this.#searchCache.set(prefixed, { candidates, expiresAt });
   }
 
   /**

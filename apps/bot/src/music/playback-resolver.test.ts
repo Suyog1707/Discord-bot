@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { canonicalTrack, type CanonicalTrack } from './canonical-track.js';
+import { canonicalKey, canonicalTrack, type CanonicalTrack } from './canonical-track.js';
 import {
   isCleanAudio,
   isConfident,
@@ -14,8 +14,10 @@ import {
   resolvePlayback as resolveWithDefaults,
   ResolutionCache,
   type ProviderSearch,
+  type ResolvedPlayback,
   type ResolveOptions,
 } from './playback-resolver.js';
+import type { SharedAdapter } from './shared-cache.js';
 import { DEFAULT_DURATION_RULES, YOUTUBE_WEIGHTS } from './match-config.js';
 import { buildSearchQuery } from './track.js';
 
@@ -691,5 +693,75 @@ describe('seeded candidates', () => {
     });
 
     expect(trace.cached).toBe(true);
+  });
+});
+
+describe('shared resolution cache', () => {
+  const stored = {
+    candidate: upload('Blinding Lights', 'The Weeknd', 200_000),
+    provider: 'soundcloud' as const,
+    score: 90,
+    reasons: ['ok'],
+    authoritative: true,
+  };
+
+  function adapter(hit: typeof stored | undefined): {
+    readonly shared: SharedAdapter<ResolvedPlayback<MatchCandidate>>;
+    readonly read: ReturnType<typeof vi.fn>;
+    readonly write: ReturnType<typeof vi.fn>;
+  } {
+    const read = vi
+      .fn()
+      .mockResolvedValue(
+        hit === undefined ? undefined : { value: hit, expiresAt: Date.now() + 60_000 },
+      );
+    const write = vi.fn();
+    return { shared: { read, write }, read, write };
+  }
+
+  it('uses an L2 hit, promotes it to L1, and does not search', async () => {
+    const { shared, read } = adapter(stored);
+    const cache = new ResolutionCache<MatchCandidate>(undefined, undefined, shared);
+    const spy = vi.fn<ProviderSearch<MatchCandidate>>(() => Promise.resolve([]));
+
+    const first = await resolvePlayback(wanted, spy, { cache });
+    const second = await resolvePlayback(wanted, spy, { cache });
+
+    expect(first.trace.cached).toBe(true);
+    expect(second.result?.candidate.identifier).toBe(stored.candidate.identifier);
+    expect(spy).not.toHaveBeenCalled();
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not touch the shared tier on an L1 hit', async () => {
+    const { shared, read } = adapter(undefined);
+    const cache = new ResolutionCache<MatchCandidate>(undefined, undefined, shared);
+    cache.set(canonicalKey(wanted), stored);
+    await resolvePlayback(
+      wanted,
+      vi.fn<ProviderSearch<MatchCandidate>>(() => Promise.resolve([])),
+      { cache },
+    );
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('ignores an L2 entry for a provider the caller excluded', async () => {
+    const { shared } = adapter(stored);
+    const cache = new ResolutionCache<MatchCandidate>(undefined, undefined, shared);
+    const spy = vi.fn<ProviderSearch<MatchCandidate>>(() => Promise.resolve([]));
+    const { result } = await resolvePlayback(wanted, spy, { cache, order: ['youtube'] });
+    expect(result).toBeNull();
+    expect(spy).toHaveBeenCalled();
+  });
+
+  it('writes accepted resolutions to both tiers', async () => {
+    const { shared, write } = adapter(undefined);
+    const cache = new ResolutionCache<MatchCandidate>(undefined, undefined, shared);
+    const search = vi.fn<ProviderSearch<MatchCandidate>>(() =>
+      Promise.resolve([upload('Blinding Lights', 'The Weeknd', 200_000)]),
+    );
+    await resolvePlayback(wanted, search, { cache });
+    expect(cache.size).toBe(1);
+    expect(write).toHaveBeenCalledTimes(1);
   });
 });

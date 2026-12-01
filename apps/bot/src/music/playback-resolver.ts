@@ -61,6 +61,7 @@ import {
   type DurationRules,
   type MatchWeights,
 } from './match-config.js';
+import type { SharedAdapter } from './shared-cache.js';
 
 const logger = getLogger('resolver');
 
@@ -219,10 +220,34 @@ export class ResolutionCache<T extends MatchCandidate> {
   >();
   readonly #ttlMs: number;
   readonly #maxEntries: number;
+  readonly #shared: SharedAdapter<ResolvedPlayback<T>> | undefined;
 
-  constructor(ttlMs = 6 * 60 * 60_000, maxEntries = 2_000) {
+  /**
+   * @param shared - Optional L2 shared between processes. Consulted only on an
+   *   L1 miss, and only through {@link lookup}; `get` never leaves memory.
+   */
+  constructor(
+    ttlMs = 6 * 60 * 60_000,
+    maxEntries = 2_000,
+    shared?: SharedAdapter<ResolvedPlayback<T>>,
+  ) {
     this.#ttlMs = ttlMs;
     this.#maxEntries = maxEntries;
+    this.#shared = shared;
+  }
+
+  /**
+   * L1, then the shared tier. An L2 hit is promoted into L1 with the lifetime
+   * it has left, so a near-expired shared entry cannot be refreshed to a full
+   * TTL by being copied around.
+   */
+  async lookup(key: string): Promise<ResolvedPlayback<T> | undefined> {
+    const local = this.get(key);
+    if (local !== undefined || this.#shared === undefined) return local;
+    const hit = await this.#shared.read(key);
+    if (hit === undefined) return undefined;
+    this.#store(key, hit.value, hit.expiresAt);
+    return hit.value;
   }
 
   get(key: string): ResolvedPlayback<T> | undefined {
@@ -236,11 +261,16 @@ export class ResolutionCache<T extends MatchCandidate> {
   }
 
   set(key: string, value: ResolvedPlayback<T>): void {
+    this.#store(key, value, Date.now() + this.#ttlMs);
+    this.#shared?.write(key, value, this.#ttlMs);
+  }
+
+  #store(key: string, value: ResolvedPlayback<T>, expiresAt: number): void {
     if (this.#entries.size >= this.#maxEntries) {
       const oldest = this.#entries.keys().next();
       if (oldest.done !== true) this.#entries.delete(oldest.value);
     }
-    this.#entries.set(key, { value, expiresAt: Date.now() + this.#ttlMs });
+    this.#entries.set(key, { value, expiresAt });
   }
 
   clear(): void {
@@ -450,7 +480,9 @@ export async function resolvePlayback<T extends MatchCandidate>(
     requestedVariants: [...(options.requestedVariants ?? [])],
   };
 
-  const cached = cache?.get(key);
+  // The shared tier is awaited only after the in-memory one missed, so a warm
+  // process never pays for it.
+  const cached = cache === undefined ? undefined : (cache.get(key) ?? (await cache.lookup(key)));
   // A cache hit only counts when it names a provider this call is willing to
   // use. Without that check, pinning the walk to one provider — which is how
   // `/play source:` and stream recovery both work — would hand back an entry

@@ -23,7 +23,10 @@
  * means the next one is asked; it never means a failed command.
  */
 import { canonicalTrack, normaliseIsrc, type CanonicalTrack } from './canonical-track.js';
+import { sharedCacheKey, type SharedCacheTier } from './shared-cache.js';
 import { requestedVariantsOf } from './candidate-matcher.js';
+import { z } from 'zod';
+
 import { getLogger } from '../lib/logger.js';
 
 const logger = getLogger('metadata');
@@ -59,12 +62,65 @@ function cacheGet(
   return { hit: true, value: entry.value };
 }
 
+/**
+ * Optional Redis L2 shared across containers. Module-level because the lookups
+ * are module-level functions; set once by the music manager.
+ */
+let sharedTier: SharedCacheTier | undefined;
+
+export function setSharedMetadataCache(tier: SharedCacheTier | undefined): void {
+  sharedTier = tier;
+}
+
+const canonicalSchema = z.object({
+  title: z.string(),
+  primaryArtist: z.string(),
+  artists: z.array(z.string()),
+  album: z.string().nullable(),
+  durationMs: z.number(),
+  isrc: z.string().nullable(),
+  releaseDate: z.string().nullable(),
+  provider: z.enum(['spotify', 'apple-music', 'deezer', 'query']),
+  providerId: z.string().nullable(),
+  url: z.string().nullable(),
+  artworkUrl: z.string().nullable(),
+});
+
+/**
+ * L1, then L2. Only positive results ever live in L2: a null here may be a
+ * timed-out request rather than "no such song", and sharing it would turn one
+ * container's bad moment into every container's miss for twelve hours.
+ */
+async function cacheLookup(
+  key: string,
+): Promise<{ readonly hit: true; readonly value: CanonicalTrack | null } | null> {
+  const local = cacheGet(key);
+  if (local !== null || sharedTier === undefined) return local;
+  const shared = await sharedTier.read(sharedCacheKey('meta', key), (raw) => {
+    const parsed = canonicalSchema.safeParse(raw);
+    return parsed.success ? parsed.data : undefined;
+  });
+  if (shared === undefined) return null;
+  cacheStore(key, shared.value, shared.expiresAt);
+  return { hit: true, value: shared.value };
+}
+
+/** Store a positive lookup in both tiers. */
+function cacheSetShared(key: string, value: CanonicalTrack): void {
+  cacheSet(key, value);
+  sharedTier?.write(sharedCacheKey('meta', key), value, CACHE_TTL_MS);
+}
+
 function cacheSet(key: string, value: CanonicalTrack | null): void {
+  cacheStore(key, value, Date.now() + CACHE_TTL_MS);
+}
+
+function cacheStore(key: string, value: CanonicalTrack | null, expiresAt: number): void {
   if (cache.size >= CACHE_MAX_ENTRIES) {
     const oldest = cache.keys().next();
     if (oldest.done !== true) cache.delete(oldest.value);
   }
-  cache.set(key, { value, expiresAt: Date.now() + CACHE_TTL_MS });
+  cache.set(key, { value, expiresAt });
 }
 
 /** Fetch JSON with a deadline, returning null instead of throwing. */
@@ -183,7 +239,7 @@ interface ItunesSong {
  */
 export async function lookupAppleMusic(query: string): Promise<CanonicalTrack | null> {
   const key = `apple:${normalise(query)}`;
-  const cached = cacheGet(key);
+  const cached = await cacheLookup(key);
   if (cached !== null) return cached.value;
 
   const url = new URL(ITUNES_SEARCH);
@@ -216,7 +272,7 @@ export async function lookupAppleMusic(query: string): Promise<CanonicalTrack | 
     // larger size is the documented way to get artwork worth showing.
     artworkUrl: song.artworkUrl100?.replace('100x100bb', '600x600bb') ?? null,
   });
-  cacheSet(key, track);
+  cacheSetShared(key, track);
   return track;
 }
 
@@ -274,7 +330,7 @@ function deezerCanonical(track: DeezerTrack): CanonicalTrack | null {
  */
 export async function lookupDeezer(query: string): Promise<CanonicalTrack | null> {
   const key = `deezer:${normalise(query)}`;
-  const cached = cacheGet(key);
+  const cached = await cacheLookup(key);
   if (cached !== null) return cached.value;
 
   const url = new URL(DEEZER_SEARCH);
@@ -296,7 +352,8 @@ export async function lookupDeezer(query: string): Promise<CanonicalTrack | null
   // A failed detail lookup still leaves a usable identification, just without
   // the ISRC — better than discarding a good match over one flaky request.
   const track = deezerCanonical(full ?? hit);
-  cacheSet(key, track);
+  if (track === null) cacheSet(key, null);
+  else cacheSetShared(key, track);
   return track;
 }
 
@@ -369,4 +426,6 @@ export async function identifyCanonicalTrack(query: string): Promise<CanonicalTr
 /** Test seam: drops the memoised catalogue answers. */
 export function clearMetadataCache(): void {
   cache.clear();
+  // Test seam: the shared tier is process config, so it is unset here too.
+  sharedTier = undefined;
 }

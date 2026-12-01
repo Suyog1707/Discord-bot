@@ -34,6 +34,7 @@ export const REDIS_NAMESPACE = {
   QUEUE: 'queue',
   PLAYER: 'player',
   CACHE: 'cache',
+  MUSIC_CACHE: 'musiccache',
   LOCK: 'lock',
 } as const;
 
