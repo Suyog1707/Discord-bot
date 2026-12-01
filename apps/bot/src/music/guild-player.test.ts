@@ -66,7 +66,12 @@ interface PlayPayload {
 interface FakePlayer {
   position: number;
   paused: boolean;
-  readonly node: { readonly name: string };
+  readonly node: {
+    readonly name: string;
+    readonly rest: {
+      readonly getPlayer: ReturnType<typeof vi.fn<(guildId: string) => Promise<unknown>>>;
+    };
+  };
   track: string | null;
   readonly on: (event: string, handler: Handler) => FakePlayer;
   readonly once: (event: string, handler: Handler) => FakePlayer;
@@ -105,7 +110,10 @@ function fakePlayer(): FakePlayer {
   const player: FakePlayer = {
     position: 0,
     paused: false,
-    node: { name: 'test' },
+    node: {
+      name: 'test',
+      rest: { getPlayer: vi.fn((_guildId: string) => Promise.resolve(undefined)) },
+    },
     track: null,
     on: (event, handler) => {
       add(event, handler);
@@ -1528,5 +1536,125 @@ describe('GuildPlayer.startAt (resuming after a restart)', () => {
 
     expect(await h.gp.startAt(5, 10_000)).toBeNull();
     expect(h.player.playTrack).not.toHaveBeenCalled();
+  });
+});
+
+describe('GuildPlayer.whenAudioFlows', () => {
+  const lavalinkPlayer = (position: number, connected = true): unknown => ({
+    state: { position, connected },
+  });
+
+  it('records the estimated first-audio time once position advances', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(10_000);
+      const h = harness();
+      h.player.node.rest.getPlayer
+        .mockResolvedValueOnce(lavalinkPlayer(0))
+        .mockResolvedValueOnce(lavalinkPlayer(0))
+        .mockResolvedValue(lavalinkPlayer(150));
+      const result = h.gp.whenAudioFlows({ timeoutMs: 5_000 });
+      await vi.advanceTimersByTimeAsync(200);
+
+      // Polls at 10_000/10_100 saw zero, the third at 10_200 saw 150 ms, so the
+      // raw estimate 10_050 is clamped up to the last zero poll's send time.
+      await expect(result).resolves.toBe(10_100);
+      h.player.node.rest.getPlayer.mockClear();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(h.player.node.rest.getPlayer).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('uses received time minus position when that is later than the last zero', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(10_000);
+      const h = harness();
+      h.player.node.rest.getPlayer.mockResolvedValue(lavalinkPlayer(40));
+      await expect(h.gp.whenAudioFlows({ timeoutMs: 5_000 })).resolves.toBe(10_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('resolves undefined on timeout, even when a request hangs', async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness();
+      h.player.node.rest.getPlayer.mockReturnValue(new Promise(() => undefined));
+      const result = h.gp.whenAudioFlows({ timeoutMs: 1_000 });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(result).resolves.toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops polling when the player is destroyed', async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness();
+      const result = h.gp.whenAudioFlows({ timeoutMs: 5_000 });
+      await vi.advanceTimersByTimeAsync(250);
+      await h.gp.destroy();
+      await expect(result).resolves.toBeUndefined();
+      h.player.node.rest.getPlayer.mockClear();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(h.player.node.rest.getPlayer).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops polling when the track ends', async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness();
+      await h.gp.enqueue([track('t1', 'Song One')]);
+      const result = h.gp.whenAudioFlows({ timeoutMs: 5_000 });
+      await vi.advanceTimersByTimeAsync(250);
+      h.player.emit('end', { reason: 'loadFailed', track: lastPlayed(h.player) });
+      await expect(result).resolves.toBeUndefined();
+      h.player.node.rest.getPlayer.mockClear();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(h.player.node.rest.getPlayer).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps polling through REST failures without throwing', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(10_000);
+      const h = harness();
+      h.player.node.rest.getPlayer
+        .mockRejectedValueOnce(new Error('boom'))
+        .mockImplementationOnce(() => {
+          throw new Error('sync boom');
+        })
+        .mockResolvedValue(lavalinkPlayer(30));
+      const result = h.gp.whenAudioFlows({ timeoutMs: 5_000 });
+      await vi.advanceTimersByTimeAsync(300);
+      await expect(result).resolves.toEqual(expect.any(Number));
+      expect(h.player.node.rest.getPlayer.mock.calls.length).toBeGreaterThanOrEqual(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not count a position that advances without a voice connection', async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness();
+      h.player.node.rest.getPlayer.mockResolvedValue(lavalinkPlayer(500, false));
+      const result = h.gp.whenAudioFlows({ timeoutMs: 1_000 });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(result).resolves.toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

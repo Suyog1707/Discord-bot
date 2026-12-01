@@ -20,7 +20,8 @@ describe('playTimeline', () => {
         joinedAt: PRESSED_AT + 900,
         resolvedAt: PRESSED_AT + 1_200,
         playRequestedAt: PRESSED_AT + 1_250,
-        audioAt: PRESSED_AT + 1_700,
+        trackStartAt: PRESSED_AT + 1_260,
+        firstAudioAt: PRESSED_AT + 1_700,
       }),
     ).toEqual({
       routedMs: 300,
@@ -30,7 +31,9 @@ describe('playTimeline', () => {
       joinedMs: 900,
       resolvedMs: 1_200,
       playRequestedMs: 1_250,
-      audioMs: 1_700,
+      trackStartMs: 1_260,
+      audioMs: 1_260,
+      firstAudioMs: 1_700,
     });
   });
 
@@ -45,5 +48,15 @@ describe('playTimeline', () => {
         playRequestedAt: PRESSED_AT + 820,
       }),
     ).toEqual({ executeMs: 50, resolvedMs: 800, playRequestedMs: 820 });
+  });
+
+  it('reports the track start without a first-audio mark when none was seen', () => {
+    expect(
+      playTimeline({
+        interactionId: INTERACTION_ID,
+        executeAt: PRESSED_AT + 50,
+        trackStartAt: PRESSED_AT + 900,
+      }),
+    ).toEqual({ executeMs: 50, trackStartMs: 900, audioMs: 900 });
   });
 });

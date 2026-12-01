@@ -236,6 +236,8 @@ export class GuildPlayer {
   #playing = false;
   /** Callers waiting to hear when the next track actually starts. */
   readonly #trackStartWaiters = new Set<(startedAt: number) => void>();
+  /** Running first-audio measurements; each is told to stand down when playback ends. */
+  readonly #audioFlowCancels = new Set<() => void>();
 
   /**
    * Whether anybody who is not a bot is in the voice channel.
@@ -589,6 +591,92 @@ export class GuildPlayer {
     });
   }
 
+  /**
+   * When audio actually starts flowing to Discord, as an estimated epoch ms —
+   * or undefined if that is not seen within `timeoutMs`, or the track ends,
+   * the voice connection closes or the player is destroyed first.
+   *
+   * Measurement only. Lavalink's start event fires when the track is handed to
+   * the player, before the stream is resolved; its reported position only
+   * advances while frames are really being provided to a connected voice
+   * connection, so polling it finds the moment sound begins. Accuracy is about
+   * one poll interval plus REST latency. Never throws, and never touches
+   * playback: a failed poll is simply tried again.
+   */
+  whenAudioFlows(options: {
+    readonly timeoutMs: number;
+    readonly intervalMs?: number;
+  }): Promise<number | undefined> {
+    const intervalMs = options.intervalMs ?? 100;
+    return new Promise((resolve) => {
+      const beganAt = Date.now();
+      // The last moment a poll was sent and still saw the track at zero: audio
+      // cannot have started before it, which bounds the estimate from below.
+      let lastZeroSentAt = beganAt;
+      let settled = false;
+      let pollTimer: NodeJS.Timeout | undefined;
+
+      const finish = (value: number | undefined): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(pollTimer);
+        clearTimeout(deadline);
+        this.#audioFlowCancels.delete(cancel);
+        resolve(value);
+      };
+      const cancel = (): void => {
+        finish(undefined);
+      };
+      // A hanging REST request must not stretch the bound, so the deadline is
+      // its own timer rather than a check between polls.
+      const deadline = setTimeout(cancel, options.timeoutMs);
+      deadline.unref();
+      this.#audioFlowCancels.add(cancel);
+
+      const scheduleNext = (): void => {
+        if (settled) return;
+        pollTimer = setTimeout(poll, intervalMs);
+        pollTimer.unref();
+      };
+      const poll = (): void => {
+        if (settled) return;
+        if (this.#destroyed) {
+          finish(undefined);
+          return;
+        }
+        const sentAt = Date.now();
+        let request: Promise<unknown>;
+        try {
+          request = Promise.resolve(this.#player.node.rest.getPlayer(this.#player.guildId));
+        } catch {
+          request = Promise.resolve(undefined);
+        }
+        request
+          .then((response) => {
+            if (settled) return;
+            const receivedAt = Date.now();
+            const lavalink = response as
+              | {
+                  state?: { position?: number; connected?: boolean };
+                  track?: { info?: { position?: number } };
+                }
+              | undefined;
+            const position = lavalink?.state?.position ?? lavalink?.track?.info?.position ?? 0;
+            if (lavalink?.state?.connected === true && position > 0) {
+              finish(Math.min(receivedAt, Math.max(receivedAt - position, lastZeroSentAt)));
+              return;
+            }
+            if (position <= 0) lastZeroSentAt = sentAt;
+            scheduleNext();
+          })
+          .catch(() => {
+            scheduleNext();
+          });
+      };
+      poll();
+    });
+  }
+
   /* ---------------------------------------------------------------- control */
 
   /** Add tracks and start playback if nothing is playing. */
@@ -824,6 +912,7 @@ export class GuildPlayer {
     if (this.#destroyed) return;
     this.#destroyed = true;
     this.#playing = false;
+    this.#cancelAudioFlowWaiters();
     this.#emit('PLAYER_DISCONNECT');
 
     this.#clearIdleTimer();
@@ -925,6 +1014,10 @@ export class GuildPlayer {
 
   /* ----------------------------------------------------------------- events */
 
+  #cancelAudioFlowWaiters(): void {
+    for (const cancel of [...this.#audioFlowCancels]) cancel();
+  }
+
   #attachPlayerEvents(): void {
     this.#player.on('start', () => {
       // Authoritative confirmation from Lavalink — covers any path where
@@ -976,6 +1069,8 @@ export class GuildPlayer {
     });
 
     this.#player.on('end', (event) => {
+      // Load failure, skip and stop all arrive here: no audio is coming.
+      this.#cancelAudioFlowWaiters();
       // `info.identifier` and the echoed play token — deliberately NOT
       // `event.track.encoded`. See `#playSeq`: the encoded blob carries the
       // playback position, so it changes between the play and the end of
@@ -1039,6 +1134,7 @@ export class GuildPlayer {
     });
 
     this.#player.on('closed', (event) => {
+      this.#cancelAudioFlowWaiters();
       this.#logger.warn(
         { code: event.code, reason: event.reason, byRemote: event.byRemote },
         'Voice websocket closed',

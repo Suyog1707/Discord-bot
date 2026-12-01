@@ -29,9 +29,10 @@ function clip(value: string, max = 100): string {
 const SUGGESTION_TTL_MS = 60_000;
 
 /**
- * How long the timeline waits for Lavalink to say the track started. Past this
- * the line is written without it — a song that takes longer than this to start
- * is its own log line already.
+ * How long the timeline waits for each of its two marks: Lavalink's track-start
+ * event and the first audio actually flowing. Past this the line is written
+ * without the missing mark — a song that takes longer than this to start is its
+ * own log line already.
  */
 const AUDIO_START_WAIT_MS = 15_000;
 const SUGGESTION_MAX_ENTRIES = 500;
@@ -285,7 +286,10 @@ export default defineCommand({
 
     const playRequestedAt = Date.now();
     const startedPlayback = queued.startedPlayback;
-    const logTimeline = (audioAt: number | undefined): void => {
+    const logTimeline = (
+      trackStartAt: number | undefined,
+      firstAudioAt: number | undefined,
+    ): void => {
       client.logger.info(
         {
           event: 'PLAY_TIMELINE',
@@ -301,16 +305,23 @@ export default defineCommand({
             executeAt,
             ...marks,
             playRequestedAt,
-            audioAt,
+            trackStartAt,
+            firstAudioAt,
           }),
         },
         '/play timeline',
       );
     };
     if (startedPlayback && audioStarted !== undefined) {
-      void audioStarted.then(logTimeline);
+      // One poll loop per /play that started playback; the reply never waits.
+      const firstAudio = room.local?.player.whenAudioFlows({ timeoutMs: AUDIO_START_WAIT_MS });
+      void Promise.all([audioStarted, firstAudio])
+        .then(([trackStartAt, firstAudioAt]) => {
+          logTimeline(trackStartAt, firstAudioAt);
+        })
+        .catch(() => undefined);
     } else {
-      logTimeline(undefined);
+      logTimeline(undefined, undefined);
     }
 
     if (result.background !== undefined) {
