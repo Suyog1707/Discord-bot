@@ -29,8 +29,9 @@ export default defineEvent({
      * for hours. The router then keeps sending that channel's commands to a
      * bot that is not even in the guild, and they are dropped.
      *
-     * `destroyPlayer` is the same teardown `/disconnect` runs, so the cleanup
-     * is identical whichever way the bot leaves.
+     * `destroyPlayer` is the teardown `/disconnect` runs for the player, the
+     * room state and the ownership claim. The one difference is the saved
+     * queue: `/disconnect` discards it (`discardQueue`), this keeps it.
      */
     await client.music?.destroyPlayer(guild.id).catch((error: unknown) => {
       logger.warn({ err: error, guildId: guild.id }, 'Could not tear down the room on removal');
