@@ -20,8 +20,9 @@ import type { QueueStore } from './queue-store.js';
 import type { QueuedTrack, TrackOrigin } from './track.js';
 
 const warn = vi.hoisted(() => vi.fn());
+const info = vi.hoisted(() => vi.fn());
 vi.mock('../lib/logger.js', () => {
-  const fake = { warn, info: vi.fn(), debug: vi.fn(), error: vi.fn(), child: () => fake };
+  const fake = { warn, info, debug: vi.fn(), error: vi.fn(), child: () => fake };
   return { getLogger: () => fake, logger: fake };
 });
 
@@ -71,6 +72,16 @@ interface PlayPayload {
 
 interface FakePlayer {
   position: number;
+  /** Whether Lavalink's `start` has been emitted since the last `playTrack`. */
+  startedSincePlay: boolean;
+  /**
+   * Emit `start` without waking the low-water refill: the drain-path tests
+   * need a play that really started but never topped the queue up.
+   *
+   * It toggles occupancy, which clears a pending autoplay retry timer and
+   * resets `#emptySince`; do not use it where a retry timer matters.
+   */
+  startQuietly: () => void;
   paused: boolean;
   readonly node: {
     readonly name: string;
@@ -97,6 +108,7 @@ function fakePlayer(): FakePlayer {
   const once = new Set<Handler>();
 
   const emit = (event: string, payload?: unknown): void => {
+    if (event === 'start') player.startedSincePlay = true;
     for (const handler of [...(listeners.get(event) ?? [])]) {
       if (once.has(handler)) {
         once.delete(handler);
@@ -115,6 +127,8 @@ function fakePlayer(): FakePlayer {
 
   const player: FakePlayer = {
     position: 0,
+    startedSincePlay: false,
+    startQuietly: () => undefined,
     paused: false,
     node: {
       name: 'test',
@@ -136,7 +150,10 @@ function fakePlayer(): FakePlayer {
       return player;
     },
     emit,
-    playTrack: vi.fn((_options: PlayPayload) => Promise.resolve()),
+    playTrack: vi.fn((_options: PlayPayload) => {
+      player.startedSincePlay = false;
+      return Promise.resolve();
+    }),
     // Lavalink answers a stop with an end event; it never arrives in the same
     // tick, which is exactly why `skip()` cannot see the advance it caused.
     stopTrack: vi.fn(() => {
@@ -230,6 +247,16 @@ function harness(options: HarnessOptions = {}): Harness {
     onAutoplayRequest: autoplay,
   });
 
+  player.startQuietly = () => {
+    // With the room "empty" and the player paused, the occupancy handling does
+    // nothing and the low-water refill declines; undone before it can matter.
+    const present = gp.hasListeners;
+    player.paused = true;
+    gp.onOccupancyChange(false);
+    player.emit('start', {});
+    gp.onOccupancyChange(present);
+    player.paused = false;
+  };
   return { gp, player, autoplay, fetchChannel, store, selfDestruct };
 }
 
@@ -249,7 +276,12 @@ async function settle(turns = 40): Promise<void> {
  * different code path entirely.
  */
 function endNaturally(player: FakePlayer, ended = lastPlayed(player)): void {
+  // A track only ends naturally after it started playing.
+  if (!player.startedSincePlay) player.startQuietly();
   player.position = TRACK_MS;
+  // The node reports the position it just reached, as it does every few
+  // seconds; the player only trusts a position a player update delivered.
+  player.emit('update', { state: { position: TRACK_MS } });
   // Lavalink names the track that ended in every end event; the guard
   // against duplicated ends relies on it, so the fake does the same.
   player.emit('end', { reason: 'finished', track: ended });
@@ -762,6 +794,7 @@ describe('GuildPlayer playback controls', () => {
   it('skips through stopTrack and advances on the end it provokes', async () => {
     const h = harness();
     await h.gp.enqueue([track('t1', 'One'), track('t2', 'Two')]);
+    h.player.emit('start', {});
 
     await h.gp.skip();
     expect(h.player.stopTrack).toHaveBeenCalledTimes(1);
@@ -1707,7 +1740,9 @@ describe('GuildPlayer history for plays ended by /stop and teardown', () => {
   it('/stop records the stopped track once, as a play and not a skip', async () => {
     const h = harness();
     await h.gp.enqueue([track('t1', 'One'), track('t2', 'Two')]);
+    h.player.emit('start', {});
     h.player.position = 42_000;
+    h.player.emit('update', { state: { position: 42_000 } });
 
     await h.gp.stop();
     await settle();
@@ -1725,6 +1760,7 @@ describe('GuildPlayer history for plays ended by /stop and teardown', () => {
   it('a duplicate end after a stop does not write a second row', async () => {
     const h = harness();
     await h.gp.enqueue([track('t1', 'One')]);
+    h.player.emit('start', {});
     const ended = lastPlayed(h.player);
     await h.gp.stop();
     await settle();
@@ -1775,6 +1811,7 @@ describe('GuildPlayer history for plays ended by /stop and teardown', () => {
   it('destroy() mid-play records the track once', async () => {
     const h = harness();
     await h.gp.enqueue([track('t1', 'One'), track('t2', 'Two')]);
+    h.player.emit('start', {});
     h.player.position = 30_000;
 
     await h.gp.destroy();
@@ -1806,6 +1843,7 @@ describe('GuildPlayer history for plays ended by /stop and teardown', () => {
   it('destroy() right after a /stop, before its end arrives, records the stopped play once', async () => {
     const h = harness();
     await h.gp.enqueue([track('t1', 'One')]);
+    h.player.emit('start', {});
     const ended = lastPlayed(h.player);
     // Lavalink has not answered the stop yet.
     h.player.stopTrack.mockImplementationOnce(() => Promise.resolve());
@@ -1834,6 +1872,7 @@ describe('GuildPlayer history for plays ended by /stop and teardown', () => {
   it('destroy({ discardQueue }) flushes an empty queue and still records the playing track', async () => {
     const h = harness();
     await h.gp.enqueue([track('t1', 'One'), track('t2', 'Two')]);
+    h.player.emit('start', {});
 
     await h.gp.destroy({ discardQueue: true });
 
@@ -1860,6 +1899,7 @@ describe('GuildPlayer history for plays replaced by a new track', () => {
     const old = lastPlayed(h.player);
     h.player.emit('start', {});
     h.player.position = 20_000;
+    h.player.emit('update', { state: { position: 20_000 } });
 
     await h.gp.jumpTo(2);
     // Lavalink's reply to the replacement, and a stray late end for the old play.
@@ -1965,5 +2005,151 @@ describe('GuildPlayer history for plays replaced by a new track', () => {
     await h.gp.destroy();
 
     expect(ids(h)).toEqual(['t1', 't3']);
+  });
+});
+
+describe('GuildPlayer history for plays that never started', () => {
+  const recorded = (h: Harness): unknown[][] => h.store.recordHistory.mock.calls as unknown[][];
+  const ids = (h: Harness): unknown[] =>
+    recorded(h).map((call) => (call[2] as { identifier: string }).identifier);
+  const playedMsOf = (h: Harness, index: number): number =>
+    (recorded(h)[index]?.[3] as { playedMs: number }).playedMs;
+  const skippedLogged = (): boolean =>
+    info.mock.calls.some(
+      (call) =>
+        (call[0] as { event?: string; reason?: string } | undefined)?.event === 'HISTORY_SKIPPED' &&
+        (call[0] as { reason?: string }).reason === 'not-started',
+    );
+
+  /** A started play A at 30 s, then a jump to B that has not produced a `start`. */
+  async function jumpedBeforeStart(): Promise<Harness> {
+    const h = harness();
+    await h.gp.enqueue([track('t1', 'One'), track('t2', 'Two'), track('t3', 'Three')]);
+    h.player.emit('start', {});
+    h.player.position = 30_000;
+    h.player.emit('update', { state: { position: 30_000 } });
+    await h.gp.jumpTo(1);
+    return h;
+  }
+
+  it('a jumped-to play that ends loadFailed before any start is not recorded', async () => {
+    info.mockClear();
+    const h = await jumpedBeforeStart();
+    // Shoukaku still reports A's 30 s: it is not reset for the new track.
+    h.player.emit('end', { reason: 'loadFailed', track: lastPlayed(h.player) });
+    await settle();
+
+    expect(ids(h)).toEqual(['t1']);
+    expect(skippedLogged()).toBe(true);
+  });
+
+  it('a jumped-to play destroyed before its start is not recorded', async () => {
+    info.mockClear();
+    const h = await jumpedBeforeStart();
+    await h.gp.destroy();
+
+    expect(ids(h)).toEqual(['t1']);
+    expect(skippedLogged()).toBe(true);
+  });
+
+  it('/stop on a play that never started records nothing', async () => {
+    info.mockClear();
+    const h = harness();
+    await h.gp.enqueue([track('t1', 'One'), track('t2', 'Two')]);
+    // Left over from some earlier track.
+    h.player.position = 30_000;
+    await h.gp.stop();
+    await settle();
+
+    expect(recorded(h)).toHaveLength(0);
+    expect(skippedLogged()).toBe(true);
+  });
+
+  it('measures a started play by the wall clock until a player update arrives', async () => {
+    const h = await jumpedBeforeStart();
+    h.player.emit('start', {});
+    // Still A's 30 s: no player update has reported B's own position yet.
+    await h.gp.destroy();
+
+    expect(ids(h)).toEqual(['t1', 't2']);
+    expect(playedMsOf(h, 0)).toBeGreaterThanOrEqual(30_000);
+    expect(playedMsOf(h, 1)).toBeLessThan(5_000);
+  });
+
+  it('trusts the position again once a player update arrives for the new play', async () => {
+    const h = await jumpedBeforeStart();
+    h.player.emit('start', {});
+    h.player.position = 45_000;
+    h.player.emit('update', { state: { position: 45_000 } });
+    await h.gp.destroy();
+
+    expect(playedMsOf(h, 1)).toBeGreaterThanOrEqual(45_000);
+  });
+
+  it('a restored play measures from the position it was started at', async () => {
+    const h = harness();
+    h.gp.queue.add([track('t1', 'One'), track('t2', 'Two')]);
+    await h.gp.startAt(1, 60_000);
+    // Shoukaku takes the start position as the player position.
+    h.player.position = 60_000;
+    h.player.emit('start', {});
+    await h.gp.destroy();
+
+    expect(ids(h)).toEqual(['t2']);
+    expect(playedMsOf(h, 0)).toBeGreaterThanOrEqual(60_000);
+  });
+
+  it('a started play is still recorded when a jump begins another play during the end handling', async () => {
+    const h = harness();
+    await h.gp.enqueue([track('t1', 'One'), track('t2', 'Two'), track('t3', 'Three')]);
+    h.player.emit('start', {});
+    h.player.position = 5_000;
+    h.player.emit('update', { state: { position: 5_000 } });
+    // The stuck handler's stop is answered by hand, below.
+    h.player.stopTrack.mockImplementationOnce(() => Promise.resolve());
+    h.player.emit('stuck', { thresholdMs: 10_000 });
+    const stuck = lastPlayed(h.player);
+
+    // The "playback error" notice awaits the channel lookup; hold it open.
+    let release: () => void = () => undefined;
+    h.fetchChannel.mockImplementation(
+      () =>
+        new Promise<null>((resolve) => {
+          release = () => {
+            resolve(null);
+          };
+        }),
+    );
+    h.player.emit('end', { reason: 'stopped', track: stuck });
+    await settle();
+    // A /jump while the end handler is parked on the notice resets the stamp.
+    await h.gp.jumpTo(2);
+    release();
+    await settle();
+
+    expect(ids(h)).toContain('t1');
+  });
+
+  it('a seek that resolves after a new play began does not trust the old position', async () => {
+    const h = harness();
+    await h.gp.enqueue([track('t1', 'One'), track('t2', 'Two')]);
+    h.player.emit('start', {});
+    h.player.position = 30_000;
+    let finishSeek: () => void = () => undefined;
+    h.player.seekTo.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finishSeek = resolve;
+        }),
+    );
+    const seeking = h.gp.seekTo(10_000);
+    await h.gp.jumpTo(1);
+    h.player.emit('start', {});
+    finishSeek();
+    await seeking;
+    await h.gp.destroy();
+
+    // t2 started a moment ago; the stale 30 s must not be credited to it.
+    expect(playedMsOf(h, ids(h).indexOf('t2'))).toBeLessThan(5_000);
   });
 });

@@ -232,6 +232,12 @@ export class GuildPlayer {
   #idleTimeoutSeconds: number;
   #idleTimer: NodeJS.Timeout | undefined;
   #trackStartedAt = 0;
+  /**
+   * Whether `#player.position` belongs to the CURRENT play. Shoukaku keeps the
+   * previous track's position when a new track starts, until a player update,
+   * a seek or a start position replaces it. See `#reachedMs`.
+   */
+  #positionTrusted = false;
   /** Whether a track is actually playing right now. See `isPlaying`. */
   #playing = false;
   /** Callers waiting to hear when the next track actually starts. */
@@ -781,7 +787,10 @@ export class GuildPlayer {
     const track = this.queue.current;
     if (track === null) return null;
     if (this.isPlaying) {
+      const playSeq = this.#playSeq;
       await this.#player.seekTo(0);
+      // A new play begun during the request owns a stale position.
+      if (playSeq === this.#playSeq) this.#positionTrusted = true;
     } else {
       await this.#playTrack(track);
     }
@@ -849,7 +858,10 @@ export class GuildPlayer {
   }
 
   async seekTo(positionMs: number): Promise<void> {
+    const playSeq = this.#playSeq;
     await this.#player.seekTo(positionMs);
+    // A new play begun during the request owns a stale position.
+    if (playSeq === this.#playSeq) this.#positionTrusted = true;
     this.#emit('SEEK');
   }
 
@@ -975,11 +987,17 @@ export class GuildPlayer {
     if (inFlight !== null) {
       // This play is now accounted for; nothing may record it a second time.
       this.#endedPlaySeq = this.#playSeq;
-      const playedMs = this.#reachedMs();
-      historyWrite = this.#store
-        .recordHistory(this.guildId, this.#voiceChannelId, inFlight, { playedMs, skipped: false })
-        .catch(() => undefined);
-      this.#onTrackFinished?.(this.guildId, inFlight, { skipped: false, playedMs });
+      const play = { started: this.#playStarted(), playSeq: this.#playSeq };
+      if (!this.#skipUnstartedHistory('destroy', inFlight, play)) {
+        const playedMs = this.#reachedMs();
+        historyWrite = this.#store
+          .recordHistory(this.guildId, this.#voiceChannelId, inFlight, {
+            playedMs,
+            skipped: false,
+          })
+          .catch(() => undefined);
+        this.#onTrackFinished?.(this.guildId, inFlight, { skipped: false, playedMs });
+      }
     }
     if (options.discardQueue === true) {
       this.#discarded = true;
@@ -1094,6 +1112,11 @@ export class GuildPlayer {
   }
 
   #attachPlayerEvents(): void {
+    this.#player.on('update', () => {
+      // A player update carries the position of whatever is playing now, but
+      // only a play that has started can own it.
+      if (this.#trackStartedAt > 0) this.#positionTrusted = true;
+    });
     this.#player.on('start', () => {
       // Authoritative confirmation from Lavalink — covers any path where
       // playback began without `#playTrack` having set the flag.
@@ -1329,8 +1352,46 @@ export class GuildPlayer {
 
   /** Audio that reached the listener for the current play; see `#processTrackEnd`. */
   #reachedMs(): number {
-    const elapsedMs = this.#trackStartedAt > 0 ? Date.now() - this.#trackStartedAt : 0;
-    return Math.max(elapsedMs, this.#player.position);
+    // A play that never started reached nothing, whatever `position` says.
+    if (!this.#playStarted()) return 0;
+    const elapsedMs = Date.now() - this.#trackStartedAt;
+    // `position` is only this play's once something has set it for this play;
+    // before that it is the previous track's leftover.
+    return this.#positionTrusted ? Math.max(elapsedMs, this.#player.position) : elapsedMs;
+  }
+
+  /**
+   * Whether the current play ever produced a Lavalink `start`. `#playTrack`
+   * zeroes the stamp per play, so it is the per-play answer.
+   */
+  #playStarted(): boolean {
+    return this.#trackStartedAt > 0;
+  }
+
+  /**
+   * Shared gate for every history write: a play that never started is not
+   * recorded (a 0 ms, non-skipped user row would be read by autoplay as an
+   * anchor). Logs the omission and returns true when the write must be skipped.
+   */
+  #skipUnstartedHistory(
+    path: string,
+    track: QueuedTrack | null,
+    play: { readonly started: boolean; readonly playSeq: number },
+    endReason?: string,
+  ): boolean {
+    if (play.started) return false;
+    this.#logger.info(
+      {
+        event: 'HISTORY_SKIPPED',
+        reason: 'not-started',
+        path,
+        endReason,
+        playSeq: play.playSeq,
+        title: track?.title,
+      },
+      'Play not recorded in history: it never started',
+    );
+    return true;
   }
 
   async #processTrackEnd(reason: string, finished: QueuedTrack | null): Promise<void> {
@@ -1340,6 +1401,10 @@ export class GuildPlayer {
 
     const failureBefore = this.#failureBeforeEnd;
     this.#failureBeforeEnd = null;
+
+    // Whether THIS play started, read before any await: rescue and the
+    // notice below let a /jump begin another play, which resets the stamp.
+    const endedPlay = { started: this.#playStarted(), playSeq: this.#playSeq };
 
     // How much audio actually reached the listener.
     //
@@ -1427,7 +1492,8 @@ export class GuildPlayer {
     let historyWrite: Promise<unknown> = Promise.resolve();
     if (
       finished !== null &&
-      (reason === 'finished' || reason === 'stopped' || reason === 'loadFailed')
+      (reason === 'finished' || reason === 'stopped' || reason === 'loadFailed') &&
+      !this.#skipUnstartedHistory('track-end', finished, endedPlay, reason)
     ) {
       // The measured figure, not the wall clock: a track the source cut short
       // must not be recorded as a full play, or the taste model reads a failed
@@ -1782,19 +1848,12 @@ export class GuildPlayer {
     this.#endedPlaySeq = this.#playSeq;
     // A pending /stop snapshot is for this very play, now recorded here.
     this.#stopSnapshot = null;
-    // Only the per-play `start` stamp counts: Shoukaku keeps the previous
-    // play's `position` until the next player update, so it cannot say
-    // whether THIS play was ever heard.
-    if (this.#trackStartedAt === 0) {
-      this.#logger.info(
-        {
-          event: 'HISTORY_SKIPPED',
-          reason: 'replaced-before-start',
-          playSeq: play.playSeq,
-          title: play.track.title,
-        },
-        'Replaced play not recorded in history: it never produced audio',
-      );
+    if (
+      this.#skipUnstartedHistory('replaced', play.track, {
+        started: this.#playStarted(),
+        playSeq: play.playSeq,
+      })
+    ) {
       return;
     }
     const playedMs = this.#reachedMs();
@@ -1820,6 +1879,9 @@ export class GuildPlayer {
     // never produces audio (a double /jump) would otherwise be measured from
     // the earlier track's start. The `start` event sets it again.
     this.#trackStartedAt = 0;
+    // Only an explicit start position is this play's own; otherwise `position`
+    // still holds the previous track's until Lavalink reports a new one.
+    this.#positionTrusted = startPositionMs > 0;
     try {
       this.#playing = true;
       this.#logger.info(
