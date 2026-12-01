@@ -487,3 +487,147 @@ describe('searching providers side by side', () => {
     expect(trace.attempts[0]?.queriesRun).toBeGreaterThan(2);
   });
 });
+
+describe('seeded candidates', () => {
+  const good = (): MatchCandidate => upload('Blinding Lights', 'The Weeknd - Topic', 200_000);
+
+  it('answers from a confident seed without running any plan query', async () => {
+    const { search, calls } = catalogue({ youtube: [upload('Blinding Lights', 'x', 1_000)] });
+    const seeded = good();
+
+    const { result, trace } = await resolveWithDefaults(wanted, search, {
+      order: ['youtube'],
+      seed: { provider: 'youtube', candidates: Promise.resolve([seeded]) },
+    });
+
+    expect(result?.candidate).toBe(seeded);
+    expect(calls).toHaveLength(0);
+    expect(trace.attempts[0]?.queriesRun).toBe(0);
+    expect(trace.attempts[0]?.seeded).toBe(1);
+  });
+
+  it('keeps an unconfident seed in the pool and lets a better plan result win', async () => {
+    const weak = upload('Blinding Lights (Sped Up)', 'nightcorezone', 150_000);
+    const strong = good();
+    const { search, calls } = catalogue({ youtube: [strong] });
+
+    const { result, trace } = await resolveWithDefaults(wanted, search, {
+      order: ['youtube'],
+      seed: { provider: 'youtube', candidates: Promise.resolve([weak]) },
+    });
+
+    expect(calls.length).toBeGreaterThan(0);
+    expect(result?.candidate).toBe(strong);
+    expect(trace.attempts[0]?.considered).toBe(2);
+    expect(trace.attempts[0]?.seeded).toBe(1);
+  });
+
+  it('can still accept a seed candidate the plan results do not beat', async () => {
+    const weak = upload('Blinding Lights (Sped Up)', 'nightcorezone', 150_000);
+    const { search } = catalogue({ youtube: [] });
+
+    const { result } = await resolveWithDefaults(wanted, search, {
+      order: ['youtube'],
+      seed: { provider: 'youtube', candidates: Promise.resolve([weak, good()]) },
+    });
+
+    // The seed holds a good upload behind a bad one; ranking, not order, decides.
+    expect(result?.candidate.author).toBe('The Weeknd - Topic');
+  });
+
+  it('treats a rejected seed exactly like no seed', async () => {
+    const strong = good();
+    const { search } = catalogue({ youtube: [strong] });
+    const seed = Promise.reject(new Error('boom'));
+
+    const withSeed = await resolveWithDefaults(wanted, search, {
+      order: ['youtube'],
+      seed: { provider: 'youtube', candidates: seed },
+    });
+    const without = await resolveWithDefaults(wanted, search, { order: ['youtube'] });
+
+    expect(withSeed.result?.candidate).toBe(strong);
+    expect(withSeed.result?.score).toBe(without.result?.score);
+    expect(withSeed.trace.attempts[0]?.decision).toBe('play');
+  });
+
+  it('ignores a seed for a provider that is not in the order', async () => {
+    const { search, calls } = catalogue({ youtube: [good()] });
+    const seed = Promise.resolve([upload('Blinding Lights', 'The Weeknd', 200_000)]);
+
+    const { result, trace } = await resolveWithDefaults(wanted, search, {
+      order: ['youtube'],
+      seed: { provider: 'soundcloud', candidates: seed },
+    });
+
+    expect(result?.provider).toBe('youtube');
+    expect(calls.length).toBeGreaterThan(0);
+    expect(trace.attempts[0]?.seeded).toBeUndefined();
+  });
+
+  it('does not use a seed on the wrong provider of a multi-provider walk', async () => {
+    const { search } = catalogue({ youtube: [good()] });
+    const seed = Promise.resolve([upload('Blinding Lights', 'The Weeknd', 200_000)]);
+
+    const { trace } = await resolveWithDefaults(wanted, search, {
+      order: ['soundcloud', 'youtube'],
+      seed: { provider: 'youtube', candidates: seed },
+      headStartMs: 0,
+    });
+
+    const soundcloud = trace.attempts.find((attempt) => attempt.provider === 'soundcloud');
+    expect(soundcloud?.seeded).toBeUndefined();
+  });
+
+  it('stops waiting on a seed that never arrives and runs the plan', async () => {
+    const strong = good();
+    const { search, calls } = catalogue({ youtube: [strong] });
+    const never = new Promise<readonly MatchCandidate[]>(() => undefined);
+    const startedAt = Date.now();
+
+    const { result, trace } = await resolveWithDefaults(wanted, search, {
+      order: ['youtube'],
+      seedWaitMs: 20,
+      seed: { provider: 'youtube', candidates: never },
+    });
+
+    expect(result?.candidate).toBe(strong);
+    expect(calls.length).toBeGreaterThan(0);
+    expect(trace.attempts[0]?.seeded).toBeUndefined();
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+  });
+
+  it('does not merge a seed that arrives after the wait', async () => {
+    const strong = good();
+    const late = upload('Blinding Lights lyrics', 'someone', 200_000);
+    const { search } = catalogue({ youtube: [strong] });
+    const seed = new Promise<readonly MatchCandidate[]>((resolve) => {
+      setTimeout(() => {
+        resolve([late]);
+      }, 60);
+    });
+
+    const { trace } = await resolveWithDefaults(wanted, search, {
+      order: ['youtube'],
+      seedWaitMs: 10,
+      seed: { provider: 'youtube', candidates: seed },
+    });
+
+    expect(trace.attempts[0]?.considered).toBe(1);
+  });
+
+  it('never waits on the seed when the resolution cache already has the answer', async () => {
+    const cache = new ResolutionCache<MatchCandidate>();
+    const { search } = catalogue({ youtube: [good()] });
+    await resolveWithDefaults(wanted, search, { order: ['youtube'], cache });
+
+    const never = new Promise<readonly MatchCandidate[]>(() => undefined);
+    const { trace } = await resolveWithDefaults(wanted, search, {
+      order: ['youtube'],
+      cache,
+      seed: { provider: 'youtube', candidates: never },
+    });
+
+    expect(trace.cached).toBe(true);
+  });
+});

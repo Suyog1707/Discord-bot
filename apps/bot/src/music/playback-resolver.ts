@@ -23,6 +23,15 @@
  * alongside it as soon as the quiet one is unsure, so a fall-through no longer
  * pays for every SoundCloud query before YouTube has even been asked.
  *
+ * A caller may also hand in a *seed*: one provider's candidate list that it
+ * started searching before the track's identity was known (the `/play` path
+ * fires a search on the first provider in the auto order for the typed text
+ * while the Spotify lookup is still in flight). The seed is pooled with that
+ * provider's own query-plan results and judged by the very same matcher, so it
+ * can only save time: a confident seed answers without a single plan query,
+ * and an unconfident one is just extra candidates for the normal plan to be
+ * ranked alongside.
+ *
  * Falling through both is a legitimate outcome. Nothing here will play a
  * low-confidence match because something had to be played: a wrong song is a
  * worse answer than an honest "no reliable version found", and it is also a
@@ -63,6 +72,17 @@ export const DEFAULT_PROVIDER_ORDER: readonly PlaybackProvider[] = ['youtube', '
  */
 export const PROVIDER_HEAD_START_MS = 700;
 
+/**
+ * The longest a provider waits on a pre-fetched seed before running its own
+ * query plan without it.
+ *
+ * The seed was started before the track was even identified, so one still
+ * pending by the time the plan would begin is the slow case, and a plan query
+ * is about as fast as the seed would have been. Unbounded, a hung search would
+ * hold the provider's plan back for the whole Lavalink REST timeout (15 s).
+ */
+export const SEED_WAIT_MS = 400;
+
 /** How many of a provider's queries run together after its first. */
 const QUERY_BATCH_SIZE = 2;
 
@@ -95,6 +115,8 @@ export interface ProviderAttempt {
   readonly provider: PlaybackProvider;
   readonly queriesRun: number;
   readonly considered: number;
+  /** How many of `considered` came from a pre-fetched seed rather than the query plan. */
+  readonly seeded?: number;
   /** Up to a handful of the most interesting refusals, best-scoring first. */
   readonly rejected: readonly { readonly title: string; readonly reason: string }[];
   readonly best: {
@@ -137,6 +159,30 @@ export interface ResolveOptions<T extends MatchCandidate = MatchCandidate> {
    * Defaults to {@link PROVIDER_HEAD_START_MS}.
    */
   readonly headStartMs?: number | undefined;
+  /** How long to wait on `seed` before ignoring it. Defaults to {@link SEED_WAIT_MS}. */
+  readonly seedWaitMs?: number | undefined;
+  /**
+   * Candidates for one provider that the caller already started fetching.
+   *
+   * Exists to overlap work the caller was doing anyway (identifying the track)
+   * with the first provider search, instead of running them back to back. The
+   * candidates are pooled with, and ranked exactly like, that provider's
+   * query-plan results — same matcher, weights, vetoes and thresholds — so a
+   * seed can never get something accepted that the plan-only pool would not
+   * have accepted; it only changes how soon an answer is available. If the
+   * seed is confident the plan is skipped entirely; otherwise the plan runs as
+   * usual with the seed candidates still in the pool. A seed that has not
+   * arrived within `seedWaitMs` is abandoned for this resolution, and its late
+   * results are not merged.
+   *
+   * A seed for a provider that is not in `order` is ignored, and a rejected
+   * promise is treated as an empty seed (never a failure). It is awaited only
+   * once the resolution cache has missed, so a cache hit never waits on it.
+   * The caller owns the promise: it must already have a rejection handler
+   * attached if it can fail.
+   */
+  readonly seed?:
+    { readonly provider: PlaybackProvider; readonly candidates: Promise<readonly T[]> } | undefined;
 }
 
 const DEFAULT_WEIGHTS: Record<PlaybackProvider, MatchWeights> = {
@@ -223,6 +269,7 @@ type ProviderOutcome<T extends MatchCandidate> =
       readonly ranked: readonly ScoredCandidate<T>[];
       readonly queriesRun: number;
       readonly pooled: number;
+      readonly seeded: number;
     }
   | { readonly kind: 'failed'; readonly error: unknown };
 
@@ -234,6 +281,11 @@ type ProviderOutcome<T extends MatchCandidate> =
  * runs in pairs. Those are the tracks the first query got wrong — soundtracks,
  * collaborations, titles that are also films — where the plan is long and
  * waiting on each search in turn was most of the delay.
+ *
+ * A pre-fetched `seed` for this provider is judged before the plan. It goes
+ * through the same dedupe and the same ranking as plan results, so it is just
+ * a head start on the pool: if it is already confident no plan query runs, and
+ * if not it stays in the pool the plan's results are ranked against.
  */
 async function searchProvider<T extends MatchCandidate>(
   wanted: CanonicalTrack,
@@ -241,15 +293,61 @@ async function searchProvider<T extends MatchCandidate>(
   search: ProviderSearch<T>,
   matchOptions: MatchOptions,
   control: SearchControl,
+  seed?: Promise<readonly T[]>,
+  seedWaitMs: number = SEED_WAIT_MS,
 ): Promise<{
   readonly ranked: readonly ScoredCandidate<T>[];
   readonly queriesRun: number;
   readonly pooled: number;
+  readonly seeded: number;
 }> {
   const seen = new Set<string>();
   const pool: T[] = [];
   let ranked: readonly ScoredCandidate<T>[] = [];
   let queriesRun = 0;
+  let seeded = 0;
+
+  if (seed !== undefined) {
+    // A seed is an optimisation, so its failure must be indistinguishable from
+    // not having one — never a provider outage and never a thrown error.
+    let seedCandidates: readonly T[] = [];
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      // Bounded: a hung seed must not hold back the plan it was meant to speed up.
+      const timedOut = Symbol('seed-timeout');
+      const waited = await Promise.race([
+        seed,
+        new Promise<typeof timedOut>((resolve) => {
+          timer = setTimeout(() => {
+            resolve(timedOut);
+          }, seedWaitMs);
+          timer.unref();
+        }),
+      ]);
+      if (waited === timedOut) {
+        logger.debug({ provider, seedWaitMs }, 'Seed search too slow; using the query plan alone');
+      } else {
+        seedCandidates = waited;
+      }
+    } catch (error) {
+      logger.debug({ err: error, provider }, 'Seed search failed; using the query plan alone');
+    } finally {
+      clearTimeout(timer);
+    }
+    for (const result of seedCandidates) {
+      if (seen.has(result.identifier)) continue;
+      seen.add(result.identifier);
+      pool.push(result);
+    }
+    seeded = pool.length;
+    if (pool.length > 0) {
+      ranked = rankCandidates(wanted, pool, matchOptions);
+      if (isConfident(ranked[0], matchOptions.weights)) {
+        return { ranked, queriesRun, pooled: pool.length, seeded };
+      }
+      control.onUnsure();
+    }
+  }
 
   const plan = queryPlan(wanted, provider);
   let next = 0;
@@ -279,7 +377,7 @@ async function searchProvider<T extends MatchCandidate>(
     control.onUnsure();
   }
 
-  return { ranked, queriesRun, pooled: pool.length };
+  return { ranked, queriesRun, pooled: pool.length, seeded };
 }
 
 function summariseRejections<T extends MatchCandidate>(
@@ -396,10 +494,20 @@ export async function resolvePlayback<T extends MatchCandidate>(
       officialChannelTokens: options.officialChannelTokens,
     };
     try {
-      const searched = await searchProvider(wanted, run.provider, search, matchOptions, {
-        onUnsure: startNext,
-        isStopped: () => stopped.value,
-      });
+      const searched = await searchProvider(
+        wanted,
+        run.provider,
+        search,
+        matchOptions,
+        {
+          onUnsure: startNext,
+          isStopped: () => stopped.value,
+        },
+        // Only the provider the seed was fetched from may use it: candidates
+        // from one catalogue are not evidence about another.
+        options.seed?.provider === run.provider ? options.seed.candidates : undefined,
+        options.seedWaitMs,
+      );
       return { kind: 'searched', ...searched };
     } catch (error) {
       // An outage is as unsure as a provider gets: the next one should not
@@ -438,13 +546,14 @@ export async function resolvePlayback<T extends MatchCandidate>(
       );
       continue;
     }
-    const { ranked, queriesRun, pooled } = outcome;
+    const { ranked, queriesRun, pooled, seeded } = outcome;
 
     const best = ranked.find((entry) => entry.rejected === null);
     const attempt: ProviderAttempt = {
       provider,
       queriesRun,
       considered: pooled,
+      ...(seeded > 0 ? { seeded } : {}),
       rejected: summariseRejections(ranked),
       best:
         best === undefined
@@ -522,7 +631,8 @@ export function formatResolutionTrace(trace: ResolutionTrace): string {
     const name = attempt.provider === 'soundcloud' ? 'SoundCloud' : 'YouTube';
     lines.push(
       '',
-      `${name} candidates: ${String(attempt.considered)} (${String(attempt.queriesRun)} queries)`,
+      `${name} candidates: ${String(attempt.considered)} (${String(attempt.queriesRun)} queries` +
+        `${attempt.seeded === undefined ? '' : `, ${String(attempt.seeded)} from seed`})`,
     );
     if (attempt.decision === 'provider-error') {
       lines.push(`  provider error: ${attempt.error ?? 'unknown'}`);

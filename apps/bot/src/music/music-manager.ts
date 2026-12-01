@@ -78,7 +78,12 @@ import {
 } from './candidate-matcher.js';
 import { AUTOPLAY_WEIGHTS } from './match-config.js';
 import { identifyCanonicalTrack } from './metadata-providers.js';
-import { resolvePlayback, ResolutionCache, type ResolvedPlayback } from './playback-resolver.js';
+import {
+  resolvePlayback,
+  ResolutionCache,
+  type ResolvedPlayback,
+  type ResolveOptions,
+} from './playback-resolver.js';
 import { getResolutionSettings, providerOrderFor } from './resolution-settings.js';
 import { explainSoundcloudLinkFailure, soundcloudSearchRefusal } from './soundcloud.js';
 import type { SpotifyResolution, SpotifyTrackMeta } from './spotify-resolver.js';
@@ -239,6 +244,9 @@ export type PlaybackPreference = 'auto' | PlaybackProvider;
 interface LavalinkCandidate extends MatchCandidate {
   readonly track: LavalinkTrack;
 }
+
+/** A search already in flight for one provider; see `ResolveOptions.seed`. */
+type ResolveSeed = NonNullable<ResolveOptions<LavalinkCandidate>['seed']>;
 
 function toCandidate(track: LavalinkTrack): LavalinkCandidate {
   return {
@@ -1727,6 +1735,12 @@ export class MusicManager {
        * request.
        */
       readonly bypassCache?: boolean;
+      /**
+       * A search for this same recording that is already running — see
+       * `#startSpeculativeSearch`. Handed to the resolver as
+       * a seed; only the free-text `/play` path ever sets it.
+       */
+      readonly seed?: ResolveSeed | undefined;
     } = {},
   ): Promise<ResolvedPlayback<LavalinkCandidate> | null> {
     const settings = getResolutionSettings();
@@ -1747,6 +1761,7 @@ export class MusicManager {
         officialChannelTokens: settings.officialChannelTokens,
         requestedVariants: options.requestedVariants,
         acceptScore: options.acceptScore,
+        seed: options.seed,
         ...(options.bypassCache === true ? {} : { cache: this.#resolutionCache }),
       },
     );
@@ -1797,6 +1812,13 @@ export class MusicManager {
     requestedBy: { readonly id: string; readonly name: string },
     onBatch?: (tracks: readonly QueuedTrack[]) => Promise<void>,
     preference: PlaybackPreference = 'auto',
+    /**
+     * A speculative search for the typed text; see {@link ResolveSeed}. Only
+     * valid for a single-track batch: the search was for one recording, and
+     * handing it to every track of a larger batch would pool unrelated results
+     * into each of their rankings.
+     */
+    seed?: ResolveSeed,
   ): Promise<SpotifyBackgroundResolution> {
     if (metadata.length === 0) {
       return { sourceTrackCount: 0, resolvedTrackCount: 0, failedTrackCount: 0 };
@@ -1818,7 +1840,7 @@ export class MusicManager {
         batch.map(async (meta): Promise<QueuedTrack | null> => {
           const wanted = canonicalFromSpotify(meta);
           try {
-            const resolved = await this.#resolvePlayable(node, wanted, { preference });
+            const resolved = await this.#resolvePlayable(node, wanted, { preference, seed });
             if (resolved === null) return null;
             perProvider.set(resolved.provider, (perProvider.get(resolved.provider) ?? 0) + 1);
             return this.#queuedFromResolution(resolved, wanted, requestedBy, 'spotify');
@@ -1869,6 +1891,12 @@ export class MusicManager {
     preference: PlaybackPreference = 'auto',
     /** The metadata, when a search already returned it; otherwise fetched. */
     known?: SpotifyResolution,
+    /**
+     * A search already started for the typed text, used only when `known` is a
+     * single track: albums, playlists and artists resolve other recordings, so
+     * the text's search results say nothing about them.
+     */
+    seed?: ResolveSeed,
   ): Promise<ResolveResult> {
     if (this.shoukaku.getIdealNode() === undefined) {
       throw new UpstreamError('The music server is not available right now. Try again shortly.');
@@ -1901,7 +1929,13 @@ export class MusicManager {
     };
 
     let consumed = hasMore ? Math.min(1, firstPage.length) : firstPage.length;
-    await this.#matchSpotifyTracks(firstPage.slice(0, consumed), requestedBy, collect, preference);
+    await this.#matchSpotifyTracks(
+      firstPage.slice(0, consumed),
+      requestedBy,
+      collect,
+      preference,
+      seed,
+    );
     // The very first track can be unmatchable; widen until something plays.
     while (headTracks.length === 0 && consumed < firstPage.length) {
       const batch = firstPage.slice(consumed, consumed + batchSize);
@@ -2725,6 +2759,16 @@ export class MusicManager {
     // Free text. Identity first, playback second — see `canonical-track.ts`.
     const requestedVariants = requestedVariantsOf(input);
 
+    // Start the first playback provider's search for the typed text *now*,
+    // while Spotify is still being asked what the text means. For a typed
+    // query the two used to run back to back (Spotify ~300-450 ms, then the
+    // first YouTube search ~250-320 ms); the resolver now judges this search's
+    // results alongside its own query plan, so the wait is the longer of the
+    // two rather than the sum. The resolution cache is keyed by canonical
+    // identity, which is not known until Spotify answers, so it cannot be
+    // consulted first; the resolver checks it before it ever awaits the seed.
+    const seed = this.#startSpeculativeSearch(node, input, source);
+
     // Spotify is the canonical catalogue and the only one of the three that
     // can answer with an album, an artist or a playlist rather than a single
     // track, so it keeps its own path.
@@ -2734,7 +2778,15 @@ export class MusicManager {
         // A track hit already carries the track, so it is not fetched again.
         const known: SpotifyResolution | undefined =
           hit.track === undefined ? undefined : { tracks: [hit.track], collectionName: null };
-        return await this.#resolveSpotify(hit.url, requestedBy, source, known);
+        // Only a single track is the recording the typed text names; the seed
+        // means nothing for a collection's tracks.
+        return await this.#resolveSpotify(
+          hit.url,
+          requestedBy,
+          source,
+          known,
+          hit.track === undefined ? undefined : seed,
+        );
       } catch (error) {
         // The catalogue had a match but nothing playable came of it. The other
         // metadata providers still get their turn below.
@@ -2756,6 +2808,7 @@ export class MusicManager {
       const track = await this.#resolveIdentified(node, identified, requestedBy, {
         preference: source,
         requestedVariants,
+        seed,
       });
       if (track !== null) return { tracks: [track], playlistName: null };
       logger.debug(
@@ -2781,10 +2834,46 @@ export class MusicManager {
       // are simply absent, so holding this to the full threshold would reject
       // everything. The vetoes and the ranking are unchanged.
       acceptScore: UNIDENTIFIED_ACCEPT_SCORE,
+      // The query is the identity here, so the speculative search for it is
+      // exactly the evidence this resolution wants.
+      seed,
     });
     if (track !== null) return { tracks: [track], playlistName: null };
 
     throw new NotFoundError('No reliable playable version of that track was found.');
+  }
+
+  /**
+   * Begin the first playback provider's search for typed text before the
+   * track's identity is known.
+   *
+   * Only for `source: 'auto'` free text: a pinned `youtube` / `soundcloud`
+   * request is left exactly as it was, and callers invoke this only after the
+   * SoundCloud refusal and the Spotify-link / URL checks, so those paths never
+   * start a search. The query is the trimmed text, which is what the
+   * query-as-identity fallback's plan leads with, so the search cache is shared.
+   *
+   * The returned promise never rejects: a failure here must neither fail the
+   * command nor surface as an unhandled rejection, and it simply seeds
+   * nothing.
+   *
+   * @returns The seed to hand to the resolver, or undefined when none applies.
+   */
+  #startSpeculativeSearch(
+    node: Node,
+    input: string,
+    source: PlaybackPreference,
+  ): ResolveSeed | undefined {
+    if (source !== 'auto') return undefined;
+    const provider = providerOrderFor('auto', getResolutionSettings())[0];
+    if (provider === undefined) return undefined;
+    const candidates = this.#providerSearch(node)(input.trim(), provider).catch(
+      (error: unknown): readonly LavalinkCandidate[] => {
+        logger.debug({ err: error, query: input.trim(), provider }, 'Speculative search failed');
+        return [];
+      },
+    );
+    return { provider, candidates };
   }
 
   /**
@@ -2802,6 +2891,7 @@ export class MusicManager {
       readonly preference: PlaybackPreference;
       readonly requestedVariants?: ReadonlySet<string> | undefined;
       readonly acceptScore?: number | undefined;
+      readonly seed?: ResolveSeed | undefined;
     },
   ): Promise<QueuedTrack | null> {
     const resolved = await this.#resolvePlayable(node, wanted, options);

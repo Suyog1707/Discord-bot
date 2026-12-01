@@ -1,0 +1,279 @@
+import type { Client } from 'discord.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { canonicalTrack } from './canonical-track.js';
+import type { SpotifySearchMatch, SpotifyTrackMeta } from './spotify-resolver.js';
+
+/**
+ * `MusicManager` is constructed here against fakes at its three edges — the
+ * Lavalink node (a fake `shoukaku`), the Spotify catalogue and the other
+ * metadata providers — while the resolver, matcher, settings and search cache
+ * are the real ones. What these tests pin is the ordering of `resolve`:
+ * a typed query must start its first playback search before the Spotify lookup
+ * has answered, and every other input shape must not.
+ */
+const mocks = vi.hoisted(() => ({
+  searchSpotifyBest: vi.fn<(query: string) => Promise<unknown>>(),
+  identifyCanonicalTrack: vi.fn<(query: string) => Promise<unknown>>(),
+  nodeResolve: vi.fn<(query: string) => Promise<unknown>>(),
+  getIdealNode: vi.fn<() => unknown>(),
+}));
+
+vi.mock('shoukaku', async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  class FakeShoukaku {
+    readonly nodes = new Map<string, unknown>();
+    getIdealNode = mocks.getIdealNode;
+    on(): this {
+      return this;
+    }
+  }
+  return {
+    ...actual,
+    Shoukaku: FakeShoukaku,
+    Connectors: {
+      DiscordJS: class FakeConnector {
+        readonly fake = true;
+      },
+    },
+  };
+});
+
+vi.mock('./spotify-resolver.js', async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return { ...actual, searchSpotifyBest: mocks.searchSpotifyBest };
+});
+
+vi.mock('./metadata-providers.js', async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return { ...actual, identifyCanonicalTrack: mocks.identifyCanonicalTrack };
+});
+
+vi.mock('../config/env.js', async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
+    getEnv: () => ({
+      LOG_LEVEL: 'fatal',
+      PLAYBACK_PROVIDER_ORDER: 'youtube',
+      SOUNDCLOUD_ENABLED: false,
+      SPOTIFY_RESOLVE_CONCURRENCY: 3,
+    }),
+  };
+});
+
+const { MusicManager } = await import('./music-manager.js');
+const { resetResolutionSettings } = await import('./resolution-settings.js');
+
+const requestedBy = { id: 'u1', name: 'tester' };
+
+const spotifyTrack: SpotifyTrackMeta = {
+  title: 'Blinding Lights',
+  artist: 'The Weeknd',
+  durationMs: 200_000,
+  artworkUrl: null,
+  isrc: 'USUM71900028',
+  album: 'After Hours',
+  spotifyId: 'abc',
+  spotifyUrl: 'https://open.spotify.com/track/abc',
+};
+
+function lavalinkTrack(title: string, author: string, identifier: string): unknown {
+  return {
+    encoded: `enc-${identifier}`,
+    pluginInfo: {},
+    info: {
+      identifier,
+      isSeekable: true,
+      author,
+      length: 200_000,
+      isStream: false,
+      position: 0,
+      title,
+      uri: `https://youtube.com/watch?v=${identifier}`,
+      sourceName: 'youtube',
+      artworkUrl: null,
+      isrc: null,
+    },
+  };
+}
+
+function searchResponse(...tracks: unknown[]): unknown {
+  return { loadType: 'search', data: tracks };
+}
+
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve: (value: T) => void = () => undefined;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+function makeManager(): InstanceType<typeof MusicManager> {
+  return new MusicManager({
+    client: {} as Client,
+    node: { name: 'main', url: 'localhost:2333', auth: 'x', secure: false },
+    store: {} as never,
+    guilds: {} as never,
+    spotify: {} as never,
+  });
+}
+
+const goodUpload = lavalinkTrack('Blinding Lights (Official Audio)', 'The Weeknd - Topic', 'good');
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  resetResolutionSettings();
+  mocks.getIdealNode.mockReturnValue({ rest: { resolve: mocks.nodeResolve } });
+  mocks.nodeResolve.mockResolvedValue(searchResponse(goodUpload));
+  mocks.identifyCanonicalTrack.mockResolvedValue(null);
+});
+
+describe('MusicManager.resolve speculative search', () => {
+  it('starts the first provider search before Spotify has answered', async () => {
+    const spotify = deferred<SpotifySearchMatch | null>();
+    mocks.searchSpotifyBest.mockReturnValue(spotify.promise);
+
+    const pending = makeManager().resolve('blinding lights the weeknd', requestedBy);
+    // Let any synchronous / microtask work run; Spotify is still unresolved.
+    await Promise.resolve();
+
+    expect(mocks.searchSpotifyBest).toHaveBeenCalledTimes(1);
+    expect(mocks.nodeResolve).toHaveBeenCalledTimes(1);
+    expect(mocks.nodeResolve).toHaveBeenCalledWith('ytsearch:blinding lights the weeknd');
+
+    spotify.resolve({
+      kind: 'track',
+      url: spotifyTrack.spotifyUrl ?? '',
+      name: spotifyTrack.title,
+      artist: spotifyTrack.artist,
+      track: spotifyTrack,
+    });
+    const result = await pending;
+
+    // The seed was confident for the identified track, so no second search ran.
+    expect(result.tracks).toHaveLength(1);
+    expect(result.tracks[0]?.title).toBe('Blinding Lights');
+    expect(mocks.nodeResolve).toHaveBeenCalledTimes(1);
+  });
+
+  it('survives a failing speculative search', async () => {
+    mocks.nodeResolve.mockRejectedValueOnce(new Error('lavalink down'));
+    mocks.searchSpotifyBest.mockResolvedValue({
+      kind: 'track',
+      url: spotifyTrack.spotifyUrl ?? '',
+      name: spotifyTrack.title,
+      artist: spotifyTrack.artist,
+      track: spotifyTrack,
+    });
+    mocks.nodeResolve.mockResolvedValue(searchResponse(goodUpload));
+
+    const result = await makeManager().resolve('blinding lights the weeknd', requestedBy);
+
+    // The plan ran its own searches and found the track as if no seed existed.
+    expect(result.tracks[0]?.title).toBe('Blinding Lights');
+    expect(mocks.nodeResolve.mock.calls.length).toBeGreaterThan(1);
+  });
+
+  it('seeds the query-as-identity fallback when Spotify has no match', async () => {
+    mocks.searchSpotifyBest.mockResolvedValue(null);
+    mocks.nodeResolve.mockResolvedValue(searchResponse());
+    // The raw-text search ran speculatively and is reused by the fallback's
+    // plan through the search cache; the outcome (a miss) is not the point.
+    await makeManager()
+      .resolve('some album', requestedBy)
+      .catch(() => undefined);
+    // Exactly once: the fallback's plan reuses the speculative search (through
+    // the seed or the search cache) instead of asking Lavalink the same thing again.
+    const raw = mocks.nodeResolve.mock.calls.filter(([query]) => query === 'ytsearch:some album');
+    expect(raw).toHaveLength(1);
+  });
+
+  it('does not seed a Spotify collection hit', async () => {
+    mocks.searchSpotifyBest.mockResolvedValue({
+      kind: 'album',
+      url: 'https://open.spotify.com/album/xyz',
+      name: 'After Hours',
+      artist: 'The Weeknd',
+    });
+    const spotifyModule = await import('./spotify-resolver.js');
+    vi.spyOn(spotifyModule, 'resolveSpotifyUrl').mockResolvedValue({
+      tracks: [spotifyTrack],
+      collectionName: 'After Hours',
+    });
+
+    await makeManager().resolve('after hours', requestedBy);
+
+    // The raw-text search returns a confident upload for the album's track. Had
+    // it been used as that track's seed, no further query would have run; the
+    // plan's own ISRC query running proves the collection got no seed.
+    const queries = mocks.nodeResolve.mock.calls.map(([query]) => query);
+    expect(queries).toContain('ytsearch:after hours');
+    expect(queries).toContain(`ytsearch:${spotifyTrack.isrc ?? ''}`);
+  });
+
+  it('hands the seed to the identified-track fallback', async () => {
+    mocks.searchSpotifyBest.mockResolvedValue(null);
+    mocks.identifyCanonicalTrack.mockResolvedValue(
+      canonicalTrack({
+        title: 'Blinding Lights',
+        artist: 'The Weeknd',
+        durationMs: 200_000,
+        isrc: 'USUM71900028',
+        provider: 'deezer',
+      }),
+    );
+
+    const result = await makeManager().resolve('blinding lights', requestedBy);
+
+    expect(result.tracks).toHaveLength(1);
+    // Only the speculative search ran: the confident seed answered the
+    // identified track without a single plan query.
+    expect(mocks.nodeResolve).toHaveBeenCalledTimes(1);
+    expect(mocks.nodeResolve).toHaveBeenCalledWith('ytsearch:blinding lights');
+  });
+
+  it('does not start one for a pinned source', async () => {
+    mocks.searchSpotifyBest.mockReturnValue(new Promise(() => undefined));
+
+    void makeManager().resolve('blinding lights', requestedBy, 'youtube');
+    await Promise.resolve();
+
+    expect(mocks.searchSpotifyBest).toHaveBeenCalledTimes(1);
+    expect(mocks.nodeResolve).not.toHaveBeenCalled();
+  });
+
+  it('does not start one for a direct URL', async () => {
+    mocks.nodeResolve.mockResolvedValue(searchResponse());
+
+    await makeManager()
+      .resolve('https://example.com/song.mp3', requestedBy)
+      .catch(() => undefined);
+
+    expect(mocks.searchSpotifyBest).not.toHaveBeenCalled();
+    // The one lookup is the direct load of the URL itself, not a text search.
+    expect(mocks.nodeResolve).toHaveBeenCalledTimes(1);
+    expect(mocks.nodeResolve).toHaveBeenCalledWith('https://example.com/song.mp3');
+  });
+
+  it('does not start one for a Spotify link', async () => {
+    mocks.nodeResolve.mockResolvedValue(searchResponse(goodUpload));
+    const resolveSpotify = vi.spyOn(await import('./spotify-resolver.js'), 'resolveSpotifyUrl');
+    resolveSpotify.mockResolvedValue({ tracks: [spotifyTrack], collectionName: null });
+
+    await makeManager().resolve('https://open.spotify.com/track/abc', requestedBy);
+
+    expect(mocks.searchSpotifyBest).not.toHaveBeenCalled();
+    // Exactly what the unseeded resolver makes for this track: its ISRC query,
+    // which the confident upload answers. A speculative raw-text search would
+    // have been a second, different call.
+    expect(mocks.nodeResolve.mock.calls.map(([query]) => query)).toEqual([
+      `ytsearch:${spotifyTrack.isrc ?? ''}`,
+    ]);
+  });
+});
