@@ -32,7 +32,7 @@ export function claimInteraction(id: string): boolean {
 }
 
 /** Discord: the interaction id is unknown, or its acknowledgement window closed. */
-const UNKNOWN_INTERACTION = 10062;
+export const UNKNOWN_INTERACTION = 10062;
 /** Discord: this interaction was already acknowledged. */
 const ALREADY_ACKNOWLEDGED = 40060;
 

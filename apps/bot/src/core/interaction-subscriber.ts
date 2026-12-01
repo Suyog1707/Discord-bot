@@ -31,6 +31,7 @@ import {
 import { getLogger } from '../lib/logger.js';
 
 import type { BotClient } from './bot-client.js';
+import { waitForDiscordAck } from './discord-ack.js';
 import { dispatchChatInputCommand } from './dispatch-command.js';
 import { dispatchMusicComponent, isMusicComponent } from './dispatch-component.js';
 import {
@@ -231,10 +232,45 @@ export class InteractionSubscriber {
       return;
     }
 
+    // Started now, so it is usually settled by the time the command has
+    // anything to say; only the command's responses wait on it.
+    const acknowledged =
+      envelope.ackPending === true
+        ? waitForDiscordAck(
+            envelope.payload.id,
+            {
+              get: (key) => this.#writer.get(key),
+              sleep: (ms) =>
+                new Promise((resolve) => {
+                  setTimeout(resolve, ms);
+                }),
+              timeout: (ms) => {
+                let timer: NodeJS.Timeout | undefined;
+                const promise = new Promise<void>((resolve) => {
+                  timer = setTimeout(resolve, ms);
+                });
+                return {
+                  promise,
+                  cancel: () => {
+                    clearTimeout(timer);
+                  },
+                };
+              },
+              now: Date.now,
+            },
+            routedLogger,
+          )
+        : undefined;
+
+    // A copy observes the rejection, so a throw before any response is held
+    // cannot leave it unhandled; the original still rejects held responses.
+    acknowledged?.catch(() => undefined);
+
     const interaction = rehydrateChatInputInteraction(
       this.#client,
       envelope.payload as unknown as APIChatInputApplicationCommandInteraction,
       envelope.deferral,
+      acknowledged,
     );
     markRouted(interaction, {
       routedAt: envelope.routedAt,

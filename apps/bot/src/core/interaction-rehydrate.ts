@@ -49,16 +49,19 @@ type InteractionConstructor = new (
 const Construct = ChatInputCommandInteraction as unknown as InteractionConstructor;
 
 /**
- * Rebuild an interaction the router already acknowledged.
+ * Rebuild an interaction the router has acknowledged (or is acknowledging).
  *
  * @param deferral What the router actually sent, not what this bot would have
  * chosen. If the two disagreed, `rejectGuard` would try to delete a public
  * placeholder that was never public and Discord would answer 404.
+ * @param acknowledged Given when the router's acknowledgement may still be in
+ * flight: responses wait for it (see `holdResponsesUntil`).
  */
 export function rehydrateChatInputInteraction(
   client: Client<true>,
   payload: APIChatInputApplicationCommandInteraction,
   deferral: DeferralMode,
+  acknowledged?: Promise<void>,
 ): ChatInputCommandInteraction {
   const interaction = new Construct(client, payload);
 
@@ -76,7 +79,42 @@ export function rehydrateChatInputInteraction(
   interaction.replied = false;
   interaction.ephemeral = deferral === 'ephemeral';
 
+  if (acknowledged !== undefined) holdResponsesUntil(interaction, acknowledged);
+
   return interaction;
+}
+
+/** Every method that talks to the interaction's reply webhook. */
+const RESPONSE_METHODS = ['editReply', 'followUp', 'deleteReply', 'fetchReply'] as const;
+
+/**
+ * Make every response wait for the router's acknowledgement.
+ *
+ * The router hands a fresh command over before Discord has confirmed its
+ * "thinking…", so the command can join voice and search during that round
+ * trip. Answering is the one thing that cannot start early — there is no
+ * original reply to edit until the acknowledgement lands — so only the
+ * response methods are held, on this one instance. Everything else, and every
+ * command file, runs exactly as before.
+ *
+ * `acknowledged` rejects when the acknowledgement failed; the held call then
+ * rejects with it, the same way the call itself would have failed.
+ */
+function holdResponsesUntil(
+  interaction: ChatInputCommandInteraction,
+  acknowledged: Promise<void>,
+): void {
+  // Nothing may be left unobserved while no response has asked yet.
+  acknowledged.catch(() => undefined);
+  const target = interaction as unknown as Record<string, (...args: unknown[]) => unknown>;
+  for (const name of RESPONSE_METHODS) {
+    const original = target[name];
+    if (typeof original !== 'function') continue;
+    target[name] = async (...args: unknown[]) => {
+      await acknowledged;
+      return original.apply(interaction, args);
+    };
+  }
 }
 
 type ComponentConstructor = new (

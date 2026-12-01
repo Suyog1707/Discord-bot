@@ -24,7 +24,10 @@
  */
 import {
   buildFleet,
+  DISCORD_ACK_OUTCOME,
+  DISCORD_ACK_TTL_SECONDS,
   decodeInteractionEnvelope,
+  discordAckKey,
   interactionAckKey,
   routeInteraction,
   type BotPresence,
@@ -41,6 +44,7 @@ import type { BotClient } from './bot-client.js';
 import { dispatchChatInputCommand } from './dispatch-command.js';
 import { FleetUnavailableError, type FleetSnapshot } from './gateway-fleet.js';
 import {
+  OVERLAP_MAX_AGE_MS,
   PICKUP_CHECKS_MS,
   routeGatewayCommand,
   routeGatewayComponent,
@@ -153,6 +157,10 @@ function fakeRedis(ack: string | null = 'player-2') {
       order.push(`redis.get:${key}`);
       return Promise.resolve(ack);
     }),
+    set: vi.fn((key: string, value: string, ..._rest: unknown[]) => {
+      order.push(`redis.set:${key}:${value}`);
+      return Promise.resolve('OK');
+    }),
   };
 }
 
@@ -243,7 +251,12 @@ interface FakeCommandInteraction {
 }
 
 function fakeCommand(
-  options: { voiceChannelId?: string | null; guildId?: string | null; id?: string } = {},
+  options: {
+    voiceChannelId?: string | null;
+    guildId?: string | null;
+    id?: string;
+    createdTimestamp?: number;
+  } = {},
 ): FakeCommandInteraction & ChatInputCommandInteraction {
   const voice = 'voiceChannelId' in options ? options.voiceChannelId : VOICE;
   const guildId = 'guildId' in options ? (options.guildId ?? null) : GUILD;
@@ -251,7 +264,7 @@ function fakeCommand(
     id: options.id ?? 'int-1',
     commandName: 'play',
     guildId,
-    createdTimestamp: NOW - 50,
+    createdTimestamp: options.createdTimestamp ?? NOW - 50,
     deferred: false,
     replied: false,
     user: { id: USER },
@@ -569,15 +582,185 @@ describe('routeGatewayCommand', () => {
     ).resolves.toBeUndefined();
   });
 
-  it('stops when the interaction is already dead at acknowledgement', async () => {
+  it('still hands a fresh command over when its acknowledgement is dead, and records that', async () => {
     const router = deps();
     const interaction = fakeCommand();
+    interaction.deferReply.mockRejectedValue(Object.assign(new Error('Unknown'), { code: 10062 }));
+    const redis = fakeRedis();
+
+    await routeGatewayCommand(fakeClient({ redis }), interaction, fakeLogger(), router);
+
+    expect(router.claimAndHandOver).toHaveBeenCalledTimes(1);
+    expect(envelopeHandedTo(router, 'claimAndHandOver').envelope?.ackPending).toBe(true);
+    expect(redis.set).toHaveBeenCalledWith(
+      discordAckKey('int-1'),
+      DISCORD_ACK_OUTCOME.dead,
+      'EX',
+      DISCORD_ACK_TTL_SECONDS,
+    );
+    expect(interaction.editReply).not.toHaveBeenCalled();
+    expect(router.sleep).not.toHaveBeenCalled();
+    expect(dispatchChatInputCommand).not.toHaveBeenCalled();
+  });
+
+  it('warns that the bot will not reply when a fresh command was handed over but not acknowledged', async () => {
+    const logger = fakeLogger();
+    const interaction = fakeCommand();
+    interaction.deferReply.mockRejectedValue(Object.assign(new Error('Unknown'), { code: 10062 }));
+
+    await routeGatewayCommand(fakeClient(), interaction, logger, deps());
+
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.anything(),
+      'Acknowledgement failed after the hand-over; the bot will not reply',
+    );
+  });
+
+  it('stops before the hand-over when an old command is already dead at acknowledgement', async () => {
+    const router = deps();
+    const interaction = fakeCommand({ createdTimestamp: NOW - OVERLAP_MAX_AGE_MS - 1 });
     interaction.deferReply.mockRejectedValue(Object.assign(new Error('Unknown'), { code: 10062 }));
 
     await routeGatewayCommand(fakeClient(), interaction, fakeLogger(), router);
 
     expect(router.readFleet).not.toHaveBeenCalled();
+    expect(router.claimAndHandOver).not.toHaveBeenCalled();
+    expect(router.handOver).not.toHaveBeenCalled();
     expect(dispatchChatInputCommand).not.toHaveBeenCalled();
+  });
+
+  it('marks the envelope of a fresh command as ackPending', async () => {
+    const router = deps();
+
+    await routeGatewayCommand(fakeClient(), fakeCommand(), fakeLogger(), router);
+
+    expect(envelopeHandedTo(router, 'claimAndHandOver').envelope?.ackPending).toBe(true);
+  });
+
+  it('does not mark the envelope of an old, acknowledged command as ackPending', async () => {
+    const router = deps();
+    const interaction = fakeCommand({ createdTimestamp: NOW - OVERLAP_MAX_AGE_MS - 1 });
+
+    await routeGatewayCommand(fakeClient(), interaction, fakeLogger(), router);
+
+    const { envelope } = envelopeHandedTo(router, 'claimAndHandOver');
+    expect(envelope).toBeDefined();
+    expect(envelope?.ackPending).toBeUndefined();
+  });
+
+  it('records no outcome for an old command, which nobody reads', async () => {
+    const redis = fakeRedis();
+    const interaction = fakeCommand({ createdTimestamp: NOW - OVERLAP_MAX_AGE_MS - 1 });
+
+    await routeGatewayCommand(fakeClient({ redis }), interaction, fakeLogger(), deps());
+
+    expect(redis.set).not.toHaveBeenCalled();
+  });
+
+  it('records an unknown outcome and still routes when the acknowledgement request throws', async () => {
+    const router = deps();
+    const interaction = fakeCommand();
+    interaction.deferReply.mockRejectedValue(new Error('ETIMEDOUT'));
+    const redis = fakeRedis();
+    const logger = fakeLogger();
+
+    await routeGatewayCommand(fakeClient({ redis }), interaction, logger, router);
+
+    expect(logger.error).toHaveBeenCalledWith(expect.anything(), 'Acknowledgement failed');
+    expect(redis.set).toHaveBeenCalledWith(
+      discordAckKey('int-1'),
+      DISCORD_ACK_OUTCOME.unknown,
+      'EX',
+      DISCORD_ACK_TTL_SECONDS,
+    );
+    expect(router.claimAndHandOver).toHaveBeenCalledTimes(1);
+    // Pickup is still confirmed: the acknowledgement may well have landed.
+    expect(router.sleep).toHaveBeenCalled();
+  });
+
+  it('routes an old command whose acknowledgement request throws, instead of throwing', async () => {
+    const router = deps();
+    const interaction = fakeCommand({ createdTimestamp: NOW - OVERLAP_MAX_AGE_MS - 1 });
+    interaction.deferReply.mockRejectedValue(new Error('ETIMEDOUT'));
+
+    await expect(
+      routeGatewayCommand(fakeClient(), interaction, fakeLogger(), router),
+    ).resolves.toBeUndefined();
+
+    expect(router.claimAndHandOver).toHaveBeenCalledTimes(1);
+  });
+
+  it('records an accepted acknowledgement for the bot that runs the command', async () => {
+    const redis = fakeRedis();
+
+    await routeGatewayCommand(fakeClient({ redis }), fakeCommand(), fakeLogger(), deps());
+
+    expect(redis.set).toHaveBeenCalledWith(
+      discordAckKey('int-1'),
+      DISCORD_ACK_OUTCOME.ok,
+      'EX',
+      DISCORD_ACK_TTL_SECONDS,
+    );
+  });
+
+  it('hands a fresh command over while its acknowledgement is still in flight', async () => {
+    const router = deps();
+    const interaction = fakeCommand();
+    let settle!: () => void;
+    interaction.deferReply.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          settle = () => {
+            interaction.deferred = true;
+            resolve();
+          };
+        }),
+    );
+
+    const done = routeGatewayCommand(fakeClient(), interaction, fakeLogger(), router);
+    await vi.waitFor(() => {
+      expect(router.claimAndHandOver).toHaveBeenCalledTimes(1);
+    });
+    expect(interaction.deferred).toBe(false);
+
+    settle();
+    await done;
+    expect(interaction.deferred).toBe(true);
+  });
+
+  it('does not send a refusal before the acknowledgement settles', async () => {
+    const router = deps({ readFleet: vi.fn(() => Promise.resolve(snapshot(FULL_FLEET))) });
+    const interaction = fakeCommand();
+    let settle!: () => void;
+    interaction.deferReply.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          settle = resolve;
+        }),
+    );
+
+    const done = routeGatewayCommand(fakeClient(), interaction, fakeLogger(), router);
+    await vi.waitFor(() => {
+      expect(router.fleetFromDatabase).toHaveBeenCalled();
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(interaction.editReply).not.toHaveBeenCalled();
+
+    settle();
+    await done;
+    expect(interaction.editReply).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends no refusal at all when the acknowledgement is dead', async () => {
+    const router = deps({ readFleet: vi.fn(() => Promise.resolve(snapshot(FULL_FLEET))) });
+    const interaction = fakeCommand();
+    interaction.deferReply.mockRejectedValue(Object.assign(new Error('Unknown'), { code: 10062 }));
+
+    await routeGatewayCommand(fakeClient(), interaction, fakeLogger(), router);
+
+    expect(interaction.editReply).not.toHaveBeenCalled();
+    expect(router.handOver).not.toHaveBeenCalled();
+    expect(router.claimAndHandOver).not.toHaveBeenCalled();
   });
 
   it('runs locally, as before, when there is no Redis', async () => {

@@ -9,8 +9,9 @@
  *
  * So it lives in one function that neither path may fork. The routed path
  * differs in exactly one respect, that the acknowledgement has already been
- * sent, and even that is expressed by the interaction saying so rather than by
- * a flag this function branches on.
+ * sent (it may still be in flight; see `ackPending`), and even that is
+ * expressed by the interaction saying so rather than by a flag this function
+ * branches on.
  */
 import { userErrorMessage, toAppError } from '@discord-music/shared';
 import type { ChatInputCommandInteraction } from 'discord.js';
@@ -79,8 +80,9 @@ export async function dispatchChatInputCommand(
   // three-second window. Commands opt out of nothing; they only choose
   // whether the placeholder is public.
   //
-  // On a routed command the router has already done this, and `acknowledge`
-  // sees an interaction that is deferred and returns immediately. That is why
+  // On a routed command the router has already sent this (its reply may still
+  // be on the wire), and `acknowledge` sees an interaction that is deferred and
+  // returns immediately. That is why
   // the routed path can share this code rather than branch around it.
   const deferral = resolveDeferral(command.deferral, subcommandOf(interaction));
 

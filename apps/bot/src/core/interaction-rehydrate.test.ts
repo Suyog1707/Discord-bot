@@ -158,4 +158,103 @@ describe('rehydrateChatInputInteraction', () => {
     // here would be the mistake, not the omission.
     expect(options).toMatchObject({ auth: false });
   });
+
+  describe('with an acknowledgement still in flight', () => {
+    /** A promise settled by hand, so a test decides when the ack lands. */
+    function deferred(): {
+      promise: Promise<void>;
+      resolve: () => void;
+      reject: (e: Error) => void;
+    } {
+      let resolve!: () => void;
+      let reject!: (e: Error) => void;
+      const promise = new Promise<void>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    }
+
+    it('holds editReply until the acknowledgement lands, then sends it', async () => {
+      const client = offlineClient();
+      const patch = vi
+        .spyOn(client.rest, 'patch')
+        .mockResolvedValue({ id: '1', channel_id: CHANNEL_ID });
+      const ack = deferred();
+
+      const interaction = rehydrateChatInputInteraction(client, payload(), 'public', ack.promise);
+      const edit = interaction.editReply({ content: 'done' });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(patch).not.toHaveBeenCalled();
+
+      ack.resolve();
+      await edit;
+      expect(patch).toHaveBeenCalledTimes(1);
+    });
+
+    it('holds followUp until the acknowledgement lands, then sends it', async () => {
+      const client = offlineClient();
+      const post = vi
+        .spyOn(client.rest, 'post')
+        .mockResolvedValue({ id: '1', channel_id: CHANNEL_ID });
+      const ack = deferred();
+
+      const interaction = rehydrateChatInputInteraction(client, payload(), 'public', ack.promise);
+      const followUp = interaction.followUp({ content: 'more' });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(post).not.toHaveBeenCalled();
+
+      ack.resolve();
+      await followUp;
+      expect(post).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects editReply and followUp with the acknowledgement error, sending nothing', async () => {
+      const client = offlineClient();
+      const patch = vi.spyOn(client.rest, 'patch').mockResolvedValue({});
+      const post = vi.spyOn(client.rest, 'post').mockResolvedValue({});
+      const failure = Object.assign(new Error('not acknowledged'), { code: 10062 });
+      const ack = deferred();
+
+      const interaction = rehydrateChatInputInteraction(client, payload(), 'public', ack.promise);
+      const edit = interaction.editReply({ content: 'done' });
+      const followUp = interaction.followUp({ content: 'more' });
+      ack.reject(failure);
+
+      await expect(edit).rejects.toBe(failure);
+      await expect(followUp).rejects.toBe(failure);
+      expect(patch).not.toHaveBeenCalled();
+      expect(post).not.toHaveBeenCalled();
+    });
+
+    it('does not report an unhandled rejection when nothing is ever sent', async () => {
+      const failure = new Error('not acknowledged');
+      const unhandled = vi.fn();
+      process.on('unhandledRejection', unhandled);
+      try {
+        rehydrateChatInputInteraction(
+          offlineClient(),
+          payload(),
+          'public',
+          Promise.reject(failure),
+        );
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(unhandled).not.toHaveBeenCalled();
+      } finally {
+        process.off('unhandledRejection', unhandled);
+      }
+    });
+  });
+
+  it('sends immediately when no acknowledgement is given, as before', async () => {
+    const client = offlineClient();
+    const patch = vi
+      .spyOn(client.rest, 'patch')
+      .mockResolvedValue({ id: '1', channel_id: CHANNEL_ID });
+
+    const interaction = rehydrateChatInputInteraction(client, payload(), 'public');
+    await interaction.editReply({ content: 'done' });
+
+    expect(patch).toHaveBeenCalledTimes(1);
+  });
 });

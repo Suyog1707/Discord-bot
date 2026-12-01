@@ -47,6 +47,33 @@ export function interactionAckKey(interactionId: string): string {
 export const INTERACTION_ACK_TTL_SECONDS = 30;
 
 /**
+ * Whether Discord accepted the router's "thinking…", written by the router.
+ *
+ * The gateway router hands a fresh command over while its acknowledgement is
+ * still on the wire (`ackPending` on the envelope), so the bot can join voice
+ * and search during the round trip instead of after it. The bot must not
+ * answer Discord until the acknowledgement has landed — an edit of a reply
+ * that does not exist yet is refused — so it waits for this key before its
+ * first response. The value is {@link DISCORD_ACK_OUTCOME}.
+ */
+export function discordAckKey(interactionId: string): string {
+  return redisKey(REDIS_NAMESPACE.PLAYER, 'discord-ack', interactionId);
+}
+
+/**
+ * `ok`: Discord accepted it. `dead`: the interaction had expired, so nothing
+ * can be answered. `unknown`: the request failed in a way that does not say
+ * (a timeout or 5xx — the acknowledgement may well have landed), so the bot
+ * answers anyway rather than stay silent.
+ */
+export const DISCORD_ACK_OUTCOME = { ok: 'ok', dead: 'dead', unknown: 'unknown' } as const;
+
+export type DiscordAckOutcome = (typeof DISCORD_ACK_OUTCOME)[keyof typeof DISCORD_ACK_OUTCOME];
+
+/** Outlives any command still worth answering (`INTERACTION_MAX_AGE_MS`). */
+export const DISCORD_ACK_TTL_SECONDS = 60;
+
+/**
  * How long queued work stays worth doing.
  *
  * An interaction token is valid for fifteen minutes, but nobody wants an answer
@@ -123,6 +150,12 @@ export const interactionEnvelopeSchema = z.object({
   voiceChannelId: id.nullable(),
   /** Router wall-clock at publish, so bot latency and route latency separate. */
   routedAt: z.number().int().positive(),
+  /**
+   * The router's acknowledgement may still be in flight: wait for
+   * {@link discordAckKey} before responding to Discord. Absent (the web
+   * router, and older routers) means it had already landed.
+   */
+  ackPending: z.boolean().optional(),
 });
 
 export type InteractionEnvelope = z.infer<typeof interactionEnvelopeSchema>;

@@ -25,6 +25,10 @@
  */
 import {
   componentOwnerOf,
+  DISCORD_ACK_OUTCOME,
+  DISCORD_ACK_TTL_SECONDS,
+  discordAckKey,
+  type DiscordAckOutcome,
   encodeInteractionEnvelope,
   interactionAckKey,
   routeInteraction,
@@ -58,6 +62,16 @@ import { acknowledge, isDeadInteraction } from './interaction-response.js';
  * mid-restart when the work arrived.
  */
 export const PICKUP_CHECKS_MS = [400, 900] as const;
+
+/**
+ * The oldest a command may be and still be handed over before its
+ * acknowledgement lands.
+ *
+ * Discord allows three seconds. Delivery from Discord to this VPS measured
+ * ~0.5 s, so this leaves the normal case overlapping while anything already
+ * running late waits for a confirmed acknowledgement, as before.
+ */
+export const OVERLAP_MAX_AGE_MS = 2_000;
 
 /** Everything with a side effect, so a test can drive the router without any. */
 export interface GatewayRouterDeps {
@@ -150,16 +164,55 @@ export async function routeGatewayCommand(
   }
 
   /**
-   * Acknowledge before any I/O at all.
+   * Acknowledge before any I/O at all — sent first, but not waited for.
    *
-   * This is the entire point of the gateway path: the three-second window is
-   * the thing being protected, and everything after this line reads Redis.
+   * The three-second window is the thing being protected, so the
+   * acknowledgement still goes out before anything else here touches Redis.
+   * Waiting for its reply, though, put a full Discord round trip (~340 ms from
+   * this VPS) in front of every command. A fresh command is therefore routed
+   * while the acknowledgement is still on the wire: the bot starts joining
+   * voice and searching at once, and holds its own replies until the outcome
+   * lands in Redis (`discordAckKey`, `ackPending` on the envelope).
+   *
+   * An old one is not. An acknowledgement only fails when the interaction is
+   * about to expire, and a command handed over before that is known would
+   * play music for somebody who was just told the bot did not respond.
    */
   const router = deps ?? gatewayRouterDeps(client);
   const deferral = resolveDeferral(command.deferral, subcommandOf(interaction));
-  const alive = await acknowledge(interaction, deferral, logger);
-  if (!alive) return;
-  const ackMs = router.now() - interaction.createdTimestamp;
+  let ackMs: number | undefined;
+  // `dead` stops everything. `unknown` (the request threw, so the
+  // acknowledgement may have landed) carries on: a reply that then fails is
+  // logged, which beats leaving the caller with no answer at all.
+  const acking: Promise<DiscordAckOutcome> = acknowledge(interaction, deferral, logger).then(
+    (alive) => {
+      ackMs = router.now() - interaction.createdTimestamp;
+      return alive ? DISCORD_ACK_OUTCOME.ok : DISCORD_ACK_OUTCOME.dead;
+    },
+    (error: unknown) => {
+      logger.error({ err: error, commandName: interaction.commandName }, 'Acknowledgement failed');
+      return DISCORD_ACK_OUTCOME.unknown;
+    },
+  );
+
+  const overlap = router.now() - interaction.createdTimestamp < OVERLAP_MAX_AGE_MS;
+  // Only a bot that was handed the command early reads the outcome.
+  if (overlap) {
+    void acking.then((outcome) =>
+      redis
+        .set(discordAckKey(interaction.id), outcome, 'EX', DISCORD_ACK_TTL_SECONDS)
+        .catch((error: unknown) => {
+          logger.warn({ err: error }, 'Could not record the acknowledgement outcome');
+        }),
+    );
+  } else if ((await acking) === DISCORD_ACK_OUTCOME.dead) {
+    return;
+  }
+
+  /** Edit the placeholder — only once it exists (or may well exist). */
+  const replyOnceAcked = async (content: string): Promise<void> => {
+    if ((await acking) !== DISCORD_ACK_OUTCOME.dead) await reply(interaction, content, logger);
+  };
 
   const commandName = interaction.commandName;
   try {
@@ -190,7 +243,7 @@ export async function routeGatewayCommand(
 
     if (decision.kind === 'reply') {
       logger.info({ commandName, guildId, reason: 'refused' }, 'Command answered by the router');
-      await reply(interaction, decision.message, logger);
+      await replyOnceAcked(decision.message);
       return;
     }
 
@@ -199,6 +252,7 @@ export async function routeGatewayCommand(
       deferral,
       voiceChannelId: decision.voiceChannelId,
       routedAt: router.now(),
+      ...(overlap ? { ackPending: true } : {}),
     });
 
     // Reserve the bot and hand over in one round trip when the decision
@@ -215,10 +269,8 @@ export async function routeGatewayCommand(
       if (claim.kind === 'lost') {
         if (claim.holder === null) {
           logger.info({ commandName, guildId, botId }, 'Lost the race for a player');
-          await reply(
-            interaction,
+          await replyOnceAcked(
             'Every player is busy in another channel right now. Try again shortly.',
-            logger,
           );
           return;
         }
@@ -229,6 +281,9 @@ export async function routeGatewayCommand(
       await router.handOver(redis, botId, envelope);
     }
 
+    const handOverMs = router.now() - interaction.createdTimestamp;
+    // Main's own bookkeeping from here on; the bot is already working.
+    const outcome = await acking;
     logger.info(
       {
         commandName,
@@ -238,21 +293,27 @@ export async function routeGatewayCommand(
         reason: decision.reason,
         via: 'gateway',
         ackMs,
-        handOverMs: router.now() - interaction.createdTimestamp,
+        handOverMs,
+        ackOverlapped: overlap,
       },
       'Command routed',
     );
+    if (outcome === DISCORD_ACK_OUTCOME.dead) {
+      logger.warn(
+        { commandName, guildId, botId, interactionId: interaction.id },
+        'Acknowledgement failed after the hand-over; the bot will not reply',
+      );
+      return;
+    }
 
     await confirmPickup(redis, interaction, botId, router, logger);
   } catch (error) {
     const unavailable = error instanceof FleetUnavailableError;
     logger.error({ err: error, commandName, unavailable }, 'Routing failed');
-    await reply(
-      interaction,
+    await replyOnceAcked(
       unavailable
         ? "The bot's control channel is unavailable right now. Try again shortly."
         : 'Something went wrong routing that command. Try again shortly.',
-      logger,
     );
   }
 }
