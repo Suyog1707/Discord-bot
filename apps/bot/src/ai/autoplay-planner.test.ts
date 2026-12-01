@@ -1343,4 +1343,33 @@ describe('graded constraint relaxation', () => {
       strictKept: 0,
     });
   });
+
+  it('relaxes the refill when strict keeps fewer than minKeep but more than none', async () => {
+    const h = harness({ profiles: worldProfiles(), config: { languageSpecific: true } });
+    const candidates = [
+      refill('Ed Sheeran', 'Photograph'),
+      refill('Shreya Ghoshal', 'Sunn Raha Hai'),
+      refill('Mystery A', 'One'),
+      refill('Mystery B', 'Two'),
+    ];
+
+    // Default minKeep of 1: one strict keeper is enough, nothing relaxes.
+    const strictOnly = await h.planner.constrainRefill(ROOM, hindiSeed, candidates);
+    expect(strictOnly.map((track) => track.author)).toEqual(['Shreya Ghoshal']);
+
+    logged.lines.length = 0;
+    // Three still needed: relax, strict keeper first, unlinked admitted after.
+    const relaxed = await h.planner.constrainRefill(ROOM, hindiSeed, candidates, 3);
+    expect(relaxed.map((track) => track.author)).toEqual([
+      'Shreya Ghoshal',
+      'Mystery A',
+      'Mystery B',
+    ]);
+    expect(eventLines('AUTOPLAY_CONSTRAINT')[0]).toMatchObject({
+      path: 'refill',
+      relaxLevel: 1,
+      kept: 3,
+      strictKept: 1,
+    });
+  });
 });

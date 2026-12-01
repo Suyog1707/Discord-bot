@@ -701,6 +701,10 @@ export class AutoplayPlanner implements AutoplayGenerator {
    * other-language history leaked into a seed's autoplay. Order is preserved.
    * Never throws: on an unexpected error nothing is let through, because the
    * alternative is playing the very mix this exists to stop.
+   *
+   * `minKeep` is how many tracks the caller still needs: when strict keeps
+   * fewer, the constraint relaxes level by level, exactly as for the planner's
+   * pools. The default of 1 relaxes only when strict keeps nothing.
    */
   async constrainRefill<T extends { readonly title: string; readonly author: string }>(
     room: RoomRef,

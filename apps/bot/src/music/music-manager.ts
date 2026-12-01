@@ -2352,6 +2352,13 @@ export class MusicManager {
         fallbackRoom,
         seeds,
         gathered.map((track) => ({ title: track.title, author: cleanAuthor(track.author), track })),
+        // Relax the seed constraint on any shortfall, as the planner does with
+        // its `count`: strict keeping one track of the three still needed must
+        // not stop the fill short. The remaining count is used as is, not
+        // padded for the two-per-artist cap in `accept`: a padded figure would
+        // relax (admit unlinked artists) even when strict already supplies
+        // enough distinct picks, and the cap rarely bites across a mix.
+        Math.max(1, wanted - picks.length),
       );
       gathered.length = 0;
       for (const entry of kept) accept(entry.track);
