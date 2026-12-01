@@ -379,7 +379,7 @@ async function fetchEmbedPage(id: string, offset: number): Promise<string> {
 }
 
 function pageSignature(tracks: readonly SpotifyTrackMeta[]): string {
-  return tracks.map((track) => `${track.title} ${track.artist}`).join('');
+  return tracks.map((track) => `${track.title}\u0000${track.artist}`).join('\u0001');
 }
 
 /** Serialised embed state, for a deployment that ships JSON instead of rows. */
