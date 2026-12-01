@@ -5,6 +5,12 @@ import { QueueStore } from './queue-store.js';
 import { TrackQueue } from './track-queue.js';
 import type { QueuedTrack } from './track.js';
 
+const warn = vi.hoisted(() => vi.fn());
+vi.mock('../lib/logger.js', () => {
+  const fake = { warn, info: vi.fn(), debug: vi.fn(), error: vi.fn(), child: () => fake };
+  return { getLogger: () => fake, logger: fake };
+});
+
 function track(
   id: string,
   requestedById: string,
@@ -319,5 +325,31 @@ describe('QueueStore — flushing an emptied queue (user /disconnect)', () => {
     await vi.advanceTimersByTimeAsync(5_000);
 
     expect(await store.loadPersisted('guild', 'vc-1')).toBeNull();
+  });
+});
+
+describe('QueueStore.recordHistory when the guild row is missing', () => {
+  it('writes nothing and warns, naming the guild', async () => {
+    const prisma = fakePrisma();
+    (prisma.guild.findUnique as unknown as ReturnType<typeof vi.fn>).mockResolvedValueOnce(null);
+    const create = vi.fn();
+    (prisma as unknown as { songHistory: { create: typeof create } }).songHistory = { create };
+    warn.mockClear();
+
+    await new QueueStore(prisma).recordHistory(
+      'guild-x',
+      'vc-1',
+      track('a', '111111111111111111'),
+      {
+        playedMs: 1000,
+        skipped: false,
+      },
+    );
+
+    expect(create).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'HISTORY_SKIPPED', guildId: 'guild-x' }),
+      'History write skipped: guild row missing',
+    );
   });
 });

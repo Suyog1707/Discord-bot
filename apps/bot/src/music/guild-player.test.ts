@@ -19,6 +19,12 @@ import { GuildPlayer } from './guild-player.js';
 import type { QueueStore } from './queue-store.js';
 import type { QueuedTrack, TrackOrigin } from './track.js';
 
+const warn = vi.hoisted(() => vi.fn());
+vi.mock('../lib/logger.js', () => {
+  const fake = { warn, info: vi.fn(), debug: vi.fn(), error: vi.fn(), child: () => fake };
+  return { getLogger: () => fake, logger: fake };
+});
+
 /** Every fixture track claims the same runtime, so shortfalls are comparable. */
 const TRACK_MS = 180_000;
 
@@ -1692,5 +1698,153 @@ describe('GuildPlayer.destroy and the saved queue', () => {
     await h.gp.enqueue([track('t2', 'Two')]).catch(() => undefined);
 
     expect(h.store.scheduleSave).not.toHaveBeenCalled();
+  });
+});
+
+describe('GuildPlayer history for plays ended by /stop and teardown', () => {
+  const recorded = (h: Harness): unknown[][] => h.store.recordHistory.mock.calls as unknown[][];
+
+  it('/stop records the stopped track once, as a play and not a skip', async () => {
+    const h = harness();
+    await h.gp.enqueue([track('t1', 'One'), track('t2', 'Two')]);
+    h.player.position = 42_000;
+
+    await h.gp.stop();
+    await settle();
+
+    expect(recorded(h)).toHaveLength(1);
+    expect(h.store.recordHistory).toHaveBeenCalledWith(
+      'guild-1',
+      'voice-1',
+      expect.objectContaining({ identifier: 't1' }),
+      expect.objectContaining({ skipped: false, playedMs: expect.any(Number) as number }),
+    );
+    expect((recorded(h)[0]?.[3] as { playedMs: number }).playedMs).toBeGreaterThanOrEqual(42_000);
+  });
+
+  it('a duplicate end after a stop does not write a second row', async () => {
+    const h = harness();
+    await h.gp.enqueue([track('t1', 'One')]);
+    const ended = lastPlayed(h.player);
+    await h.gp.stop();
+    await settle();
+    h.player.emit('end', { reason: 'stopped', track: ended });
+    await settle();
+
+    expect(recorded(h)).toHaveLength(1);
+  });
+
+  it('a stop on an idle player records nothing and leaves no stale snapshot', async () => {
+    const h = harness();
+    // Nothing is playing, so Lavalink has nothing to end.
+    h.player.stopTrack.mockImplementationOnce(() => Promise.resolve());
+    await h.gp.stop();
+    await settle();
+    expect(recorded(h)).toHaveLength(0);
+
+    await h.gp.enqueue([track('t1', 'One')]);
+    endNaturally(h.player);
+    await settle();
+    expect(recorded(h)).toHaveLength(1);
+  });
+
+  it('a natural finish still records once', async () => {
+    const h = harness();
+    await h.gp.enqueue([track('t1', 'One')]);
+    endNaturally(h.player);
+    await settle();
+    expect(recorded(h)).toHaveLength(1);
+    expect((recorded(h)[0]?.[3] as { skipped: boolean }).skipped).toBe(false);
+  });
+
+  it('warns when a recordable end has no track to record', async () => {
+    const h = harness();
+    await h.gp.enqueue([track('t1', 'One')]);
+    h.gp.queue.reset();
+    warn.mockClear();
+    h.player.emit('end', { reason: 'stopped', track: lastPlayed(h.player) });
+    await settle();
+
+    expect(recorded(h)).toHaveLength(0);
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'HISTORY_SKIPPED', reason: 'no-current-track' }),
+      expect.any(String),
+    );
+  });
+
+  it('destroy() mid-play records the track once', async () => {
+    const h = harness();
+    await h.gp.enqueue([track('t1', 'One'), track('t2', 'Two')]);
+    h.player.position = 30_000;
+
+    await h.gp.destroy();
+
+    expect(recorded(h)).toHaveLength(1);
+    expect(h.store.recordHistory).toHaveBeenCalledWith(
+      'guild-1',
+      'voice-1',
+      expect.objectContaining({ identifier: 't1' }),
+      expect.objectContaining({ skipped: false }),
+    );
+  });
+
+  it('destroy() on an idle player records nothing', async () => {
+    const h = harness();
+    await h.gp.destroy();
+    expect(recorded(h)).toHaveLength(0);
+  });
+
+  it('destroy() after the track already ended records nothing more', async () => {
+    const h = harness();
+    await h.gp.enqueue([track('t1', 'One')]);
+    endNaturally(h.player);
+    await settle();
+    await h.gp.destroy();
+    expect(recorded(h)).toHaveLength(1);
+  });
+
+  it('destroy() right after a /stop, before its end arrives, records the stopped play once', async () => {
+    const h = harness();
+    await h.gp.enqueue([track('t1', 'One')]);
+    const ended = lastPlayed(h.player);
+    // Lavalink has not answered the stop yet.
+    h.player.stopTrack.mockImplementationOnce(() => Promise.resolve());
+    await h.gp.stop();
+
+    await h.gp.destroy({ discardQueue: true });
+    h.player.emit('end', { reason: 'stopped', track: ended });
+    await settle();
+
+    expect(recorded(h)).toHaveLength(1);
+    expect(h.store.recordHistory).toHaveBeenCalledWith(
+      'guild-1',
+      'voice-1',
+      expect.objectContaining({ identifier: 't1' }),
+      expect.objectContaining({ skipped: false }),
+    );
+  });
+
+  it('a shutdown destroy (recordPlay: false) records nothing', async () => {
+    const h = harness();
+    await h.gp.enqueue([track('t1', 'One')]);
+    await h.gp.destroy({ recordPlay: false });
+    expect(recorded(h)).toHaveLength(0);
+  });
+
+  it('destroy({ discardQueue }) flushes an empty queue and still records the playing track', async () => {
+    const h = harness();
+    await h.gp.enqueue([track('t1', 'One'), track('t2', 'Two')]);
+
+    await h.gp.destroy({ discardQueue: true });
+
+    expect(recorded(h)).toHaveLength(1);
+    expect(h.store.recordHistory).toHaveBeenCalledWith(
+      'guild-1',
+      'voice-1',
+      expect.objectContaining({ identifier: 't1' }),
+      expect.anything(),
+    );
+    const flushed = h.store.flush.mock.calls[0]?.[1] as GuildPlayer['queue'];
+    expect(flushed.tracks).toHaveLength(0);
   });
 });

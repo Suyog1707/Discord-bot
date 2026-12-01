@@ -385,6 +385,16 @@ export class GuildPlayer {
    * to the radio and the music never actually stopped.
    */
   #stopRequested = false;
+  /**
+   * The track `stop()` ended, with the play it belongs to.
+   *
+   * `stop()` empties the queue BEFORE asking Lavalink to stop, so by the time
+   * the `end` it provokes arrives `queue.current` is null and the history
+   * write had nothing to record. Keeping the track here lets that one end
+   * still say what was playing. Tied to a play number so an end for any other
+   * play can never borrow it, and consumed by the first end that uses it.
+   */
+  #stopSnapshot: { readonly track: QueuedTrack; readonly playSeq: number } | null = null;
   readonly #onVoiceClosed: ((guildId: string, code: number, reason: string) => void) | undefined;
   readonly #onEvent: ((type: PlayerEventType, state: PlayerSnapshot | null) => void) | undefined;
 
@@ -893,6 +903,13 @@ export class GuildPlayer {
 
   /** Stop playback and clear the queue, but stay connected. */
   async stop(): Promise<void> {
+    // Remember what is playing before the reset erases it; only a play that
+    // is genuinely live can be recorded, so a stop on an idle player leaves
+    // nothing behind to be misattributed later.
+    this.#stopSnapshot =
+      this.isPlaying && this.queue.current !== null && this.#endedPlaySeq !== this.#playSeq
+        ? { track: this.queue.current, playSeq: this.#playSeq }
+        : null;
     this.queue.reset();
     // 'jump', not 'skip': ending the session says nothing bad about the song
     // that happened to be playing, and must not feed the skip penalty.
@@ -918,10 +935,45 @@ export class GuildPlayer {
    * EMPTY queue instead, exactly as `/stop` leaves it, so the next `/play`
    * does not offer to restore what they just dismissed. Every other caller
    * keeps the default.
+   *
+   * The track playing at teardown is written to song history first: removing
+   * the listeners below means its `end` is never handled, so a /disconnect,
+   * a kick or an idle leave used to lose the play without a trace.
+   * `recordPlay: false` is for a teardown whose play CONTINUES afterwards (a
+   * restart that resumes the room, a voice rebuild that restarts the track at
+   * its position); recording it here as well would count it twice.
    */
-  async destroy(options: { readonly discardQueue?: boolean } = {}): Promise<void> {
+  async destroy(
+    options: { readonly discardQueue?: boolean; readonly recordPlay?: boolean } = {},
+  ): Promise<void> {
     if (this.#destroyed) return;
     this.#destroyed = true;
+    // Read before `discardQueue` empties the queue and `#playing` is cleared.
+    //
+    // A /stop whose `end` has not arrived yet has already emptied the queue,
+    // so its snapshot names the play; the listeners are about to go, and with
+    // them that late end.
+    const stopSnapshot = this.#stopSnapshot;
+    this.#stopSnapshot = null;
+    const snapshotTrack =
+      stopSnapshot !== null && stopSnapshot.playSeq === this.#playSeq ? stopSnapshot.track : null;
+    const inFlight =
+      options.recordPlay !== false &&
+      !this.#endInFlight &&
+      this.#endedPlaySeq !== this.#playSeq &&
+      (this.#playing || snapshotTrack !== null)
+        ? (snapshotTrack ?? this.queue.current)
+        : null;
+    let historyWrite: Promise<unknown> = Promise.resolve();
+    if (inFlight !== null) {
+      // This play is now accounted for; nothing may record it a second time.
+      this.#endedPlaySeq = this.#playSeq;
+      const playedMs = this.#reachedMs();
+      historyWrite = this.#store
+        .recordHistory(this.guildId, this.#voiceChannelId, inFlight, { playedMs, skipped: false })
+        .catch(() => undefined);
+      this.#onTrackFinished?.(this.guildId, inFlight, { skipped: false, playedMs });
+    }
     if (options.discardQueue === true) {
       this.#discarded = true;
       this.queue.reset();
@@ -936,6 +988,7 @@ export class GuildPlayer {
       this.#autoplayRetryTimer = undefined;
     }
     this.#player.removeAllListeners();
+    await Promise.race([historyWrite, delay(HISTORY_WAIT_MS)]);
     await this.#store.flush(this.guildId, this.queue, this.paused, this.#listenerId, {
       voiceChannelId: this.#voiceChannelId,
       textChannelId: this.#textChannelId,
@@ -1211,6 +1264,7 @@ export class GuildPlayer {
     }
 
     const current = this.queue.current;
+    const stopSnapshot = this.#stopSnapshot;
     const staleCause =
       endedPlay !== undefined
         ? endedPlay === this.#playSeq
@@ -1246,12 +1300,28 @@ export class GuildPlayer {
     }
     this.#endedPlaySeq = this.#playSeq;
 
+    // A stop emptied the queue ahead of this end; the snapshot says what it
+    // was playing. Only the play it was taken for may use it.
+    this.#stopSnapshot = null;
+    // The snapshot wins over `queue.current`: it is the track the stop ended,
+    // so nothing enqueued since can be credited with the play.
+    const finished =
+      (stopSnapshot !== null && stopSnapshot.playSeq === this.#playSeq
+        ? stopSnapshot.track
+        : null) ?? current;
+
     this.#endInFlight = true;
     try {
-      await this.#processTrackEnd(reason, current);
+      await this.#processTrackEnd(reason, finished);
     } finally {
       this.#endInFlight = false;
     }
+  }
+
+  /** Audio that reached the listener for the current play; see `#processTrackEnd`. */
+  #reachedMs(): number {
+    const elapsedMs = this.#trackStartedAt > 0 ? Date.now() - this.#trackStartedAt : 0;
+    return Math.max(elapsedMs, this.#player.position);
   }
 
   async #processTrackEnd(reason: string, finished: QueuedTrack | null): Promise<void> {
@@ -1272,8 +1342,7 @@ export class GuildPlayer {
     // the maximum means a pause or a seek can only ever make a track look MORE
     // complete — the safe direction, since the consequence of being wrong here
     // is calling a real completion a failure.
-    const elapsedMs = this.#trackStartedAt > 0 ? Date.now() - this.#trackStartedAt : 0;
-    const reachedMs = Math.max(elapsedMs, this.#player.position);
+    const reachedMs = this.#reachedMs();
     const expectedMs = finished?.durationMs ?? 0;
     const shortfallMs = expectedMs - reachedMs;
     const truncated = isTruncatedPlayback({
@@ -1366,6 +1435,18 @@ export class GuildPlayer {
         })
         .catch(() => undefined);
       this.#onTrackFinished?.(this.guildId, finished, { skipped: rejected, playedMs });
+    }
+
+    // Never silent: an end that should have been recorded but had no track
+    // to record is exactly how /stop lost its plays unnoticed.
+    if (
+      finished === null &&
+      (reason === 'finished' || reason === 'stopped' || reason === 'loadFailed')
+    ) {
+      this.#logger.warn(
+        { event: 'HISTORY_SKIPPED', reason: 'no-current-track', endReason: reason, intent },
+        'Track end not recorded in history: no current track',
+      );
     }
 
     if (this.#destroyed) return;

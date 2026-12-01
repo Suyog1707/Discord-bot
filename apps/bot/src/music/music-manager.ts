@@ -2735,7 +2735,9 @@ export class MusicManager {
     try {
       // Teardown first: it is what clears the connection and the voice state
       // that would otherwise make the rejoin a no-op to Discord.
-      await this.destroyPlayer(guildId);
+      // The rebuild restarts a playing track at its saved position, so the
+      // play continues; recording it here would count it twice.
+      await this.destroyPlayer(guildId, { recordPlay: false });
       await delay(VOICE_RECONNECT_DELAY_MS);
 
       const fresh = await this.getOrCreatePlayer({
@@ -2784,11 +2786,12 @@ export class MusicManager {
    * The saved queue survives by default, so every involuntary teardown (a kick,
    * the idle leave, a voice rebuild, shutdown) can be resumed. Pass
    * `discardQueue` only when a person asked to leave: the snapshot is then
-   * cleared as `/stop` clears it.
+   * cleared as `/stop` clears it. The playing track is recorded in history
+   * unless `recordPlay: false`, for teardowns whose play continues afterwards.
    */
   async destroyPlayer(
     guildId: string,
-    options: { readonly discardQueue?: boolean } = {},
+    options: { readonly discardQueue?: boolean; readonly recordPlay?: boolean } = {},
   ): Promise<void> {
     const player = this.#players.get(guildId);
     if (player === undefined) return;
@@ -2830,7 +2833,11 @@ export class MusicManager {
     this.#stopNodeSupervisor();
     if (this.#resumeCheckpoint !== undefined) clearInterval(this.#resumeCheckpoint);
     this.#resumeCheckpoint = undefined;
-    await Promise.allSettled([...this.#players.keys()].map((id) => this.destroyPlayer(id)));
+    // Room-resume restarts the same track at its saved position after the
+    // restart, so recording it now would count that play twice.
+    await Promise.allSettled(
+      [...this.#players.keys()].map((id) => this.destroyPlayer(id, { recordPlay: false })),
+    );
   }
 
   /**

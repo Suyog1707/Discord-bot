@@ -473,7 +473,13 @@ export class QueueStore {
         where: { discordId: discordGuildId },
         select: { id: true },
       });
-      if (guild === null) return;
+      if (guild === null) {
+        logger.warn(
+          { event: 'HISTORY_SKIPPED', reason: 'guild-row-missing', guildId: discordGuildId },
+          'History write skipped: guild row missing',
+        );
+        return;
+      }
 
       // The requester's User row is CREATED here when it does not exist yet,
       // not merely looked up. Personalised autoplay reads history per
