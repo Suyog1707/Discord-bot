@@ -13,7 +13,8 @@
  * excludes on its own, but it is only let through when the candidate's artist
  * is provably linked to the seed (same artist, or strong co-play) — a guess
  * that happens to be right is worth far less than a Hindi rap session turning
- * into English pop.
+ * into English pop. That is the STRICT rule (level 0); when it leaves nothing
+ * to play, callers relax it in graded steps (see `RelaxLevel`).
  */
 import {
   languageFromTag,
@@ -196,19 +197,41 @@ export interface ConstraintContext {
 export type ConstraintVerdict = 'allow' | 'language' | 'style' | 'unlinked';
 
 /**
+ * How far the verdict may bend when the strict rule leaves nothing to play.
+ *
+ * - 0: strict. Known differences exclude; an unknown side is allowed only for
+ *   linked artists.
+ * - 1: unknown language/style is allowed for anyone (the 'unlinked' rule is
+ *   dropped); known language and known style mismatches still exclude.
+ * - 2: additionally allows known STYLE mismatches.
+ *
+ * A known LANGUAGE mismatch is never relaxed, at any level. Commit a9cb1c8
+ * exists to stop the jarring switch (Hindi session -> English rap), and
+ * silence is the lesser harm: when level 2 still leaves nothing, the planner
+ * returns what it has and the music layer's mix / artist-search fallback runs,
+ * judged by this same graded rule. Ignorance is negotiable; a language we
+ * positively know is wrong is not.
+ */
+export type RelaxLevel = 0 | 1 | 2;
+
+/** Strictest first; callers walk this until a level yields enough. */
+export const RELAX_LEVELS: readonly RelaxLevel[] = [0, 1, 2];
+
+/**
  * May this candidate follow the seed?
  *
- * Known differences exclude first (language, then style). Unknowns are then
- * allowed only for linked artists. `Classification` guarantees a null language
- * for low or no confidence, so "known" is simply "non-null".
+ * Known differences exclude first (language, then style). At level 0 unknowns
+ * are then allowed only for linked artists; see `RelaxLevel` for the looser
+ * levels. `Classification` guarantees a null language for low or no
+ * confidence, so "known" is simply "non-null".
  */
 export function judgeCandidate(
   candidate: Classification,
   artistKey: string,
   context: ConstraintContext,
+  level: RelaxLevel = 0,
 ): ConstraintVerdict {
   const { seed } = context;
-  const linked = context.seedArtistKeys.has(artistKey) || context.linkedArtistKeys.has(artistKey);
 
   if (
     seed.language !== null &&
@@ -217,9 +240,17 @@ export function judgeCandidate(
   ) {
     return 'language';
   }
-  if (seed.style !== null && candidate.style !== null && seed.style !== candidate.style) {
+  if (
+    level < 2 &&
+    seed.style !== null &&
+    candidate.style !== null &&
+    seed.style !== candidate.style
+  ) {
     return 'style';
   }
+  if (level >= 1) return 'allow';
+
+  const linked = context.seedArtistKeys.has(artistKey) || context.linkedArtistKeys.has(artistKey);
   if (seed.language === null && !linked) return 'unlinked';
   if (seed.language !== null && candidate.language === null && !linked) return 'unlinked';
   if (seed.style !== null && candidate.style === null && !linked) return 'unlinked';

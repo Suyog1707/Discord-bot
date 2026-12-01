@@ -138,6 +138,43 @@ describe('languageFromArtistTags', () => {
 
 /* ------------------------------------------------------------ judgeCandidate */
 
+describe('judgeCandidate relax levels', () => {
+  const seed = cls('hindi', 'non-rap');
+
+  it('level 0 is the strict rule', () => {
+    expect(judgeCandidate(cls(null), STRANGER, context(seed), 0)).toBe('unlinked');
+    expect(judgeCandidate(cls(null), STRANGER, context(seed))).toBe('unlinked');
+  });
+
+  it('level 1 drops the unlinked rule but keeps known mismatches out', () => {
+    expect(judgeCandidate(cls(null), STRANGER, context(seed), 1)).toBe('allow');
+    expect(judgeCandidate(cls('hindi'), STRANGER, context(seed), 1)).toBe('allow');
+    expect(judgeCandidate(cls('english'), STRANGER, context(seed), 1)).toBe('language');
+    expect(judgeCandidate(cls('hindi', 'rap'), STRANGER, context(seed), 1)).toBe('style');
+  });
+
+  it('level 1 admits everything for a null seed except a known style mismatch', () => {
+    expect(judgeCandidate(cls('english', 'non-rap'), STRANGER, context(cls(null)), 1)).toBe(
+      'allow',
+    );
+    expect(judgeCandidate(cls(null, 'non-rap'), STRANGER, context(cls(null, 'rap')), 1)).toBe(
+      'style',
+    );
+  });
+
+  it('level 2 also admits known style mismatches', () => {
+    expect(judgeCandidate(cls('hindi', 'rap'), STRANGER, context(seed), 2)).toBe('allow');
+  });
+
+  it('never relaxes a known language mismatch', () => {
+    for (const level of [0, 1, 2] as const) {
+      expect(judgeCandidate(cls('english', 'rap'), SEED_ARTIST, context(seed), level)).toBe(
+        'language',
+      );
+    }
+  });
+});
+
 describe('judgeCandidate', () => {
   it('excludes a known different language', () => {
     expect(judgeCandidate(cls('hindi'), STRANGER, context(cls('english')))).toBe('language');

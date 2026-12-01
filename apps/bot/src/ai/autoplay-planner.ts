@@ -30,10 +30,12 @@ import type { QueuedTrack } from '../music/track.js';
 import {
   judgeCandidate,
   LINKED_ARTIST_MIN_WEIGHT,
+  RELAX_LEVELS,
   UNKNOWN_CLASSIFICATION,
   type Classification,
   type ConstraintContext,
   type ConstraintVerdict,
+  type RelaxLevel,
   type SeedHistory,
 } from './autoplay-constraint.js';
 import {
@@ -419,29 +421,42 @@ export class AutoplayPlanner implements AutoplayGenerator {
     }
     const { exclusions } = pools;
     let { familiarRanked, familiarStrong, discoveryRanked } = pools;
+    let constraintRelaxLevel: RelaxLevel = 0;
     if (constraint !== null) {
-      const tally = { language: 0, style: 0, unlinked: 0 };
-      const keep = async <T extends { readonly candidate: { title: string; artist: string } }>(
-        entries: readonly (T & { readonly artistKey: string })[],
-      ): Promise<readonly T[]> => {
-        const verdicts = await this.#judgeAll(
-          entries.map((entry) => ({ ...entry.candidate, artistKey: entry.artistKey })),
-          constraint,
+      // The constraint runs AFTER the cooldown relaxation above, so the
+      // cooldown's `relaxed` flag can never see it empty the pools. It gets its
+      // own graded relaxation, on the same pre-constraint pools (see
+      // `RelaxLevel`): strict first, then unknowns, then known style mismatches.
+      const judged = await this.#gradedFilter(
+        [
+          ...familiarRanked.map((entry) => ({ ...entry.candidate, artistKey: entry.artistKey })),
+          ...discoveryRanked.map((entry) => ({ ...entry.candidate, artistKey: entry.artistKey })),
+        ],
+        constraint,
+        count,
+      );
+      // Strict survivors keep their ranks ahead of anything a relaxed level
+      // newly admits; each pool's own ranking holds within both groups.
+      const familiarCount = familiarRanked.length;
+      const select = <T>(entries: readonly T[], offset: number): readonly T[] => {
+        const strict = entries.filter((_entry, index) => judged.strict[offset + index] === true);
+        const added = entries.filter(
+          (_entry, index) =>
+            judged.allowed[offset + index] === true && judged.strict[offset + index] !== true,
         );
-        return entries.filter((_entry, index) => {
-          const verdict = verdicts[index] ?? 'unlinked';
-          if (verdict !== 'allow') tally[verdict] += 1;
-          return verdict === 'allow';
-        });
+        return [...strict, ...added];
       };
-      familiarRanked = await keep(familiarRanked);
-      discoveryRanked = await keep(discoveryRanked);
+      familiarRanked = select(familiarRanked, 0);
+      discoveryRanked = select(discoveryRanked, familiarCount);
       familiarStrong = familiarRanked.filter(
         (entry) => entry.score >= this.#config.familiarStrongScore,
       ).length;
+      constraintRelaxLevel = judged.level;
       this.#logConstraint(roomId, 'planner', constraint, {
         kept: familiarRanked.length + discoveryRanked.length,
-        ...tally,
+        strictKept: judged.strictKept,
+        relaxLevel: judged.level,
+        ...judged.tally,
       });
     }
 
@@ -456,6 +471,7 @@ export class AutoplayPlanner implements AutoplayGenerator {
         disliked: disliked.size,
         cooledDown: pools.cooledDown,
         relaxed: pools.cooldown.relaxed,
+        constraintRelaxLevel,
         listeners: listenerIds.length,
       },
       'Candidate pools built',
@@ -521,14 +537,28 @@ export class AutoplayPlanner implements AutoplayGenerator {
         const primary = kind === 'familiar' ? familiarQueue : discoveryQueue;
         const secondary = kind === 'familiar' ? discoveryQueue : familiarQueue;
 
-        let filled = await this.#fillSlot(room, primary, cycle, resolvers, constraint);
+        let filled = await this.#fillSlot(
+          room,
+          primary,
+          cycle,
+          resolvers,
+          constraint,
+          constraintRelaxLevel,
+        );
         blocked += filled.blocked;
         // The plan asked for a kind the pool could not deliver (every candidate
         // failed to resolve, or lost its reservation). The other pool is a
         // better outcome than a hole — but only one swap, so a dead discovery
         // pool cannot turn the whole batch into discoveries.
         if (filled.entry === null && secondary.length > 0) {
-          filled = await this.#fillSlot(room, secondary, cycle, resolvers, constraint);
+          filled = await this.#fillSlot(
+            room,
+            secondary,
+            cycle,
+            resolvers,
+            constraint,
+            constraintRelaxLevel,
+          );
           blocked += filled.blocked;
         }
         if (filled.entry !== null) results.push(filled.entry);
@@ -676,6 +706,7 @@ export class AutoplayPlanner implements AutoplayGenerator {
     room: RoomRef,
     seeds: readonly TrackSeed[],
     tracks: readonly T[],
+    minKeep = 1,
   ): Promise<readonly T[]> {
     if (!this.#config.languageSpecific) return tracks;
     try {
@@ -692,21 +723,30 @@ export class AutoplayPlanner implements AutoplayGenerator {
           Promise.resolve(EMPTY_SIGNALS),
       ]);
       const context = await this.#constraintFor(lead, pool, behaviour);
-      const verdicts = await this.#judgeAll(
+      // Same graded judging as the planner, so the fallback can also fill
+      // slots rather than reject every unlinked candidate. Strict survivors
+      // stay ahead of newly admitted ones; order is otherwise preserved.
+      const judged = await this.#gradedFilter(
         tracks.map((track) => ({
           title: track.title,
           artist: track.author,
           artistKey: identityOf(track.author, track.title).artistKey,
         })),
         context,
+        minKeep,
       );
-      const tally = { language: 0, style: 0, unlinked: 0 };
-      const kept = tracks.filter((_track, index) => {
-        const verdict = verdicts[index] ?? 'unlinked';
-        if (verdict !== 'allow') tally[verdict] += 1;
-        return verdict === 'allow';
+      const kept = [
+        ...tracks.filter((_track, index) => judged.strict[index] === true),
+        ...tracks.filter(
+          (_track, index) => judged.allowed[index] === true && judged.strict[index] !== true,
+        ),
+      ];
+      this.#logConstraint(roomId, 'refill', context, {
+        kept: kept.length,
+        strictKept: judged.strictKept,
+        relaxLevel: judged.level,
+        ...judged.tally,
       });
-      this.#logConstraint(roomId, 'refill', context, { kept: kept.length, ...tally });
       return kept;
     } catch (error) {
       logger.warn({ err: error, roomId: room.roomId }, 'Refill constraint failed; dropping refill');
@@ -777,25 +817,102 @@ export class AutoplayPlanner implements AutoplayGenerator {
     );
   }
 
-  /** Verdicts for each candidate, with metadata concurrency kept bounded. */
-  async #judgeAll(
-    candidates: readonly { title: string; artist: string; artistKey: string }[],
-    context: ConstraintContext,
-  ): Promise<readonly ConstraintVerdict[]> {
+  /** Classifications for each candidate, with metadata concurrency kept bounded. */
+  async #classifyAll(
+    candidates: readonly { title: string; artist: string }[],
+  ): Promise<readonly Classification[]> {
     // A large library must not produce hundreds of simultaneous Last.fm requests.
-    const verdicts: ConstraintVerdict[] = [];
+    const classes: Classification[] = [];
     for (let offset = 0; offset < candidates.length; offset += 8) {
-      verdicts.push(
+      classes.push(
         ...(await Promise.all(
-          candidates
-            .slice(offset, offset + 8)
-            .map(async (candidate) =>
-              judgeCandidate(await this.#classify(candidate), candidate.artistKey, context),
-            ),
+          candidates.slice(offset, offset + 8).map((candidate) => this.#classify(candidate)),
         )),
       );
     }
-    return verdicts;
+    return classes;
+  }
+
+  /**
+   * Judge candidates strictly; if that yields fewer than `minKeep`, escalate
+   * 0 -> 1 -> 2 (see `RelaxLevel`) and stop at the first level that reaches
+   * `minKeep` (else level 2). If level 2 admits nothing, the planner returns
+   * nothing and the fallback runs: known language mismatches are out at every
+   * level.
+   *
+   * Each candidate is classified ONCE (Last.fm is rate-limited); every level
+   * re-judges the same classifications, which is pure and free.
+   *
+   * `strict[i]` is whether candidate i passes level 0, `allowed[i]` whether it
+   * passes the chosen level, so callers can rank strict picks first.
+   */
+  async #gradedFilter(
+    candidates: readonly { title: string; artist: string; artistKey: string }[],
+    context: ConstraintContext,
+    minKeep: number,
+  ): Promise<{
+    readonly level: RelaxLevel;
+    readonly strict: readonly boolean[];
+    readonly allowed: readonly boolean[];
+    readonly strictKept: number;
+    readonly tally: { language: number; style: number; unlinked: number };
+  }> {
+    const classes = await this.#classifyAll(candidates);
+    const judgeAt = (level: RelaxLevel): ConstraintVerdict[] =>
+      candidates.map((candidate, index) =>
+        judgeCandidate(
+          classes[index] ?? UNKNOWN_CLASSIFICATION,
+          candidate.artistKey,
+          context,
+          level,
+        ),
+      );
+    const strictVerdicts = judgeAt(0);
+    const strict = strictVerdicts.map((verdict) => verdict === 'allow');
+    const strictKept = strict.filter(Boolean).length;
+
+    let level: RelaxLevel = 0;
+    let verdicts = strictVerdicts;
+    // A shortfall at level 0 triggers relaxing. Escalate until a level reaches
+    // `minKeep`, ending at level 2 when none does; strict picks stay allowed at
+    // every level, so merely having one must not stop the climb early.
+    const wanted = Math.max(1, minKeep);
+    const countAllowed = (list: readonly ConstraintVerdict[]): number =>
+      list.filter((verdict) => verdict === 'allow').length;
+    if (strictKept < wanted) {
+      const byLevel = new Map<RelaxLevel, ConstraintVerdict[]>([[0, strictVerdicts]]);
+      for (const next of RELAX_LEVELS) {
+        if (next === 0) continue;
+        const judged = judgeAt(next);
+        byLevel.set(next, judged);
+        level = next;
+        verdicts = judged;
+        if (countAllowed(judged) >= wanted) break;
+      }
+      // Report the lowest level that achieved the final kept count, so a top
+      // level that adds nothing over the one below it does not mislead the logs.
+      // When nothing was admitted anywhere, level 2 stays: it is the level
+      // that was exhausted, and its tally is the one worth reading.
+      const finalCount = countAllowed(verdicts);
+      for (const candidateLevel of finalCount === 0 ? [] : RELAX_LEVELS) {
+        const judged = byLevel.get(candidateLevel);
+        if (judged !== undefined && countAllowed(judged) === finalCount) {
+          level = candidateLevel;
+          verdicts = judged;
+          break;
+        }
+      }
+    }
+
+    const tally = { language: 0, style: 0, unlinked: 0 };
+    for (const verdict of verdicts) if (verdict !== 'allow') tally[verdict] += 1;
+    return {
+      level,
+      strict,
+      allowed: verdicts.map((verdict) => verdict === 'allow'),
+      strictKept,
+      tally,
+    };
   }
 
   /** One compact line per constraint pass; the counts say why a pass came up empty. */
@@ -803,7 +920,14 @@ export class AutoplayPlanner implements AutoplayGenerator {
     roomId: string,
     path: 'planner' | 'refill',
     context: ConstraintContext,
-    counts: { kept: number; language: number; style: number; unlinked: number },
+    counts: {
+      kept: number;
+      strictKept: number;
+      relaxLevel: RelaxLevel;
+      language: number;
+      style: number;
+      unlinked: number;
+    },
   ): void {
     const { language, style, confidence, sources } = context.seed;
     logger.info(
@@ -812,7 +936,9 @@ export class AutoplayPlanner implements AutoplayGenerator {
         roomId,
         path,
         seed: { language, style, confidence, sources },
+        relaxLevel: counts.relaxLevel,
         kept: counts.kept,
+        strictKept: counts.strictKept,
         excludedLanguage: counts.language,
         excludedStyle: counts.style,
         excludedUnlinked: counts.unlinked,
@@ -834,6 +960,7 @@ export class AutoplayPlanner implements AutoplayGenerator {
     cycle: CycleState,
     resolvers: PlannerResolvers,
     constraint: ConstraintContext | null,
+    relaxLevel: RelaxLevel,
   ): Promise<{ readonly entry: GeneratedTrack | null; readonly blocked: number }> {
     // Reservations and the resolvers are the room's; the logs name it too, so
     // two channels in one server can be told apart in a trace.
@@ -877,6 +1004,9 @@ export class AutoplayPlanner implements AutoplayGenerator {
           await this.#classify({ title: track.title, artist }),
           candidate.artistKey,
           constraint,
+          // The level that admitted this candidate; judging the resolved
+          // recording any stricter would undo the relaxation.
+          relaxLevel,
         );
         if (verdict !== 'allow') {
           await this.#services.session.release(roomId, [candidate.key]).catch(() => undefined);

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { QueuedTrack } from '../music/track.js';
 
@@ -29,6 +29,29 @@ import {
 
 /** Autoplay is scoped to a voice channel now; one room stands in for the old guild. */
 const ROOM = roomRefOf('guild', 'vc-1');
+
+/** Every structured log line the planner emits, so tests can read the constraint events. */
+const logged = vi.hoisted(() => ({ lines: [] as Record<string, unknown>[] }));
+vi.mock('../lib/logger.js', () => {
+  const record = (fields: unknown): void => {
+    if (typeof fields === 'object' && fields !== null) {
+      logged.lines.push(fields as Record<string, unknown>);
+    }
+  };
+  const stub = {
+    info: record,
+    debug: record,
+    warn: record,
+    error: record,
+    trace: record,
+    isLevelEnabled: () => false,
+    child: () => stub,
+  };
+  return { getLogger: () => stub };
+});
+
+const eventLines = (event: string): Record<string, unknown>[] =>
+  logged.lines.filter((line) => line.event === event);
 
 /* ------------------------------------------------------------------ fixtures */
 
@@ -268,7 +291,8 @@ describe('strict language-specific autoplay', () => {
           scored(discovery(`Discovery ${title}`, title), 0.99),
         ),
       });
-      const generated = await h.planner.generate(ROOM, seeds, 3, { background: false });
+      // One song asked for, and strict has it: nothing relaxes.
+      const generated = await h.planner.generate(ROOM, seeds, 1, { background: false });
       expect(generated.length).toBeGreaterThan(0);
       expect(generated.every((entry) => entry.track.title === language)).toBe(true);
       expect(h.rank).toHaveBeenCalledWith(
@@ -295,8 +319,8 @@ describe('strict language-specific autoplay', () => {
   });
   it('does not guess English from Latin text or Hindi from shared Devanagari', async () => {
     // A lone nationality tag and a Devanagari title both leave the seed's
-    // language unknown. An unknown seed no longer stops autoplay outright: it
-    // continues with the seed's own artist only, never with anybody else.
+    // language unknown. An unknown seed does not stop autoplay: the strict
+    // pass takes the seed's own artist, and only a shortfall relaxes it.
     const profiles = new TrackProfileResolver(
       { artistTags: () => Promise.resolve(['american']), trackTags: () => Promise.resolve([]) },
       new CacheService(),
@@ -307,7 +331,7 @@ describe('strict language-specific autoplay', () => {
       pool: [familiar('Singer', 'Song', ['library']), familiar('Stranger', 'Other', ['library'])],
     });
     for (const title of ['Seed Song', 'मराठी गाणे']) {
-      const generated = await h.planner.generate(ROOM, [{ title, artist: 'Singer' }], 2, {
+      const generated = await h.planner.generate(ROOM, [{ title, artist: 'Singer' }], 1, {
         background: false,
       });
       expect(generated.every((entry) => entry.track.author === 'Singer')).toBe(true);
@@ -920,7 +944,7 @@ describe('autoplay follows the seed language and style', () => {
     });
     const seed: readonly TrackSeed[] = [{ title: 'Khatta Flow', artist: 'Seedhe Maut' }];
 
-    const generated = await h.planner.generate(ROOM, seed, 3, { background: false });
+    const generated = await h.planner.generate(ROOM, seed, 1, { background: false });
 
     expect(generated.length).toBeGreaterThan(0);
     expect(new Set(authorsOf(generated))).toEqual(new Set(['KR$NA']));
@@ -945,7 +969,7 @@ describe('autoplay follows the seed language and style', () => {
     });
     const seed: readonly TrackSeed[] = [{ title: 'Tum Hi Ho', artist: 'Arijit Singh' }];
 
-    const generated = await h.planner.generate(ROOM, seed, 3, { background: false });
+    const generated = await h.planner.generate(ROOM, seed, 1, { background: false });
 
     expect(generated.length).toBeGreaterThan(0);
     expect(new Set(authorsOf(generated))).toEqual(new Set(['Shreya Ghoshal']));
@@ -976,7 +1000,7 @@ describe('autoplay follows the seed language and style', () => {
     const generated = await h.planner.generate(
       ROOM,
       [{ title: 'Khatta Flow', artist: 'Seedhe Maut' }],
-      3,
+      2,
       { background: false },
     );
 
@@ -1016,7 +1040,7 @@ describe('autoplay follows the seed language and style', () => {
     });
     const seed: readonly TrackSeed[] = [{ title: 'Mystery', artist: 'Obscure Act' }];
 
-    const generated = await h.planner.generate(ROOM, seed, 4, { background: false });
+    const generated = await h.planner.generate(ROOM, seed, 2, { background: false });
 
     expect(generated.length).toBeGreaterThan(0);
     for (const author of authorsOf(generated)) {
@@ -1032,7 +1056,7 @@ describe('autoplay follows the seed language and style', () => {
     expect(kept.map((track) => track.author)).toEqual(['Obscure Act', 'Linked Act']);
   });
 
-  it('adds nothing for an unknown seed with no linked music, rather than guessing', async () => {
+  it('falls back to every artist for an unknown seed with no linked music (graded relaxation)', async () => {
     const h = harness({
       profiles: worldProfiles(),
       config: { languageSpecific: true },
@@ -1044,15 +1068,18 @@ describe('autoplay follows the seed language and style', () => {
     });
     const seed: readonly TrackSeed[] = [{ title: 'Mystery', artist: 'Obscure Act' }];
 
-    expect(await h.planner.generate(ROOM, seed, 3, { background: false })).toEqual([]);
-    expect(h.resolveKnown).not.toHaveBeenCalled();
-    expect(h.resolveDiscovery).not.toHaveBeenCalled();
+    // Strict would reject every unlinked candidate and end the music; level 1
+    // admits them because a null seed language excludes nothing by itself.
+    const generated = await h.planner.generate(ROOM, seed, 3, { background: false });
+    expect(generated.length).toBeGreaterThan(0);
     expect(
-      await h.planner.constrainRefill(ROOM, seed, [
-        refill('Ed Sheeran', 'Shape of You'),
-        refill('Arijit Singh', 'Kesariya'),
-      ]),
-    ).toEqual([]);
+      (
+        await h.planner.constrainRefill(ROOM, seed, [
+          refill('Ed Sheeran', 'Shape of You'),
+          refill('Arijit Singh', 'Kesariya'),
+        ])
+      ).length,
+    ).toBe(2);
   });
 
   it('excludes an unknown-language candidate that has no link to the seed', async () => {
@@ -1067,7 +1094,8 @@ describe('autoplay follows the seed language and style', () => {
     });
     const seed: readonly TrackSeed[] = [{ title: 'Perfect', artist: 'Ed Sheeran' }];
 
-    const generated = await h.planner.generate(ROOM, seed, 3, { background: false });
+    // Asking for one song, strict has enough: the unlinked unknowns stay out.
+    const generated = await h.planner.generate(ROOM, seed, 1, { background: false });
 
     expect(generated.length).toBeGreaterThan(0);
     expect(new Set(authorsOf(generated))).toEqual(new Set(['Taylor Swift']));
@@ -1079,12 +1107,21 @@ describe('autoplay follows the seed language and style', () => {
       config: { languageSpecific: true },
       pool: [familiar('Arijit Singh', 'Tum Hi Ho', ['history'])],
     });
-    // "Gaayak" has no tags: Devanagari alone could be Hindi or Marathi.
-    expect(
-      await h.planner.generate(ROOM, [{ title: 'मराठी गाणे', artist: 'Gaayak' }], 2, {
-        background: false,
-      }),
-    ).toEqual([]);
+    // "Gaayak" has no tags: Devanagari alone could be Hindi or Marathi, so the
+    // seed language stays null (never pinned to Hindi). With nothing strict to
+    // play, graded relaxation admits the unlinked pool at level 1.
+    logged.lines.length = 0;
+    const generated = await h.planner.generate(
+      ROOM,
+      [{ title: 'मराठी गाणे', artist: 'Gaayak' }],
+      2,
+      { background: false },
+    );
+    expect(generated.length).toBeGreaterThan(0);
+    expect(eventLines('AUTOPLAY_CONSTRAINT')[0]).toMatchObject({
+      relaxLevel: 1,
+      seed: { language: null },
+    });
   });
 
   it('follows a Devanagari seed whose artist pins it to Marathi', async () => {
@@ -1114,5 +1151,196 @@ describe('autoplay follows the seed language and style', () => {
     expect(
       await h.planner.constrainRefill(ROOM, [{ title: 'Perfect', artist: 'Ed Sheeran' }], tracks),
     ).toEqual(tracks);
+  });
+});
+
+describe('graded constraint relaxation', () => {
+  beforeEach(() => {
+    logged.lines.length = 0;
+  });
+
+  const hindiSeed: readonly TrackSeed[] = [{ title: 'Tum Hi Ho', artist: 'Arijit Singh' }];
+  const heavy = { userPlays: 30, completions: 30 };
+
+  it('leaves picks and order unchanged when the strict pass has enough (level 0)', async () => {
+    const h = harness({
+      profiles: worldProfiles(),
+      config: { languageSpecific: true },
+      pool: [
+        familiar('Shreya Ghoshal', 'Teri Ore', ['history']),
+        familiar('Arijit Singh', 'Kabira', ['history']),
+        // An unknown artist that scores higher must not be pulled in.
+        familiar('Mystery Band', 'Untagged', ['history'], heavy),
+      ],
+    });
+
+    const generated = await h.planner.generate(ROOM, hindiSeed, 2, { background: false });
+
+    expect(new Set(authorsOf(generated))).toEqual(new Set(['Shreya Ghoshal', 'Arijit Singh']));
+    expect(eventLines('AUTOPLAY_CONSTRAINT')[0]).toMatchObject({
+      relaxLevel: 0,
+      kept: 2,
+      strictKept: 2,
+    });
+    expect(eventLines('CANDIDATE_GENERATION')[0]).toMatchObject({ constraintRelaxLevel: 0 });
+  });
+
+  it('fills an all-unknown pool at level 1 for a known seed, still dropping known languages', async () => {
+    const h = harness({
+      profiles: worldProfiles(),
+      config: { languageSpecific: true },
+      pool: [
+        familiar('Mystery A', 'One', ['history']),
+        familiar('Mystery B', 'Two', ['history']),
+        familiar('Ed Sheeran', 'Perfect', ['history'], heavy),
+      ],
+    });
+
+    const generated = await h.planner.generate(ROOM, hindiSeed, 2, { background: false });
+
+    expect(new Set(authorsOf(generated))).toEqual(new Set(['Mystery A', 'Mystery B']));
+    expect(eventLines('AUTOPLAY_CONSTRAINT')[0]).toMatchObject({
+      relaxLevel: 1,
+      kept: 2,
+      strictKept: 0,
+      excludedLanguage: 1,
+    });
+    expect(eventLines('CANDIDATE_GENERATION')[0]).toMatchObject({ constraintRelaxLevel: 1 });
+  });
+
+  it('plans for a null seed language with unlinked unknown candidates', async () => {
+    const h = harness({
+      profiles: worldProfiles(),
+      config: { languageSpecific: true },
+      pool: [familiar('Mystery A', 'One', ['history']), familiar('Mystery B', 'Two', ['history'])],
+    });
+
+    const generated = await h.planner.generate(
+      ROOM,
+      [{ title: 'Mystery', artist: 'Obscure Act' }],
+      2,
+      { background: false },
+    );
+
+    expect(generated.length).toBeGreaterThan(0);
+    expect(eventLines('AUTOPLAY_CONSTRAINT')[0]).toMatchObject({
+      relaxLevel: 1,
+      seed: { language: null, style: null, confidence: 'none' },
+    });
+  });
+
+  it('admits known style mismatches at level 2 when only they remain', async () => {
+    const h = harness({
+      profiles: worldProfiles(),
+      config: { languageSpecific: true },
+      pool: [
+        familiar('Seedhe Maut', 'Nanchaku', ['history']),
+        familiar('KR$NA', 'Hola Amigo', ['history']),
+        familiar('Eminem', 'Lose Yourself', ['history'], heavy),
+      ],
+    });
+
+    const generated = await h.planner.generate(ROOM, hindiSeed, 2, { background: false });
+
+    // Hindi rap behind a Hindi non-rap seed; the English rapper stays out.
+    expect(new Set(authorsOf(generated))).toEqual(new Set(['Seedhe Maut', 'KR$NA']));
+    expect(eventLines('AUTOPLAY_CONSTRAINT')[0]).toMatchObject({
+      relaxLevel: 2,
+      kept: 2,
+      excludedLanguage: 1,
+    });
+  });
+
+  it('never admits a known language mismatch, at any level', async () => {
+    const h = harness({
+      profiles: worldProfiles(),
+      config: { languageSpecific: true },
+      pool: [
+        familiar('Ed Sheeran', 'Perfect', ['history'], heavy),
+        familiar('Eminem', 'Lose Yourself', ['history'], heavy),
+      ],
+      discoveries: [scored(discovery('Coldplay', 'Yellow'), 0.99)],
+    });
+
+    expect(await h.planner.generate(ROOM, hindiSeed, 3, { background: false })).toEqual([]);
+    expect(eventLines('AUTOPLAY_CONSTRAINT')[0]).toMatchObject({
+      relaxLevel: 2,
+      kept: 0,
+      excludedLanguage: 3,
+    });
+    expect(eventLines('CANDIDATE_GENERATION')[0]).toMatchObject({ constraintRelaxLevel: 2 });
+  });
+
+  it('ranks strict-allowed candidates ahead of newly admitted ones', async () => {
+    const h = harness({
+      profiles: worldProfiles(),
+      config: { languageSpecific: true },
+      pool: [
+        // Scores far higher, but only level 1 lets it in.
+        familiar('Mystery A', 'One', ['history'], heavy),
+        familiar('Shreya Ghoshal', 'Teri Ore', ['history']),
+      ],
+    });
+
+    const generated = await h.planner.generate(ROOM, hindiSeed, 2, { background: false });
+
+    expect(authorsOf(generated)).toEqual(['Shreya Ghoshal', 'Mystery A']);
+    expect(eventLines('AUTOPLAY_CONSTRAINT')[0]).toMatchObject({ relaxLevel: 1, strictKept: 1 });
+  });
+
+  it('keeps climbing to level 2 while strict has fewer than requested', async () => {
+    const h = harness({
+      profiles: worldProfiles(),
+      config: { languageSpecific: true },
+      pool: [
+        familiar('Shreya Ghoshal', 'Teri Ore', ['history']),
+        familiar('Seedhe Maut', 'Nanchaku', ['history'], heavy),
+      ],
+    });
+
+    const generated = await h.planner.generate(ROOM, hindiSeed, 3, { background: false });
+
+    // The one strict pick leads; the Hindi rap is offered behind it.
+    expect(authorsOf(generated)).toEqual(['Shreya Ghoshal', 'Seedhe Maut']);
+    expect(eventLines('AUTOPLAY_CONSTRAINT')[0]).toMatchObject({
+      relaxLevel: 2,
+      strictKept: 1,
+      kept: 2,
+    });
+  });
+
+  it('judges the resolved recording at a relaxed level and rejects a known other language', async () => {
+    const h = harness({
+      profiles: worldProfiles(TAG_WORLD, { 'Wrong upload': ['english'] }),
+      config: { languageSpecific: true },
+      pool: [familiar('Mystery A', 'One', ['history'])],
+      resolvers: { resolveKnown: () => Promise.resolve(playable('Other Singer', 'Wrong upload')) },
+    });
+
+    const generated = await h.planner.generate(ROOM, hindiSeed, 1, { background: false });
+
+    // Admitted at level 1 as an unknown, but what would play is known English.
+    expect(eventLines('AUTOPLAY_CONSTRAINT')[0]).toMatchObject({ relaxLevel: 1, kept: 1 });
+    expect(generated).toEqual([]);
+    expect((await h.session.snapshot(ROOM.roomId)).reservedKeys.size).toBe(0);
+    expect(logged.lines.some((line) => line.verdict === 'language')).toBe(true);
+  });
+
+  it('grades the refill fallback too, and logs its level', async () => {
+    const h = harness({ profiles: worldProfiles(), config: { languageSpecific: true } });
+
+    const kept = await h.planner.constrainRefill(ROOM, hindiSeed, [
+      refill('Ed Sheeran', 'Photograph'),
+      refill('Mystery A', 'One'),
+      refill('Mystery B', 'Two'),
+    ]);
+
+    expect(kept.map((track) => track.author)).toEqual(['Mystery A', 'Mystery B']);
+    expect(eventLines('AUTOPLAY_CONSTRAINT')[0]).toMatchObject({
+      path: 'refill',
+      relaxLevel: 1,
+      kept: 2,
+      strictKept: 0,
+    });
   });
 });
