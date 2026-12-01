@@ -478,8 +478,19 @@ export class GuildPlayer {
     return this.#player.paused;
   }
 
+  /**
+   * Where THIS play is. Shoukaku keeps the previous track's `position` when a
+   * new track starts until a player update, seek or start position replaces
+   * it. Lavalink normally sends an update right at track start, so the gap is
+   * usually milliseconds, but a reader inside it (a TRACK_START snapshot, a
+   * voice rebuild) would otherwise let queue persistence, resume snapshots
+   * and the rebuild seek carry track A's position into track B. Until the position is this play's
+   * own, estimate from the wall clock instead (not pause-aware: a pause inside
+   * that brief gap over-reports until the next update corrects it).
+   */
   get positionMs(): number {
-    return this.#player.position;
+    if (this.#positionTrusted) return this.#player.position;
+    return this.#playElapsedMs();
   }
 
   get isPlaying(): boolean {
@@ -1407,10 +1418,15 @@ export class GuildPlayer {
   #reachedMs(): number {
     // A play that never started reached nothing, whatever `position` says.
     if (!this.#playStarted()) return 0;
-    const elapsedMs = Date.now() - this.#trackStartedAt;
+    const elapsedMs = this.#playElapsedMs();
     // `position` is only this play's once something has set it for this play;
     // before that it is the previous track's leftover.
     return this.#positionTrusted ? Math.max(elapsedMs, this.#player.position) : elapsedMs;
+  }
+
+  /** Wall-clock time since this play's `start`; 0 before it. */
+  #playElapsedMs(): number {
+    return this.#playStarted() ? Date.now() - this.#trackStartedAt : 0;
   }
 
   /**

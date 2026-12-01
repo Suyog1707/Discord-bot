@@ -2165,6 +2165,63 @@ describe('GuildPlayer history for plays that never started', () => {
   });
 });
 
+describe('GuildPlayer.positionMs across a track change', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function playingAThenJumpedToB(): Promise<Harness> {
+    const h = harness();
+    await h.gp.enqueue([track('t1', 'One'), track('t2', 'Two')]);
+    h.player.emit('start', {});
+    h.player.position = 30_000;
+    h.player.emit('update', { state: { position: 30_000 } });
+    await h.gp.jumpTo(1);
+    return h;
+  }
+
+  it('is 0, not the previous track position, before the new play starts', async () => {
+    const h = await playingAThenJumpedToB();
+    // Shoukaku still holds A's 30 s.
+    expect(h.player.position).toBe(30_000);
+    expect(h.gp.positionMs).toBe(0);
+    expect(h.gp.snapshot().positionMs).toBe(0);
+  });
+
+  it('follows the wall clock after the start until a player update arrives', async () => {
+    const h = await playingAThenJumpedToB();
+    const now = Date.now();
+    vi.spyOn(Date, 'now').mockReturnValue(now);
+    h.player.emit('start', {});
+    vi.spyOn(Date, 'now').mockReturnValue(now + 2_000);
+
+    expect(h.gp.positionMs).toBe(2_000);
+    // What persistence and the voice-rebuild seek would read.
+    expect(h.gp.snapshot().positionMs).toBe(2_000);
+  });
+
+  it("returns the player position once an update delivers this play's own", async () => {
+    const h = await playingAThenJumpedToB();
+    h.player.emit('start', {});
+    h.player.position = 4_000;
+    h.player.emit('update', { state: { position: 4_000 } });
+
+    expect(h.gp.positionMs).toBe(4_000);
+  });
+
+  it('reports a restore start position from the start', async () => {
+    const h = harness();
+    h.gp.queue.add([track('t1', 'One'), track('t2', 'Two')]);
+    await h.gp.startAt(1, 60_000);
+    // Shoukaku takes the start position as the player position.
+    h.player.position = 60_000;
+
+    expect(h.gp.positionMs).toBe(60_000);
+    h.player.emit('start', {});
+    expect(h.gp.positionMs).toBe(60_000);
+  });
+});
+
 describe('GuildPlayer ignores a start that is not the current play', () => {
   const recorded = (h: Harness): unknown[][] => h.store.recordHistory.mock.calls as unknown[][];
   const ids = (h: Harness): unknown[] =>
