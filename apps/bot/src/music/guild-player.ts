@@ -341,6 +341,13 @@ export class GuildPlayer {
    */
   #endedPlaySeq = 0;
   /**
+   * The track the current `#playSeq` was started for. `#playTrack` is reached
+   * after jump/previous have already moved the queue cursor to the NEW track,
+   * so `queue.current` can no longer name the play that is about to be
+   * replaced; this can.
+   */
+  #currentPlay: { readonly track: QueuedTrack; readonly playSeq: number } | null = null;
+  /**
    * Whether the "this node does not echo play tokens" warning has been said.
    * The condition is a property of the Lavalink build, not of one track, so
    * it is worth saying once and never again.
@@ -1217,7 +1224,9 @@ export class GuildPlayer {
     endedPlay?: number,
   ): Promise<void> {
     // 'replaced' means we started another track ourselves (jump, previous, a
-    // source rescue): audio IS playing. `#playing` must survive untouched —
+    // source rescue): audio IS playing. The replaced play itself is recorded
+    // in `#playTrack`, before the new play starts; its `end` carries no
+    // information we still need. `#playing` must survive untouched —
     // clearing it here left the flag false for the whole replacement track,
     // which made `/play` restart the current song and let idle timers
     // disconnect mid-music. The intent that provoked the replacement is spent.
@@ -1747,16 +1756,70 @@ export class GuildPlayer {
     return this.#currentLinks;
   }
 
+  /**
+   * Write the play that a new `#playTrack` is about to replace to song history.
+   *
+   * A jump, /previous or play-now starts the next track while one is still
+   * playing. Lavalink then reports the old track's end as `replaced`, which
+   * the end handler ignores, and any other end for it is stale by playSeq, so
+   * without this the replaced play was never recorded. Marking it ended here
+   * keeps the end paths from counting it again. Not a skip: navigation says
+   * nothing bad about the song (see `#processTrackEnd`).
+   *
+   * A play that never produced audio (a second jump before the first track
+   * produced a `start` event) is marked ended but NOT
+   * recorded: a 0 ms, non-skipped user row would be read by autoplay as an
+   * anchor, seeding recommendations from a song nobody heard. It is logged so
+   * the omission is not silent.
+   *
+   * Must run before `#playSeq` is bumped and `#trackStartedAt` is reset.
+   */
+  #recordReplacedPlay(): void {
+    const play = this.#currentPlay;
+    if (!this.#playing || play?.playSeq !== this.#playSeq || this.#endedPlaySeq === this.#playSeq) {
+      return;
+    }
+    this.#endedPlaySeq = this.#playSeq;
+    // A pending /stop snapshot is for this very play, now recorded here.
+    this.#stopSnapshot = null;
+    // Only the per-play `start` stamp counts: Shoukaku keeps the previous
+    // play's `position` until the next player update, so it cannot say
+    // whether THIS play was ever heard.
+    if (this.#trackStartedAt === 0) {
+      this.#logger.info(
+        {
+          event: 'HISTORY_SKIPPED',
+          reason: 'replaced-before-start',
+          playSeq: play.playSeq,
+          title: play.track.title,
+        },
+        'Replaced play not recorded in history: it never produced audio',
+      );
+      return;
+    }
+    const playedMs = this.#reachedMs();
+    this.#store
+      .recordHistory(this.guildId, this.#voiceChannelId, play.track, { playedMs, skipped: false })
+      .catch(() => undefined);
+    this.#onTrackFinished?.(this.guildId, play.track, { skipped: false, playedMs });
+  }
+
   async #playTrack(track: QueuedTrack, startPositionMs = 0): Promise<void> {
     // Whatever the queue was when it was restored, it is being played now
     // because somebody asked — the paths that start music on their own are
     // gated above.
     this.#awaitingRequest = false;
+    this.#recordReplacedPlay();
     // A new play, so the end that eventually arrives is a different end from
     // the last one. Bumped before the request goes out: a `loadFailed` end
     // can arrive for a track that never produced a single frame, and it still
     // has to be processed.
     this.#playSeq += 1;
+    this.#currentPlay = { track, playSeq: this.#playSeq };
+    // The previous play's start time must not leak into this one: a play that
+    // never produces audio (a double /jump) would otherwise be measured from
+    // the earlier track's start. The `start` event sets it again.
+    this.#trackStartedAt = 0;
     try {
       this.#playing = true;
       this.#logger.info(

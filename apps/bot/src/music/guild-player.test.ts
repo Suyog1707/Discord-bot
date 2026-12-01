@@ -1848,3 +1848,122 @@ describe('GuildPlayer history for plays ended by /stop and teardown', () => {
     expect(flushed.tracks).toHaveLength(0);
   });
 });
+
+describe('GuildPlayer history for plays replaced by a new track', () => {
+  const recorded = (h: Harness): unknown[][] => h.store.recordHistory.mock.calls as unknown[][];
+  const ids = (h: Harness): unknown[] =>
+    recorded(h).map((call) => (call[2] as { identifier: string }).identifier);
+
+  it('/jump records the replaced play once, as a play with the measured playedMs', async () => {
+    const h = harness();
+    await h.gp.enqueue([track('t1', 'One'), track('t2', 'Two'), track('t3', 'Three')]);
+    const old = lastPlayed(h.player);
+    h.player.emit('start', {});
+    h.player.position = 20_000;
+
+    await h.gp.jumpTo(2);
+    // Lavalink's reply to the replacement, and a stray late end for the old play.
+    h.player.emit('end', { reason: 'replaced', track: old });
+    h.player.emit('end', { reason: 'stopped', track: old });
+    h.player.emit('end', { reason: 'finished', track: old });
+    await settle();
+
+    expect(ids(h)).toEqual(['t1']);
+    expect(h.store.recordHistory).toHaveBeenCalledWith(
+      'guild-1',
+      'voice-1',
+      expect.objectContaining({ identifier: 't1' }),
+      expect.objectContaining({ skipped: false }),
+    );
+    expect((recorded(h)[0]?.[3] as { playedMs: number }).playedMs).toBeGreaterThanOrEqual(20_000);
+  });
+
+  it('/previous records the replaced play once', async () => {
+    const h = harness();
+    await h.gp.enqueue([track('t1', 'One'), track('t2', 'Two')]);
+    await h.gp.jumpTo(1);
+    h.player.emit('start', {});
+    h.store.recordHistory.mockClear();
+    h.player.position = 15_000;
+
+    await h.gp.previous();
+    await settle();
+
+    expect(ids(h)).toEqual(['t2']);
+    expect((recorded(h)[0]?.[3] as { skipped: boolean }).skipped).toBe(false);
+  });
+
+  it('a play-now insert-and-jump records the replaced play once', async () => {
+    const h = harness();
+    await h.gp.enqueue([track('t1', 'One'), track('t2', 'Two')]);
+    h.player.emit('start', {});
+    // Play-now queues the song right after the current one, then jumps to it.
+    await h.gp.enqueue([track('now', 'Now')], { next: true });
+    await h.gp.jumpTo(h.gp.queue.currentIndex + 1);
+    await settle();
+
+    expect(ids(h)).toEqual(['t1']);
+  });
+
+  it('a natural end after a jump records each play exactly once', async () => {
+    const h = harness();
+    await h.gp.enqueue([track('t1', 'One'), track('t2', 'Two'), track('t3', 'Three')]);
+    h.player.emit('start', {});
+    await h.gp.jumpTo(1);
+    h.player.emit('start', {});
+    endNaturally(h.player);
+    await settle();
+
+    expect(ids(h)).toEqual(['t1', 't2']);
+  });
+
+  it('destroy() after a jump records the playing track but not the replaced one twice', async () => {
+    const h = harness();
+    await h.gp.enqueue([track('t1', 'One'), track('t2', 'Two')]);
+    h.player.emit('start', {});
+    await h.gp.jumpTo(1);
+    h.player.emit('start', {});
+    await h.gp.destroy();
+
+    expect(ids(h)).toEqual(['t1', 't2']);
+  });
+
+  it('a first play, restart of an idle player and a fresh startAt record nothing', async () => {
+    const h = harness();
+    await h.gp.enqueue([track('t1', 'One'), track('t2', 'Two')]);
+    expect(recorded(h)).toHaveLength(0);
+
+    const fresh = harness();
+    fresh.gp.queue.add([track('t1', 'One'), track('t2', 'Two')]);
+    await fresh.gp.startAt(1, 5_000);
+    expect(recorded(fresh)).toHaveLength(0);
+
+    // A current track but nothing playing: restart() starts it, records nothing.
+    const idle = harness();
+    idle.gp.queue.add([track('t1', 'One')]);
+    idle.gp.queue.jumpTo(0);
+    expect(idle.gp.isPlaying).toBe(false);
+    await idle.gp.restart();
+    expect(idle.player.playTrack).toHaveBeenCalledTimes(1);
+    expect(recorded(idle)).toHaveLength(0);
+  });
+
+  it('a play replaced before any start event is not recorded, now or later', async () => {
+    const h = harness();
+    await h.gp.enqueue([track('t1', 'One'), track('t2', 'Two'), track('t3', 'Three')]);
+    h.player.emit('start', {});
+    // Stale from t1: the node keeps the old position until its next update.
+    h.player.position = 30_000;
+    await h.gp.jumpTo(1);
+    const neverHeard = lastPlayed(h.player);
+    // Second jump before t2 produced any audio.
+    await h.gp.jumpTo(2);
+    h.player.emit('end', { reason: 'replaced', track: neverHeard });
+    h.player.emit('end', { reason: 'stopped', track: neverHeard });
+    h.player.emit('start', {});
+    await settle();
+    await h.gp.destroy();
+
+    expect(ids(h)).toEqual(['t1', 't3']);
+  });
+});
