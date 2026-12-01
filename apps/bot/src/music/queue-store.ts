@@ -11,6 +11,11 @@
  * not on memory: each channel keeps its own list, so moving the bot to another
  * channel parks the first room's queue rather than destroying it, and coming
  * back resumes it. Everything below is therefore keyed by the pair.
+ *
+ * Writes for one room are strictly ordered and last-writer-wins (see
+ * QueueStore): a save is several awaited DB round trips, so without that an
+ * older snapshot could commit after a newer one and resurrect tracks the user
+ * had already cleared with /stop.
  */
 import {
   MusicSource as DbMusicSource,
@@ -28,10 +33,10 @@ const logger = getLogger('queue-store');
 const SAVE_DEBOUNCE_MS = 1_500;
 
 /**
- * Debounce key. Two channels in one guild can both have a save in flight —
- * the bot leaving one and joining the other is exactly that — so the pending
- * timer has to be per room, or the departing channel's write gets cancelled
- * by the arriving one and its queue is lost.
+ * Debounce and ordering key. Two channels in one guild can both have a save
+ * in flight — the bot leaving one and joining the other is exactly that — so
+ * the pending timer and the write chain have to be per room, or the departing
+ * channel's write gets cancelled (or queued behind) the arriving one's.
  */
 function saveKey(discordGuildId: string, voiceChannelId: string): string {
   return `${discordGuildId}:${voiceChannelId}`;
@@ -113,12 +118,52 @@ export interface HistorySeed {
   readonly skipped: boolean;
 }
 
+/**
+ * Persists queues. Saves for one room never overlap and never run out of
+ * order: each room has a promise chain, and every snapshot gets a generation
+ * number when it is TAKEN. A queued save that finds a newer snapshot has been
+ * taken since drops itself, so the newest snapshot always ends up last and a
+ * stale one cannot overwrite it. Different rooms do not wait on each other.
+ */
 export class QueueStore {
   readonly #prisma: PrismaClient;
   readonly #pendingSaves = new Map<string, NodeJS.Timeout>();
+  /** Tail of each room's write chain; present only while writes are queued or running. */
+  readonly #chains = new Map<string, Promise<void>>();
+  /** Newest snapshot generation taken per room; dropped once the room is idle. */
+  readonly #generations = new Map<string, number>();
 
   constructor(prisma: PrismaClient) {
     this.#prisma = prisma;
+  }
+
+  /** Number a write being enqueued now; any older unstarted save becomes stale. */
+  #takeGeneration(key: string): number {
+    const generation = (this.#generations.get(key) ?? 0) + 1;
+    this.#generations.set(key, generation);
+    return generation;
+  }
+
+  /**
+   * Run a save after every earlier save for the room has settled, unless a
+   * newer snapshot has been taken by the time it would start. The returned
+   * promise settles with this save's own outcome (rejecting if it failed);
+   * the chain itself swallows failures so one bad write cannot wedge the room.
+   */
+  #enqueue(key: string, generation: number, write: () => Promise<void>): Promise<void> {
+    const previous = this.#chains.get(key) ?? Promise.resolve();
+    const result = previous.then(async () => {
+      if (this.#generations.get(key) !== generation) return;
+      await write();
+    });
+    const tail = result.catch(() => undefined);
+    this.#chains.set(key, tail);
+    void tail.then(() => {
+      if (this.#chains.get(key) !== tail) return;
+      this.#chains.delete(key);
+      this.#generations.delete(key);
+    });
+    return result;
   }
 
   /** Schedule a debounced snapshot of one channel's queue. */
@@ -138,19 +183,27 @@ export class QueueStore {
 
     const timer = setTimeout(() => {
       this.#pendingSaves.delete(key);
-      this.#save(discordGuildId, snapshot).catch((error: unknown) => {
-        logger.warn(
-          { err: error, guildId: discordGuildId, voiceChannelId: state.voiceChannelId },
-          'Queue persistence failed',
-        );
-      });
+      // Numbered when the timer FIRES, not when scheduled. flush clears any
+      // pending timer, so a timer that still fires was scheduled after every
+      // flush and holds newer state than it. Numbering at schedule time would
+      // let a mere pending save supersede a flush queued behind an in-flight
+      // write, dropping that flush's write.
+      const generation = this.#takeGeneration(key);
+      this.#enqueue(key, generation, () => this.#save(discordGuildId, snapshot)).catch(
+        (error: unknown) => {
+          logger.warn(
+            { err: error, guildId: discordGuildId, voiceChannelId: state.voiceChannelId },
+            'Queue persistence failed',
+          );
+        },
+      );
     }, SAVE_DEBOUNCE_MS);
     timer.unref();
 
     this.#pendingSaves.set(key, timer);
   }
 
-  /** Flush a pending save immediately (shutdown and channel-change paths). */
+  /** Save now, superseding any pending or queued save for the room; resolves once written. */
   async flush(
     discordGuildId: string,
     queue: TrackQueue,
@@ -164,7 +217,9 @@ export class QueueStore {
       clearTimeout(existing);
       this.#pendingSaves.delete(key);
     }
-    await this.#save(discordGuildId, {
+    // Snapshot and number it synchronously: whatever is queued or in flight
+    // for this room is now older than this state and must not land after it.
+    const snapshot = {
       tracks: [...queue.tracks],
       currentIndex: queue.currentIndex,
       loopMode: queue.loopMode,
@@ -177,12 +232,18 @@ export class QueueStore {
       voiceChannelId: channels.voiceChannelId,
       textChannelId: channels.textChannelId,
       listenerId,
-    }).catch((error: unknown) => {
-      logger.warn(
-        { err: error, guildId: discordGuildId, voiceChannelId: channels.voiceChannelId },
-        'Queue flush failed',
-      );
-    });
+    };
+    const generation = this.#takeGeneration(key);
+    // Resolves only once this snapshot is committed, so a caller that awaits
+    // the flush knows the database holds exactly this state.
+    await this.#enqueue(key, generation, () => this.#save(discordGuildId, snapshot)).catch(
+      (error: unknown) => {
+        logger.warn(
+          { err: error, guildId: discordGuildId, voiceChannelId: channels.voiceChannelId },
+          'Queue flush failed',
+        );
+      },
+    );
   }
 
   /**

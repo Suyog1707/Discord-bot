@@ -353,3 +353,240 @@ describe('QueueStore.recordHistory when the guild row is missing', () => {
     );
   });
 });
+
+/**
+ * A Prisma whose `$transaction` commits only when the test says so, and which
+ * records the track count of each commit in order — the DB's final state is
+ * the last entry.
+ */
+function controllablePrisma() {
+  interface Pending {
+    readonly trackCount: number;
+    readonly resolve: () => void;
+    readonly reject: (error: Error) => void;
+  }
+  const started: Pending[] = [];
+  const committed: number[] = [];
+  const op = (trackCount: number) => ({ trackCount });
+  const prisma = {
+    guild: { findUnique: vi.fn(() => Promise.resolve({ id: 'g-1' })) },
+    user: { findMany: vi.fn(() => Promise.resolve([])) },
+    queue: {
+      upsert: vi.fn(
+        ({ where }: { where: { guildId_voiceChannelId: { voiceChannelId: string } } }) =>
+          Promise.resolve({ id: `q-${where.guildId_voiceChannelId.voiceChannelId}` }),
+      ),
+      update: vi.fn(() => op(0)),
+    },
+    queueTrack: {
+      deleteMany: vi.fn(() => op(0)),
+      createMany: vi.fn((args: { data: unknown[] }) => op(args.data.length)),
+    },
+    $transaction: vi.fn((ops: { trackCount: number }[]) => {
+      const trackCount = ops.reduce((sum, entry) => sum + entry.trackCount, 0);
+      return new Promise<void>((resolve, reject) => {
+        started.push({
+          trackCount,
+          resolve: () => {
+            committed.push(trackCount);
+            resolve();
+          },
+          reject,
+        });
+      });
+    }),
+  };
+  return { prisma: prisma as unknown as PrismaClient, started, committed };
+}
+
+/** Let queued promise callbacks run without moving the fake clock. */
+async function settle(): Promise<void> {
+  for (let i = 0; i < 20; i += 1) await Promise.resolve();
+}
+
+function stateFor(voiceChannelId: string) {
+  return { volume: 100, paused: false, voiceChannelId, textChannelId: 't', listenerId: null };
+}
+
+describe('QueueStore — saves for one room are ordered, last writer wins', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('ends on the empty queue when /stop flushes while a debounced save is mid-write', async () => {
+    const { prisma, started, committed } = controllablePrisma();
+    const store = new QueueStore(prisma);
+    const queue = new TrackQueue();
+    queue.add([track('a', '1'), track('b', '1')]);
+
+    store.scheduleSave('guild', queue, stateFor('vc'));
+    await vi.advanceTimersByTimeAsync(2_000);
+    // The debounced write is now inside its transaction, uncommitted.
+    expect(started).toHaveLength(1);
+
+    queue.reset();
+    let flushed = false;
+    const flush = store
+      .flush('guild', queue, false, null, { voiceChannelId: 'vc', textChannelId: 't' })
+      .then(() => {
+        flushed = true;
+      });
+    await settle();
+    // The empty write must not start until the older one has finished.
+    expect(started).toHaveLength(1);
+
+    started[0]?.resolve();
+    await settle();
+    expect(started).toHaveLength(2);
+    started[1]?.resolve();
+    await flush;
+
+    expect(flushed).toBe(true);
+    expect(committed).toEqual([2, 0]);
+  });
+
+  it('does not resolve flush until its own write has committed', async () => {
+    const { prisma, started, committed } = controllablePrisma();
+    const store = new QueueStore(prisma);
+    const queue = new TrackQueue();
+    queue.add([track('a', '1')]);
+
+    let done = false;
+    const flush = store
+      .flush('guild', queue, false, null, { voiceChannelId: 'vc', textChannelId: 't' })
+      .then(() => {
+        done = true;
+      });
+    await settle();
+    expect(started).toHaveLength(1);
+    expect(done).toBe(false);
+
+    started[0]?.resolve();
+    await flush;
+    expect(done).toBe(true);
+    expect(committed).toEqual([1]);
+  });
+
+  it('drops a queued save that a newer snapshot has superseded', async () => {
+    const { prisma, started, committed } = controllablePrisma();
+    const store = new QueueStore(prisma);
+    const queue = new TrackQueue();
+    queue.add([track('a', '1')]);
+
+    store.scheduleSave('guild', queue, stateFor('vc'));
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(started).toHaveLength(1);
+
+    // A second debounced save queues behind the in-flight one...
+    queue.add([track('b', '1')]);
+    store.scheduleSave('guild', queue, stateFor('vc'));
+    await vi.advanceTimersByTimeAsync(2_000);
+    // ...and is replaced before it starts by the flush of an empty queue.
+    queue.reset();
+    const flush = store.flush('guild', queue, false, null, {
+      voiceChannelId: 'vc',
+      textChannelId: 't',
+    });
+
+    started[0]?.resolve();
+    await settle();
+    expect(started).toHaveLength(2);
+    started[1]?.resolve();
+    await flush;
+    await settle();
+
+    expect(started).toHaveLength(2);
+    expect(committed).toEqual([1, 0]);
+  });
+
+  it('does not let a save scheduled behind an in-flight write drop a queued flush', async () => {
+    const { prisma, started, committed } = controllablePrisma();
+    const store = new QueueStore(prisma);
+    const queue = new TrackQueue();
+    queue.add([track('a', '1'), track('b', '1')]);
+
+    // A: the debounced write, in flight.
+    store.scheduleSave('guild', queue, stateFor('vc'));
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(started).toHaveLength(1);
+
+    // B: the empty flush, queued behind A.
+    queue.reset();
+    let flushed = false;
+    const flush = store
+      .flush('guild', queue, false, null, { voiceChannelId: 'vc', textChannelId: 't' })
+      .then(() => {
+        flushed = true;
+      });
+
+    // C: a later mutation schedules a save before A commits.
+    queue.add([track('c', '1')]);
+    store.scheduleSave('guild', queue, stateFor('vc'));
+
+    started[0]?.resolve();
+    await settle();
+    // B must still run; C's timer has not fired yet.
+    expect(started).toHaveLength(2);
+    started[1]?.resolve();
+    await flush;
+    expect(flushed).toBe(true);
+    expect(committed).toEqual([2, 0]);
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(started).toHaveLength(3);
+    started[2]?.resolve();
+    await settle();
+    expect(committed).toEqual([2, 0, 1]);
+  });
+
+  it('lets a later save through after an earlier one failed', async () => {
+    const { prisma, started, committed } = controllablePrisma();
+    const store = new QueueStore(prisma);
+    const queue = new TrackQueue();
+    queue.add([track('a', '1')]);
+    warn.mockClear();
+
+    store.scheduleSave('guild', queue, stateFor('vc'));
+    await vi.advanceTimersByTimeAsync(2_000);
+    const flush = store.flush('guild', queue, false, null, {
+      voiceChannelId: 'vc',
+      textChannelId: 't',
+    });
+
+    started[0]?.reject(new Error('db down'));
+    await settle();
+    expect(warn).toHaveBeenCalledWith(expect.anything(), 'Queue persistence failed');
+    expect(started).toHaveLength(2);
+    started[1]?.resolve();
+    await flush;
+
+    expect(committed).toEqual([1]);
+  });
+
+  it('does not make one room wait for another', async () => {
+    const { prisma, started } = controllablePrisma();
+    const store = new QueueStore(prisma);
+    const queue = new TrackQueue();
+    queue.add([track('a', '1')]);
+
+    store.scheduleSave('guild', queue, stateFor('vc-1'));
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(started).toHaveLength(1);
+
+    const other = store.flush('guild', queue, false, null, {
+      voiceChannelId: 'vc-2',
+      textChannelId: 't',
+    });
+    await settle();
+    // vc-2 started although vc-1's write is still uncommitted.
+    expect(started).toHaveLength(2);
+
+    started[1]?.resolve();
+    await other;
+    started[0]?.resolve();
+    await settle();
+  });
+});
