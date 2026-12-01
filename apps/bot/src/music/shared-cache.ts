@@ -24,6 +24,10 @@ const logger = getLogger('shared-cache');
 /**
  * Bump when the shape of any shared value changes, so old containers and new
  * ones never read each other's entries during a rolling deploy.
+ *
+ * Also bump it on a Lavalink major upgrade: encoded tracks are specific to the
+ * Lavalink version that produced them. Every bot shares one node, so they are
+ * safe to share with each other the rest of the time.
  */
 export const SHARED_CACHE_VERSION = 'v1';
 

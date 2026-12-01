@@ -285,7 +285,7 @@ const resolvedSchema = z.object({
  * verdict travel; the candidate is rebuilt with {@link toCandidate} so the two
  * can never disagree about what the scorer saw.
  */
-function resolutionAdapter(
+export function resolutionAdapter(
   tier: SharedCacheTier,
 ): SharedAdapter<ResolvedPlayback<LavalinkCandidate>> {
   return {
@@ -1525,7 +1525,10 @@ export class MusicManager {
       weights: { youtube: AUTOPLAY_WEIGHTS, soundcloud: AUTOPLAY_WEIGHTS },
       duration: getResolutionSettings().duration,
       officialChannelTokens: getResolutionSettings().officialChannelTokens,
-      cache: this.#resolutionCache,
+      // No resolution cache: this resolves under the low autoplay accept bar
+      // with a duration-less `query` identity. Caching it would make a loose
+      // match THE answer for a later /play of the same text, and with the
+      // shared tier it would spread to every container for hours.
     }).then(({ result }) => result);
     if (resolved === null) return null;
 

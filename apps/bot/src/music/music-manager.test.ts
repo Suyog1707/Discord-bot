@@ -62,7 +62,8 @@ vi.mock('../config/env.js', async (importOriginal) => {
   };
 });
 
-const { MusicManager } = await import('./music-manager.js');
+const { MusicManager, resolutionAdapter } = await import('./music-manager.js');
+const { SharedCacheTier, sharedCacheKey } = await import('./shared-cache.js');
 const { resetResolutionSettings } = await import('./resolution-settings.js');
 
 const requestedBy = { id: 'u1', name: 'tester' };
@@ -363,5 +364,85 @@ describe('MusicManager shared search cache', () => {
     const bad = fake('{garbage');
     await sharedManager(bad).resolve('blinding lights the weeknd', requestedBy);
     expect(mocks.nodeResolve).toHaveBeenCalled();
+  });
+});
+
+describe('MusicManager.resolveCandidate', () => {
+  it('neither reads nor writes the resolution cache', async () => {
+    const redis = {
+      status: 'ready',
+      get: vi.fn().mockResolvedValue(null),
+      set: vi.fn().mockResolvedValue('OK'),
+    };
+    const manager = new MusicManager({
+      client: {} as Client,
+      node: { name: 'main', url: 'localhost:2333', auth: 'x', secure: false },
+      store: {} as never,
+      guilds: {} as never,
+      spotify: {} as never,
+      sharedCacheRedis: () => redis as never,
+    });
+    (manager.shoukaku as unknown as { getIdealNode: () => unknown }).getIdealNode = () => ({
+      rest: { resolve: mocks.nodeResolve },
+    });
+
+    await manager.resolveCandidate({ title: 'Blinding Lights', artist: 'The Weeknd' });
+    await manager.resolveCandidate({ title: 'Blinding Lights', artist: 'The Weeknd' });
+
+    const keys = [...redis.get.mock.calls, ...redis.set.mock.calls].map((call) => String(call[0]));
+    expect(keys.some((key) => key.includes(':resolve:'))).toBe(false);
+  });
+});
+
+describe('resolution adapter codec', () => {
+  const resolved = {
+    candidate: {} as never,
+    provider: 'youtube' as const,
+    score: 88,
+    reasons: ['title'],
+    authoritative: false,
+  };
+
+  function setup(stored: string | null = null) {
+    const redis = {
+      status: 'ready',
+      get: vi.fn().mockResolvedValue(stored),
+      set: vi.fn().mockResolvedValue('OK'),
+    };
+    const adapter = resolutionAdapter(new SharedCacheTier({ redis: () => redis as never }));
+    return { redis, adapter };
+  }
+
+  it('round-trips and rebuilds the candidate from the track', async () => {
+    const { redis, adapter } = setup();
+    adapter.write('k', { ...resolved, candidate: { track: goodUpload } as never }, 1000);
+    const payload = redis.set.mock.calls[0]?.[1] as string;
+    expect(redis.set.mock.calls[0]?.[0]).toBe(sharedCacheKey('resolve', 'k'));
+
+    const read = setup(payload).adapter;
+    const hit = await read.read('k');
+    expect(hit?.value.provider).toBe('youtube');
+    expect(hit?.value.score).toBe(88);
+    expect(hit?.value.candidate).toMatchObject({
+      title: 'Blinding Lights (Official Audio)',
+      author: 'The Weeknd - Topic',
+      identifier: 'good',
+      durationMs: 200_000,
+    });
+    expect(hit?.value.candidate.track).toMatchObject({ encoded: 'enc-good' });
+  });
+
+  it.each([
+    [
+      'unknown provider',
+      { track: goodUpload, provider: 'spotify', score: 1, reasons: [], authoritative: true },
+    ],
+    [
+      'bad track',
+      { track: { encoded: 1 }, provider: 'youtube', score: 1, reasons: [], authoritative: true },
+    ],
+  ])('treats %s as a miss', async (_name, value) => {
+    const { adapter } = setup(JSON.stringify({ expiresAt: Date.now() + 60_000, value }));
+    await expect(adapter.read('k')).resolves.toBeUndefined();
   });
 });

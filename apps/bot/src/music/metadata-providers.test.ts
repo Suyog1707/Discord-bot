@@ -14,6 +14,7 @@ import {
   clearMetadataCache,
   identifyCanonicalTrack,
   lookupAppleMusic,
+  lookupDeezer,
   setSharedMetadataCache,
 } from './metadata-providers.js';
 import { SharedCacheTier, sharedCacheKey } from './shared-cache.js';
@@ -183,6 +184,51 @@ describe('shared metadata cache', () => {
       vi.fn(() => Promise.resolve(json({ results: [] }))),
     );
     expect(await lookupAppleMusic('nothing at all')).toBeNull();
+    expect(redis.set).not.toHaveBeenCalled();
+  });
+});
+
+describe('shared metadata cache: Deezer split', () => {
+  const redis = {
+    status: 'ready',
+    get: vi.fn().mockResolvedValue(null),
+    set: vi.fn().mockResolvedValue('OK'),
+  };
+
+  beforeEach(() => {
+    clearMetadataCache();
+    redis.get.mockClear();
+    redis.set.mockClear();
+    setSharedMetadataCache(new SharedCacheTier({ redis: () => redis as unknown as Redis }));
+  });
+  afterEach(() => {
+    clearMetadataCache();
+    vi.unstubAllGlobals();
+  });
+
+  it('SETs a positive Deezer result', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL) => {
+        const url = new URL(String(input));
+        const body =
+          url.pathname === '/search'
+            ? { data: [DEEZER_HIT] }
+            : { ...DEEZER_HIT, isrc: 'USUM71900028' };
+        return Promise.resolve(json(body));
+      }),
+    );
+    expect((await lookupDeezer('Blinding Lights'))?.isrc).toBe('USUM71900028');
+    expect(redis.set).toHaveBeenCalledTimes(1);
+    expect(redis.set.mock.calls[0]?.[0]).toBe(sharedCacheKey('meta', 'deezer:blinding lights'));
+  });
+
+  it('does not SET a null Deezer result', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => Promise.resolve(json({ data: [] }))),
+    );
+    expect(await lookupDeezer('nothing at all')).toBeNull();
     expect(redis.set).not.toHaveBeenCalled();
   });
 });
