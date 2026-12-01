@@ -2462,3 +2462,162 @@ describe('GuildPlayer source rescue races with the listener', () => {
     await h.gp.destroy();
   });
 });
+
+describe('GuildPlayer source rescue never overrides the listener', () => {
+  const recorded = (h: Harness): unknown[][] => h.store.recordHistory.mock.calls as unknown[][];
+  const skippedFlags = (h: Harness): unknown[] =>
+    recorded(h).map((call) => (call[3] as { skipped: boolean }).skipped);
+
+  async function stuckPlaying(
+    options: HarnessOptions = {},
+  ): Promise<{ h: Harness; lookup: ReturnType<typeof vi.fn> }> {
+    const lookup = vi.fn(() =>
+      Promise.resolve<QueuedTrack | null>({ ...track('alt1', 'One (alt)'), source: 'soundcloud' }),
+    );
+    const h = harness({ ...options, onFindAlternative: lookup });
+    await h.gp.enqueue([track('t1', 'One'), track('t2', 'Two')]);
+    h.player.emit('start', {});
+    h.player.position = 5_000;
+    h.player.emit('update', { state: { position: 5_000 } });
+    // The stuck handler's own stop is answered by the user's action below.
+    h.player.stopTrack.mockImplementationOnce(() => Promise.resolve());
+    h.player.emit('stuck', { thresholdMs: 10_000 });
+    h.fetchChannel.mockClear();
+    return { h, lookup };
+  }
+
+  it('a /stop on a stuck track looks nothing up, posts nothing and leaves no stop flag', async () => {
+    // Silent while the queue is built, so the enqueue's own refill adds nothing.
+    const { h, lookup } = await stuckPlaying({ autoplayEnabled: true });
+    h.autoplay.mockImplementation(() => Promise.resolve([track('a1', 'Auto', 'autoplay')]));
+    await h.gp.stop();
+    await settle();
+    const playsBefore = h.player.playTrack.mock.calls.length;
+
+    expect(lookup).not.toHaveBeenCalled();
+    expect(h.fetchChannel).not.toHaveBeenCalled();
+    expect(h.gp.queue.isEmpty).toBe(true);
+    expect(h.gp.isPlaying).toBe(false);
+
+    // The stop was consumed: a later natural drain still continues with autoplay.
+    h.autoplay.mockClear();
+    await h.gp.enqueue([track('n1', 'New')]);
+    await settle();
+    expect(h.player.playTrack.mock.calls.length).toBe(playsBefore + 1);
+    h.autoplay.mockClear();
+    endNaturally(h.player);
+    await settle();
+    expect(h.autoplay).toHaveBeenCalled();
+    await h.gp.destroy();
+  });
+
+  it('a /stop on a stuck track then /play plays the new track once, with no notice', async () => {
+    // Silent while the queue is built, so the enqueue's own refill adds nothing.
+    const { h, lookup } = await stuckPlaying({ autoplayEnabled: true });
+    h.autoplay.mockImplementation(() => Promise.resolve([track('a1', 'Auto', 'autoplay')]));
+    // Hold the history write so the end is still being handled when /play lands.
+    let release: () => void = () => undefined;
+    h.store.recordHistory.mockImplementationOnce(
+      () =>
+        new Promise<undefined>((resolve) => {
+          release = () => {
+            resolve(undefined);
+          };
+        }),
+    );
+    await h.gp.stop();
+    await h.gp.enqueue([track('n1', 'New')]);
+    release();
+    await settle();
+
+    expect(lookup).not.toHaveBeenCalled();
+    expect(h.fetchChannel).not.toHaveBeenCalled();
+    expect(played(h.player).filter((id) => id === 'encoded-n1')).toHaveLength(1);
+    expect(played(h.player)).not.toContain('encoded-alt1');
+    expect(h.gp.queue.current?.identifier).toBe('n1');
+
+    // The stop flag must not survive to cancel autoplay at the natural drain.
+    h.autoplay.mockClear();
+    endNaturally(h.player);
+    await settle();
+    expect(h.autoplay).toHaveBeenCalled();
+    await h.gp.destroy();
+  });
+
+  it('a /skip on a stuck track advances without a rescue and records a real skip', async () => {
+    const { h, lookup } = await stuckPlaying();
+    await h.gp.skip();
+    await settle();
+
+    expect(lookup).not.toHaveBeenCalled();
+    expect(h.fetchChannel).not.toHaveBeenCalled();
+    expect(h.gp.queue.current?.identifier).toBe('t2');
+    expect(played(h.player).at(-1)).toBe('encoded-t2');
+    expect(played(h.player)).not.toContain('encoded-alt1');
+    expect(skippedFlags(h)).toEqual([true]);
+    await h.gp.destroy();
+  });
+
+  it('a stuck track nobody touched is still rescued', async () => {
+    const { h, lookup } = await stuckPlaying();
+    h.player.emit('end', { reason: 'stopped', track: lastPlayed(h.player) });
+    await settle();
+
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(played(h.player).at(-1)).toBe('encoded-alt1');
+    await h.gp.destroy();
+  });
+
+  it('a /skip issued while nothing played does not stop the next play being rescued', async () => {
+    let releaseAutoplay: (picks: readonly QueuedTrack[]) => void = () => undefined;
+    const lookup = vi.fn(() =>
+      Promise.resolve<QueuedTrack | null>({ ...track('alt1', 'One (alt)'), source: 'soundcloud' }),
+    );
+    const h = harness({ autoplayEnabled: true, onFindAlternative: lookup });
+    await h.gp.enqueue([track('t1', 'One')]);
+    h.player.emit('start', {});
+    await settle();
+    // Only the drain-time request is held; the low-water refill above found nothing.
+    h.autoplay.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          releaseAutoplay = resolve;
+        }),
+    );
+    endNaturally(h.player);
+    await settle();
+    expect(h.autoplay).toHaveBeenCalled();
+    // The drain is waiting on autoplay; this skip has nothing to skip.
+    await h.gp.skip();
+    releaseAutoplay([track('a1', 'Auto', 'autoplay')]);
+    await settle();
+    expect(played(h.player).at(-1)).toBe('encoded-a1');
+
+    h.player.emit('start', {});
+    h.player.position = 4_000;
+    h.player.emit('update', { state: { position: 4_000 } });
+    h.player.emit('end', { reason: 'finished', track: lastPlayed(h.player) });
+    await settle();
+
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(played(h.player).at(-1)).toBe('encoded-alt1');
+    await h.gp.destroy();
+  });
+
+  it('a truncated track nobody touched is still rescued', async () => {
+    const lookup = vi.fn(() =>
+      Promise.resolve<QueuedTrack | null>({ ...track('alt1', 'One (alt)'), source: 'soundcloud' }),
+    );
+    const h = harness({ onFindAlternative: lookup });
+    await h.gp.enqueue([track('t1', 'One'), track('t2', 'Two')]);
+    h.player.emit('start', {});
+    h.player.position = 4_000;
+    h.player.emit('update', { state: { position: 4_000 } });
+    h.player.emit('end', { reason: 'finished', track: lastPlayed(h.player) });
+    await settle();
+
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(played(h.player).at(-1)).toBe('encoded-alt1');
+    await h.gp.destroy();
+  });
+});

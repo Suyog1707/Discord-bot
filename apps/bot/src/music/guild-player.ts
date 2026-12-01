@@ -298,6 +298,13 @@ export class GuildPlayer {
    * nothing bad about the track they happen to leave.
    */
   #advanceIntent: 'skip' | 'jump' | null = null;
+  /**
+   * The play a /skip was aimed at. `skip()` sets the intent even when nothing
+   * is playing (during an autoplay lookup, or before a /play), and no end
+   * consumes it then; this lets the next play's end tell a stale skip from a
+   * skip of itself.
+   */
+  #skipPlaySeq = -1;
   #destroyed = false;
   /** Set by `destroy({ discardQueue })`: the saved queue is empty and stays so. */
   #discarded = false;
@@ -741,6 +748,7 @@ export class GuildPlayer {
   /** Skip the current track. Resolves to the next track, or null if drained. */
   async skip(): Promise<QueuedTrack | null> {
     this.#advanceIntent = 'skip';
+    this.#skipPlaySeq = this.#playSeq;
     // stopTrack fires the 'end' event (reason: stopped); advancement happens there.
     await this.#player.stopTrack();
     return this.queue.current;
@@ -1385,7 +1393,11 @@ export class GuildPlayer {
 
     this.#endInFlight = true;
     try {
-      await this.#processTrackEnd(reason, finished);
+      await this.#processTrackEnd(
+        reason,
+        finished,
+        stopSnapshot !== null && stopSnapshot.playSeq === this.#playSeq,
+      );
     } finally {
       this.#endInFlight = false;
     }
@@ -1435,7 +1447,11 @@ export class GuildPlayer {
     return true;
   }
 
-  async #processTrackEnd(reason: string, finished: QueuedTrack | null): Promise<void> {
+  async #processTrackEnd(
+    reason: string,
+    finished: QueuedTrack | null,
+    stopEnd: boolean,
+  ): Promise<void> {
     // The track is genuinely over; `#playTrack` re-sets this when recovery or
     // the next track starts.
     this.#playing = false;
@@ -1452,11 +1468,26 @@ export class GuildPlayer {
     // window belongs to whatever the listener saw THEN, not to the play that
     // already failed. Only this snapshot may label the failed play's history
     // row (a window /skip must not turn a dead stream into a taste rejection).
+    //
+    // A 'skip' left over from before this play started (see `#skipPlaySeq`)
+    // is not a skip of this play: honouring it would suppress the rescue of a
+    // genuine failure, ignore `track` loop and record the end as a rejection.
+    // It is dropped here so the rescue's window check does not read it as a
+    // /skip issued during the lookup either.
+    if (this.#advanceIntent === 'skip' && this.#skipPlaySeq !== this.#playSeq) {
+      this.#advanceIntent = null;
+    }
     const endIntent = this.#advanceIntent;
     // Where the queue stood when the end arrived, for `#movedOn`. Taken here
     // (not in the rescue) because /stop already emptied the queue before a
     // stop-snapshot end reaches this handler.
     const queueAtEnd = { current: this.queue.current, index: this.queue.currentIndex };
+    // Whether a /stop asked for this end, consumed now so it can never be
+    // left set: when a /play lands in the window the end advances onto the
+    // new track and never reaches the drain below, which used to leave the
+    // flag set to cancel autoplay at some later natural drain.
+    const stopRequested = stopEnd ? this.#stopRequested : null;
+    if (stopEnd) this.#stopRequested = false;
 
     // How much audio actually reached the listener.
     //
@@ -1520,10 +1551,24 @@ export class GuildPlayer {
     // The last one is why this check exists at all. Without it a 30-second
     // preview stream, or a stream that dies after four seconds, advances the
     // queue as though the track had played through.
-    const sourceFailed =
+    const failureDetected =
       (failureBefore === 'exception' && reason === 'loadFailed') ||
       (failureBefore === 'stuck' && reason !== 'replaced') ||
       truncated;
+    // The listener already decided what happens to this track. A /stop (the
+    // snapshot names this play; `endIntent` alone would also be 'jump' for a
+    // plain /jump) or a /skip ends a stuck track exactly as a stuck stop does,
+    // so without this the rescue would play an alternative over the track they
+    // just dismissed, or post "Playback error ... skipping" for their own
+    // action. Their intent wins; history and advancement follow it below.
+    const userCause = stopEnd ? 'user-stop' : endIntent === 'skip' ? 'user-skip' : null;
+    if (failureDetected && userCause !== null) {
+      this.#logger.info(
+        { event: 'RESCUE_SKIPPED', cause: userCause, failure: failureKind, title: finished?.title },
+        'Not looking for another source: the listener already ended this track',
+      );
+    }
+    const sourceFailed = failureDetected && userCause === null;
 
     // Set once the player has moved on from the play this end belongs to
     // (a new play started, the queue was emptied or rearranged under it, or the
@@ -1634,7 +1679,7 @@ export class GuildPlayer {
 
       // An explicit stop means stop. Autoplay only continues a session that
       // ran out on its own.
-      const stopped = this.#stopRequested;
+      const stopped = stopRequested ?? this.#stopRequested;
       this.#stopRequested = false;
       if (stopped) {
         this.#syncIdleTimer();
