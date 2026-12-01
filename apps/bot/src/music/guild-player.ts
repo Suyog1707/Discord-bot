@@ -366,6 +366,16 @@ export class GuildPlayer {
    * it is worth saying once and never again.
    */
   #warnedNoPlayToken = false;
+  /**
+   * The `#playSeq` that was current when Shoukaku last replayed this player
+   * (`resumed`), or 0 when it never has. Here that means a `moveOnDisconnect`
+   * move to another node (`Player.move()` ends in `Player.resume()`). Shoukaku
+   * re-sends the player's stored data, which holds only the encoded track and
+   * no `userData`, so the events
+   * of that play legitimately carry no play token. Scoped to one play because
+   * the next `#playTrack` sends the token again.
+   */
+  #replayedPlaySeq = 0;
   #activeFilter: FilterPresetName | 'speed' | 'pitch' | null = null;
   readonly #onAutoplayRequest: (guildId: string, count: number) => Promise<readonly QueuedTrack[]>;
   readonly #autoplayLowWaterMark: number;
@@ -1130,7 +1140,37 @@ export class GuildPlayer {
     for (const cancel of [...this.#audioFlowCancels]) cancel();
   }
 
+  /**
+   * Say why an event arrived without a play token. Right after Shoukaku
+   * replayed the player (a `moveOnDisconnect` move; `resumePlayers` too if
+   * `resumeByLibrary` were ever enabled) that is expected and says nothing about the Lavalink build, so it must not
+   * consume the once-only build warning, which would then be wrongly spent.
+   */
+  #noteMissingPlayToken(reason: string, correlatedOn: 'starts' | 'ends'): void {
+    if (this.#replayedPlaySeq !== 0 && this.#replayedPlaySeq === this.#playSeq) {
+      this.#logger.info(
+        { event: 'PLAY_TOKEN_MISSING', cause: 'shoukaku-replay', reason },
+        'Play token absent because Shoukaku replayed the player after a node move; correlating on identifier instead',
+      );
+      return;
+    }
+    if (this.#warnedNoPlayToken) return;
+    this.#warnedNoPlayToken = true;
+    this.#logger.warn(
+      { event: 'PLAY_TOKEN_MISSING', reason },
+      `Lavalink did not echo the play token; correlating track ${correlatedOn} on identifier instead`,
+    );
+  }
+
   #attachPlayerEvents(): void {
+    // Shoukaku emits `resumed` from `Player.resume()`, which `moveOnDisconnect`
+    // calls via `Player.move()`. `resume: true` here is Lavalink-side session
+    // resuming: Lavalink keeps the track and its userData, so nothing is
+    // replayed and tokens still echo. Our own pause/unpause uses `setPaused`,
+    // which does not emit it.
+    this.#player.on('resumed', () => {
+      this.#replayedPlaySeq = this.#playSeq;
+    });
     this.#player.on('update', () => {
       // A player update carries the position of whatever is playing now, but
       // only a play that has started can own it.
@@ -1148,12 +1188,8 @@ export class GuildPlayer {
       const startedId = (
         event?.track as { readonly info?: { readonly identifier?: string } } | undefined
       )?.info?.identifier;
-      if (startedPlay === undefined && event?.track !== undefined && !this.#warnedNoPlayToken) {
-        this.#warnedNoPlayToken = true;
-        this.#logger.warn(
-          { event: 'PLAY_TOKEN_MISSING', reason: 'start' },
-          'Lavalink did not echo the play token; correlating track events on identifier instead',
-        );
+      if (startedPlay === undefined && event?.track !== undefined) {
+        this.#noteMissingPlayToken('start', 'starts');
       }
       const currentId = this.queue.current?.identifier;
       const staleStartCause =
@@ -1164,11 +1200,19 @@ export class GuildPlayer {
           : startedId !== undefined && currentId !== undefined && startedId !== currentId
             ? 'not-current-track'
             : null;
-      if (staleStartCause !== null) {
+      // A start only ever precedes its own end (a play that fails to load ends
+      // with no start at all), so one arriving after this play's end was
+      // processed is a straggler: a /stop or destroy already ended it. Taking
+      // it would mark nothing-playing as playing and announce whatever
+      // `queue.current` is now. `#playSeq > 0` keeps the identifier fallback
+      // from treating the never-started initial state as an ended play.
+      const startedAfterEnd =
+        staleStartCause === null && this.#playSeq > 0 && this.#endedPlaySeq === this.#playSeq;
+      if (staleStartCause !== null || startedAfterEnd) {
         this.#logger.info(
           {
             event: 'TRACK_START_IGNORED',
-            cause: staleStartCause,
+            cause: staleStartCause ?? 'play-already-ended',
             startedPlay,
             playSeq: this.#playSeq,
             started: startedId,
@@ -1347,13 +1391,7 @@ export class GuildPlayer {
     // Silence here is the evidence the exact correlation is live; this line
     // is what tells an operator it is not, and that back-to-back copies of one
     // song fall back to identifier matching.
-    if (endedPlay === undefined && !this.#warnedNoPlayToken) {
-      this.#warnedNoPlayToken = true;
-      this.#logger.warn(
-        { event: 'PLAY_TOKEN_MISSING', reason },
-        'Lavalink did not echo the play token; correlating track ends on identifier instead',
-      );
-    }
+    if (endedPlay === undefined) this.#noteMissingPlayToken(reason, 'ends');
 
     const current = this.queue.current;
     const stopSnapshot = this.#stopSnapshot;

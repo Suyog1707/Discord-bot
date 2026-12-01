@@ -2678,3 +2678,143 @@ describe('GuildPlayer source rescue never overrides the listener', () => {
     await h.gp.destroy();
   });
 });
+
+describe('GuildPlayer ignores a start for a play that already ended', () => {
+  const ignoredCauses = (): unknown[] =>
+    info.mock.calls
+      .map((call) => call[0] as { event?: string; cause?: string } | undefined)
+      .filter((fields) => fields?.event === 'TRACK_START_IGNORED')
+      .map((fields) => fields?.cause);
+
+  it('drops a late start carrying the current token once /stop has ended the play', async () => {
+    info.mockClear();
+    const started = vi.fn<(id: string) => void>();
+    const events: string[] = [];
+    const h = harness({
+      onTrackStarted: (_guildId, t) => {
+        started(t.identifier);
+      },
+      onEvent: (type) => events.push(type),
+    });
+    await h.gp.enqueue([track('t1', 'One')]);
+    const play = lastPlayed(h.player);
+    h.player.emit('start', { track: play });
+    await settle();
+    await h.gp.stop();
+    h.player.emit('end', { reason: 'stopped', track: play });
+    await settle();
+    expect(h.gp.isPlaying).toBe(false);
+
+    started.mockClear();
+    events.length = 0;
+    const waiter = h.gp.whenTrackStarts(60_000);
+    let resolved = false;
+    void waiter.then(() => {
+      resolved = true;
+    });
+    // The same token: only the end having been processed tells it is a straggler.
+    h.player.emit('start', { track: play });
+    await settle();
+
+    expect(ignoredCauses()).toEqual(['play-already-ended']);
+    expect(started).not.toHaveBeenCalled();
+    expect(events).not.toContain('TRACK_START');
+    expect(h.gp.isPlaying).toBe(false);
+    expect(resolved).toBe(false);
+    await h.gp.destroy();
+  });
+
+  it('drops a token-less late start after the play ended too', async () => {
+    info.mockClear();
+    const h = harness();
+    await h.gp.enqueue([track('t1', 'One')]);
+    const play = lastPlayed(h.player);
+    h.player.emit('start', { track: play });
+    await h.gp.stop();
+    h.player.emit('end', { reason: 'stopped', track: play });
+    await settle();
+
+    h.player.emit('start', { track: { encoded: 'x', info: { identifier: 't1' } } });
+    await settle();
+
+    expect(ignoredCauses()).toEqual(['play-already-ended']);
+    expect(h.gp.isPlaying).toBe(false);
+    await h.gp.destroy();
+  });
+
+  it('still accepts the normal start of a live play', async () => {
+    info.mockClear();
+    const started = vi.fn<(id: string) => void>();
+    const h = harness({
+      onTrackStarted: (_guildId, t) => {
+        started(t.identifier);
+      },
+    });
+    await h.gp.enqueue([track('t1', 'One')]);
+    h.player.emit('start', { track: lastPlayed(h.player) });
+    await settle();
+
+    expect(ignoredCauses()).toEqual([]);
+    expect(started).toHaveBeenCalledWith('t1');
+    expect(h.gp.isPlaying).toBe(true);
+    await h.gp.destroy();
+  });
+});
+
+describe('GuildPlayer explains a missing play token', () => {
+  const missing = (): { event?: string; cause?: string }[] =>
+    [...info.mock.calls, ...warn.mock.calls]
+      .map((call) => call[0] as { event?: string; cause?: string })
+      .filter((fields) => fields.event === 'PLAY_TOKEN_MISSING');
+  const tokenless = (h: Harness): { encoded: string; info: { identifier: string } } => {
+    const play = lastPlayed(h.player);
+    return { encoded: play?.encoded ?? '', info: { identifier: play?.info.identifier ?? '' } };
+  };
+
+  it('logs at info, not warn, after Shoukaku replayed the player', async () => {
+    info.mockClear();
+    warn.mockClear();
+    const h = harness();
+    await h.gp.enqueue([track('t1', 'One')]);
+    // Shoukaku node move (`moveOnDisconnect`): `Player.resume()` emits `resumed`.
+    h.player.emit('resumed', h.player);
+    h.player.emit('start', { track: tokenless(h) });
+    await settle();
+
+    expect(info.mock.calls.map((c) => (c[0] as { cause?: string }).cause)).toContain(
+      'shoukaku-replay',
+    );
+    expect(warn).not.toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'PLAY_TOKEN_MISSING' }),
+      expect.any(String),
+    );
+    expect(h.gp.isPlaying).toBe(true);
+
+    // The replay did not spend the Lavalink-build warning: a later play whose
+    // token is missing without any replay still gets it.
+    await h.gp.enqueue([track('t2', 'Two')]);
+    await h.gp.jumpTo(1);
+    h.player.emit('start', { track: tokenless(h) });
+    await settle();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'PLAY_TOKEN_MISSING', reason: 'start' }),
+      expect.any(String),
+    );
+    await h.gp.destroy();
+  });
+
+  it('warns once as before when no replay happened', async () => {
+    info.mockClear();
+    warn.mockClear();
+    const h = harness();
+    await h.gp.enqueue([track('t1', 'One')]);
+    h.player.emit('start', { track: tokenless(h) });
+    h.player.emit('start', { track: tokenless(h) });
+    await settle();
+
+    expect(missing().map((fields) => fields.cause)).toEqual([undefined]);
+    expect(warn).toHaveBeenCalledTimes(1);
+    await h.gp.destroy();
+  });
+});
