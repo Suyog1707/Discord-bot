@@ -73,6 +73,7 @@ import {
   isSpotifyWebUrl,
   resolveSpotifyUrl,
   searchSpotifyBest,
+  setSharedSpotifySearchCache,
 } from './spotify-resolver.js';
 import {
   canonicalTrack,
@@ -513,6 +514,7 @@ export class MusicManager {
       this.#sharedCache === undefined ? undefined : resolutionAdapter(this.#sharedCache),
     );
     setSharedMetadataCache(this.#sharedCache);
+    setSharedSpotifySearchCache(this.#sharedCache);
 
     this.shoukaku = new Shoukaku(
       new Connectors.DiscordJS(options.client),

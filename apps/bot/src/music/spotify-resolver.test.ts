@@ -1,10 +1,27 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { Redis } from '@discord-music/shared/redis';
+
+vi.mock('../config/env.js', () => ({
+  isProduction: () => true,
+  getEnv: () => ({
+    LOG_LEVEL: 'silent',
+    SPOTIFY_CLIENT_ID: 'client-id',
+    SPOTIFY_CLIENT_SECRET: 'client-secret',
+    SPOTIFY_PLAYLIST_MAX_TRACKS: 100,
+  }),
+}));
 
 import {
   bestSpotifyMatch,
+  clearSpotifySearchCache,
+  normaliseSpotifySearchQuery,
   pickBestSpotifyResult,
+  searchSpotifyBest,
+  setSharedSpotifySearchCache,
   type SpotifySearchPage,
 } from './spotify-resolver.js';
+import { SharedCacheTier, sharedCacheKey } from './shared-cache.js';
 
 const url = (kind: string, id: string): string => `https://open.spotify.com/${kind}/${id}`;
 
@@ -260,5 +277,141 @@ describe('bestSpotifyMatch', () => {
     };
 
     expect(bestSpotifyMatch('Parwana', page)?.track).toBeUndefined();
+  });
+});
+
+describe('searchSpotifyBest caching', () => {
+  const TRACK_PAGE = {
+    tracks: {
+      items: [
+        {
+          ...track('Tum Hi Ho', ['Arijit Singh'], 90, 't1'),
+          id: 't1',
+          duration_ms: 262_000,
+          album: { name: 'Aashiqui 2', images: [{ url: 'https://img/1.png' }] },
+          external_ids: { isrc: 'INT101300001' },
+        },
+      ],
+    },
+  };
+
+  function respond(search: () => Response): ReturnType<typeof vi.fn> {
+    const fetchMock = vi.fn((input: string | URL | Request) => {
+      const target =
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (target.includes('/api/token')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ access_token: 'tok', expires_in: 3600 }), { status: 200 }),
+        );
+      }
+      return Promise.resolve(search());
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    return fetchMock;
+  }
+
+  const ok = (body: unknown) => (): Response => new Response(JSON.stringify(body), { status: 200 });
+  const searchCalls = (mock: ReturnType<typeof vi.fn>): number =>
+    mock.mock.calls.filter(([u]) => String(u).includes('/search')).length;
+
+  function fakeRedis(stored: string | null = null) {
+    return {
+      status: 'ready',
+      get: vi.fn(() => Promise.resolve(stored)),
+      set: vi.fn(() => Promise.resolve('OK')),
+    };
+  }
+  const attach = (redis: ReturnType<typeof fakeRedis>): void => {
+    setSharedSpotifySearchCache(new SharedCacheTier({ redis: () => redis as unknown as Redis }));
+  };
+
+  beforeEach(() => {
+    clearSpotifySearchCache();
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('serves a repeat from L1 with no Spotify request', async () => {
+    const fetchMock = respond(ok(TRACK_PAGE));
+    const first = await searchSpotifyBest('tum hi ho');
+    expect(first?.name).toBe('Tum Hi Ho');
+    expect(first?.track?.isrc).toBe('INT101300001');
+    expect(searchCalls(fetchMock)).toBe(1);
+
+    expect(await searchSpotifyBest('tum hi ho')).toEqual(first);
+    expect(searchCalls(fetchMock)).toBe(1);
+  });
+
+  it('shares one entry across case and whitespace differences', async () => {
+    const fetchMock = respond(ok(TRACK_PAGE));
+    await searchSpotifyBest('  Tum  Hi Ho ');
+    await searchSpotifyBest('tum hi ho');
+    expect(searchCalls(fetchMock)).toBe(1);
+    expect(normaliseSpotifySearchQuery('  Tum  Hi Ho ')).toBe('tum hi ho');
+  });
+
+  it('keeps variant words in the key', async () => {
+    const fetchMock = respond(ok(TRACK_PAGE));
+    await searchSpotifyBest('tum hi ho');
+    await searchSpotifyBest('tum hi ho slowed');
+    expect(searchCalls(fetchMock)).toBe(2);
+  });
+
+  it('writes a match to Redis and round-trips it from L2, track included', async () => {
+    const redis = fakeRedis();
+    attach(redis);
+    const fetchMock = respond(ok(TRACK_PAGE));
+    const first = await searchSpotifyBest('tum hi ho');
+    expect(redis.set).toHaveBeenCalledTimes(1);
+    const [key, payload] = redis.set.mock.calls[0] as unknown as [string, string];
+    expect(key).toBe(sharedCacheKey('spotify-search', 'tum hi ho'));
+
+    clearSpotifySearchCache();
+    const second = fakeRedis(payload);
+    attach(second);
+    fetchMock.mockClear();
+    expect(await searchSpotifyBest('Tum Hi Ho')).toEqual(first);
+    expect(searchCalls(fetchMock)).toBe(0);
+  });
+
+  it('treats an invalid L2 payload as a miss', async () => {
+    attach(fakeRedis(JSON.stringify({ expiresAt: Date.now() + 60_000, value: { kind: 'bogus' } })));
+    const fetchMock = respond(ok(TRACK_PAGE));
+    expect((await searchSpotifyBest('tum hi ho'))?.name).toBe('Tum Hi Ho');
+    expect(searchCalls(fetchMock)).toBe(1);
+  });
+
+  it('never caches a failure', async () => {
+    const redis = fakeRedis();
+    attach(redis);
+    let failing = true;
+    const fetchMock = respond(() =>
+      failing ? new Response('{}', { status: 503 }) : ok(TRACK_PAGE)(),
+    );
+    expect(await searchSpotifyBest('tum hi ho')).toBeNull();
+    failing = false;
+    expect((await searchSpotifyBest('tum hi ho'))?.name).toBe('Tum Hi Ho');
+    expect(searchCalls(fetchMock)).toBe(2);
+  });
+
+  it('remembers "no match" in L1 only', async () => {
+    const redis = fakeRedis();
+    attach(redis);
+    const fetchMock = respond(ok({}));
+    expect(await searchSpotifyBest('zzzz qqqq')).toBeNull();
+    expect(await searchSpotifyBest('zzzz qqqq')).toBeNull();
+    expect(searchCalls(fetchMock)).toBe(1);
+    expect(redis.set).not.toHaveBeenCalled();
+  });
+
+  it('shares one request between concurrent identical queries', async () => {
+    const fetchMock = respond(ok(TRACK_PAGE));
+    const [a, b] = await Promise.all([
+      searchSpotifyBest('tum hi ho'),
+      searchSpotifyBest('Tum hi ho'),
+    ]);
+    expect(a).toEqual(b);
+    expect(searchCalls(fetchMock)).toBe(1);
   });
 });

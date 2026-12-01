@@ -24,9 +24,13 @@ import {
   type SpotifySearchPage,
 } from '@discord-music/shared';
 
+import { z } from 'zod';
+
 import { getEnv } from '../config/env.js';
 import { getLogger } from '../lib/logger.js';
 import type { SpotifyService } from '../services/spotify-service.js';
+
+import { sharedCacheKey, type SharedCacheTier } from './shared-cache.js';
 
 const logger = getLogger('spotify');
 
@@ -652,15 +656,94 @@ async function searchPage(query: string): Promise<SpotifySearchPage> {
 }
 
 /**
- * Search the Spotify catalogue for whatever `query` most plausibly names —
- * a track, an album, an artist or a playlist.
- *
- * Returns null when Spotify is unconfigured, unreachable, or has no credible
- * match, so the caller can always fall back to a plain provider search.
+ * Optional Redis L2 shared across containers. Module-level because the search
+ * is a module-level function; set once by the music manager.
  */
-export async function searchSpotifyBest(query: string): Promise<SpotifySearchMatch | null> {
-  if (!isSpotifyConfigured()) return null;
+let sharedTier: SharedCacheTier | undefined;
 
+export function setSharedSpotifySearchCache(tier: SharedCacheTier | undefined): void {
+  sharedTier = tier;
+}
+
+/**
+ * How long a match is trusted. Spotify's ranking of a typed phrase to a track
+ * is stable for days, and the hit carries only identity and metadata (never an
+ * encoded track), so six hours is cheap insurance against a stale relabel.
+ * SHARED_CACHE_VERSION is deliberately not bumped: a new kind adds keys and
+ * changes no existing value's shape, so old and new containers can share the
+ * namespace during a rolling deploy.
+ */
+const SEARCH_TTL_MS = 6 * 60 * 60 * 1000;
+
+/**
+ * "Spotify answered, nothing credible" is remembered in this process only, and
+ * briefly. It is a legitimate answer, but sharing it fleet-wide would let one
+ * odd ranking suppress a catalogue hit in every container, so L2 never sees it.
+ */
+const NO_MATCH_TTL_MS = 3 * 60 * 1000;
+
+const SEARCH_CACHE_MAX_ENTRIES = 500;
+
+const searchCache = new Map<
+  string,
+  { readonly value: SpotifySearchMatch | null; readonly expiresAt: number }
+>();
+
+/** Identical concurrent queries in one process share one Spotify request. */
+const searchInFlight = new Map<string, Promise<SearchOutcome>>();
+
+/** What a Spotify search yielded; `failed` is kept apart so it is never cached. */
+type SearchOutcome =
+  | { readonly status: 'answered'; readonly match: SpotifySearchMatch | null }
+  | { readonly status: 'failed' };
+
+const searchMatchSchema = z.object({
+  kind: z.enum(['track', 'album', 'artist', 'playlist']),
+  url: z.string(),
+  name: z.string(),
+  artist: z.string().nullable(),
+  track: z
+    .object({
+      title: z.string(),
+      artist: z.string(),
+      durationMs: z.number(),
+      artworkUrl: z.string().nullable(),
+      isrc: z.string().nullable(),
+      album: z.string().nullable(),
+      spotifyId: z.string().nullable(),
+      spotifyUrl: z.string().nullable(),
+    })
+    .optional(),
+});
+
+/**
+ * The cache key for a typed query: trimmed, case-folded and with whitespace
+ * runs collapsed, and nothing more. Words such as "slowed", "live" or "remix"
+ * select a different recording, and punctuation can too ("Song (Live)"), so
+ * none of it is stripped.
+ */
+export function normaliseSpotifySearchQuery(query: string): string {
+  return query.trim().replace(/\s+/gu, ' ').toLowerCase();
+}
+
+function storeSearch(key: string, value: SpotifySearchMatch | null, expiresAt: number): void {
+  searchCache.delete(key);
+  if (searchCache.size >= SEARCH_CACHE_MAX_ENTRIES) {
+    const oldest = searchCache.keys().next();
+    if (oldest.done !== true) searchCache.delete(oldest.value);
+  }
+  searchCache.set(key, { value, expiresAt });
+}
+
+/** Test seam: drops the memoised answers and the shared tier. */
+export function clearSpotifySearchCache(): void {
+  searchCache.clear();
+  searchInFlight.clear();
+  sharedTier = undefined;
+}
+
+/** One Spotify request, with "no match" and "request failed" told apart. */
+async function searchSpotifyUncached(query: string): Promise<SearchOutcome> {
   try {
     const best = bestSpotifyMatch(query, await searchPage(query));
     logger.debug(
@@ -669,11 +752,65 @@ export async function searchSpotifyBest(query: string): Promise<SpotifySearchMat
         : { query, matched: true, kind: best.kind, name: best.name },
       'Spotify free-text search',
     );
-    return best;
+    return { status: 'answered', match: best };
   } catch (error) {
     logger.debug({ err: error, query }, 'Spotify free-text search failed');
-    return null;
+    return { status: 'failed' };
   }
+}
+
+async function searchAndRemember(query: string, key: string): Promise<SearchOutcome> {
+  const outcome = await searchSpotifyUncached(query);
+  if (outcome.status === 'failed') return outcome;
+  if (outcome.match === null) {
+    storeSearch(key, null, Date.now() + NO_MATCH_TTL_MS);
+  } else {
+    storeSearch(key, outcome.match, Date.now() + SEARCH_TTL_MS);
+    sharedTier?.write(sharedCacheKey('spotify-search', key), outcome.match, SEARCH_TTL_MS);
+  }
+  return outcome;
+}
+
+/**
+ * Search the Spotify catalogue for whatever `query` most plausibly names —
+ * a track, an album, an artist or a playlist.
+ *
+ * Returns null when Spotify is unconfigured, unreachable, or has no credible
+ * match, so the caller can always fall back to a plain provider search.
+ *
+ * Matches are cached in memory and in Redis (client-credentials search is not
+ * per-user). Failures are never cached, so a Spotify blip cannot turn into
+ * hours of fall-through for a song.
+ */
+export async function searchSpotifyBest(query: string): Promise<SpotifySearchMatch | null> {
+  if (!isSpotifyConfigured()) return null;
+
+  const key = normaliseSpotifySearchQuery(query);
+  const local = searchCache.get(key);
+  if (local !== undefined && local.expiresAt > Date.now()) return local.value;
+
+  if (sharedTier !== undefined) {
+    const shared = await sharedTier.read(sharedCacheKey('spotify-search', key), (raw) => {
+      const parsed = searchMatchSchema.safeParse(raw);
+      return parsed.success ? (parsed.data as SpotifySearchMatch) : undefined;
+    });
+    if (shared !== undefined) {
+      storeSearch(key, shared.value, shared.expiresAt);
+      return shared.value;
+    }
+  }
+
+  // The in-flight promise never rejects, so a failure cannot be cached or
+  // leave an unhandled rejection behind.
+  let pending = searchInFlight.get(key);
+  if (pending === undefined) {
+    pending = searchAndRemember(query, key).finally(() => {
+      searchInFlight.delete(key);
+    });
+    searchInFlight.set(key, pending);
+  }
+  const outcome = await pending;
+  return outcome.status === 'answered' ? outcome.match : null;
 }
 
 /**

@@ -31,7 +31,7 @@ const logger = getLogger('shared-cache');
  */
 export const SHARED_CACHE_VERSION = 'v1';
 
-export type SharedCacheKind = 'search' | 'resolve' | 'meta';
+export type SharedCacheKind = 'search' | 'resolve' | 'meta' | 'spotify-search';
 
 /** Past this a key is hashed: Redis keys are binary-safe but huge ones are costly. */
 const MAX_PLAIN_KEY_LENGTH = 200;
