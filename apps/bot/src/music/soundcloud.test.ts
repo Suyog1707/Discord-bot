@@ -27,6 +27,7 @@ const { enabledProviderOrder, getResolutionSettings, providerOrderFor, resetReso
   await import('./resolution-settings.js');
 const {
   isSoundcloudUrl,
+  isSoundcloudSearchIdentifier,
   explainSoundcloudLinkFailure,
   soundcloudSearchRefusal,
   SOUNDCLOUD_LINK_UNAVAILABLE_MESSAGE,
@@ -266,5 +267,18 @@ describe('explainSoundcloudLinkFailure (direct SoundCloud link in /play)', () =>
   it('suggests a working alternative', () => {
     expect(SOUNDCLOUD_LINK_UNAVAILABLE_MESSAGE).toMatch(/SoundCloud/u);
     expect(SOUNDCLOUD_LINK_UNAVAILABLE_MESSAGE).toMatch(/YouTube|Spotify|search/u);
+  });
+});
+
+describe('isSoundcloudSearchIdentifier', () => {
+  it('recognises scsearch: in any case, ignoring surrounding whitespace', () => {
+    expect(isSoundcloudSearchIdentifier('scsearch:blinding lights')).toBe(true);
+    expect(isSoundcloudSearchIdentifier('  SCSEARCH:x')).toBe(true);
+  });
+
+  it('does not flag other identifiers', () => {
+    expect(isSoundcloudSearchIdentifier('ytsearch:scsearch:x')).toBe(false);
+    expect(isSoundcloudSearchIdentifier('https://soundcloud.com/artist/track')).toBe(false);
+    expect(isSoundcloudSearchIdentifier('blinding lights')).toBe(false);
   });
 });

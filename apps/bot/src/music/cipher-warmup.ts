@@ -12,6 +12,7 @@
 import { Constants } from 'shoukaku';
 
 import type { Logger } from '../lib/logger.js';
+import { isSoundcloudSearchIdentifier } from './soundcloud.js';
 
 /**
  * Discord snowflakes encode the creation time in the top 42 bits. Any id below
@@ -70,6 +71,13 @@ export interface CipherWarmupOptions {
   identifier: string;
   /** 0 disables the periodic re-warm. */
   intervalMs: number;
+  /**
+   * Whether SoundCloud search is allowed (`SOUNDCLOUD_ENABLED`). The warm-up
+   * identifier is operator-configured and the env schema accepts any URL-ish
+   * string, so `scsearch:foo` could get through; while this is false (the
+   * default) such an identifier is skipped rather than sent to Lavalink.
+   */
+  soundcloudEnabled?: boolean;
   logger: Pick<Logger, 'debug' | 'info' | 'warn'>;
   holdMs?: number;
   readyDelayMs?: number;
@@ -96,6 +104,7 @@ export class CipherWarmup {
   readonly #opts: CipherWarmupOptions;
   readonly #holdMs: number;
   readonly #readyDelayMs: number;
+  #warnedSoundcloud = false;
   #running = false;
   #stopped = false;
   #started = false;
@@ -152,6 +161,19 @@ export class CipherWarmup {
     if (this.#stopped) return;
     if (this.#running) {
       logger.debug({ reason }, 'YouTube cipher warm-up already running; skipping');
+      return;
+    }
+    if (
+      isSoundcloudSearchIdentifier(this.#opts.identifier) &&
+      this.#opts.soundcloudEnabled !== true
+    ) {
+      if (!this.#warnedSoundcloud) {
+        this.#warnedSoundcloud = true;
+        logger.warn(
+          { identifier: this.#opts.identifier },
+          'YouTube cipher warm-up identifier is a scsearch: query while SoundCloud is disabled; skipping',
+        );
+      }
       return;
     }
     this.#running = true;

@@ -318,6 +318,7 @@ export class BotClient extends Client {
         shoukaku: this.music.shoukaku,
         nodeName: lavalinkNode.name,
         identifier: env.LAVALINK_WARMUP_TRACK,
+        soundcloudEnabled: env.SOUNDCLOUD_ENABLED,
         intervalMs: env.LAVALINK_WARMUP_INTERVAL_MINUTES * 60_000,
         logger: getLogger('cipher-warmup'),
       });

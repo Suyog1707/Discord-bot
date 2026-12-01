@@ -31,6 +31,16 @@ function isHttpUrl(input: string): boolean {
 }
 
 /**
+ * Whether a Lavalink identifier is a SoundCloud *search* (`scsearch:` prefix,
+ * case-insensitive, ignoring surrounding whitespace). The single predicate the
+ * manager's Lavalink choke-point uses to guarantee that no code path sends one
+ * while SoundCloud is disabled. Direct SoundCloud links are not searches.
+ */
+export function isSoundcloudSearchIdentifier(identifier: string): boolean {
+  return /^scsearch:/iu.test(identifier.trim());
+}
+
+/**
  * Whether `input` is a link to SoundCloud.
  *
  * The hostname is parsed rather than pattern-matched on the string, because

@@ -270,4 +270,20 @@ describe('CipherWarmup', () => {
     await h.warmup.run('periodic');
     expect(h.rest.resolve).not.toHaveBeenCalled();
   });
+
+  it('skips a scsearch: identifier while SoundCloud is disabled, logging once', async () => {
+    const h = makeHarness({ identifier: 'scsearch:foo' });
+    await h.warmup.run('node-ready');
+    await h.warmup.run('periodic');
+    expect(h.rest.resolve).not.toHaveBeenCalled();
+    expect(h.logger.warn).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows a scsearch: identifier when SoundCloud is enabled', async () => {
+    const h = makeHarness({ identifier: 'scsearch:foo', soundcloudEnabled: true });
+    const run = h.warmup.run('node-ready');
+    await vi.advanceTimersByTimeAsync(WARMUP_HOLD_MS);
+    await run;
+    expect(h.rest.resolve).toHaveBeenCalledWith('scsearch:foo');
+  });
 });

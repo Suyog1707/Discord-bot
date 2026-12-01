@@ -9,6 +9,7 @@ import { defineCommand, SlashCommandBuilder } from '../../core/command.js';
 import { routedReceiptOf } from '../../core/routed-interactions.js';
 import type { ResolveResult } from '../../music/music-manager.js';
 import { playTimeline } from '../../music/play-timeline.js';
+import { getResolutionSettings } from '../../music/resolution-settings.js';
 import { isSpotifyConfigured, searchSpotifySuggestions } from '../../music/spotify-resolver.js';
 import { formatTrackDuration, trackLink, type QueuedTrack } from '../../music/track.js';
 import { requireMusic, requireRouter, requireVoiceContext } from '../../music/voice-context.js';
@@ -73,6 +74,26 @@ export function sourceChoices(): { name: string; value: string }[] {
   return choices;
 }
 
+const PROVIDER_LABELS: Record<string, string> = { youtube: 'YouTube', soundcloud: 'SoundCloud' };
+
+/**
+ * The `source` option's description, built from the real provider order so it
+ * cannot drift from what `auto` actually does (it once hardcoded a default that
+ * no longer matched, and Discord kept showing the stale registered text).
+ * Pure: pass `getResolutionSettings().order`, which already drops SoundCloud
+ * while it is disabled. Clipped to Discord's 100-character limit.
+ */
+export function describeSourceOption(order: readonly string[]): string {
+  const names = order.map((provider) => PROVIDER_LABELS[provider] ?? provider);
+  const fallback = names.length > 0 ? names.join(', then ') : 'YouTube';
+  return clip(`Pin playback to one provider (default: ${fallback})`);
+}
+
+/** {@link describeSourceOption} for the live settings; evaluated at load like {@link sourceChoices}. */
+export function sourceOptionDescription(): string {
+  return describeSourceOption(getResolutionSettings().order);
+}
+
 export default defineCommand({
   data: new SlashCommandBuilder()
     .setName('play')
@@ -88,7 +109,7 @@ export default defineCommand({
     .addStringOption((option) =>
       option
         .setName('source')
-        .setDescription('Pin playback to one provider (default: YouTube)')
+        .setDescription(sourceOptionDescription())
         .addChoices(...sourceChoices()),
     )
     .addBooleanOption((option) =>

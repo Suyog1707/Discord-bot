@@ -2,6 +2,7 @@ import type { Client } from 'discord.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { canonicalTrack } from './canonical-track.js';
+import type * as PlatformLinksModule from './platform-links.js';
 import type { SpotifySearchMatch, SpotifyTrackMeta } from './spotify-resolver.js';
 
 /**
@@ -17,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   identifyCanonicalTrack: vi.fn<(query: string) => Promise<unknown>>(),
   nodeResolve: vi.fn<(query: string) => Promise<unknown>>(),
   getIdealNode: vi.fn<() => unknown>(),
+  linksImpl: undefined as undefined | ((...args: unknown[]) => Promise<unknown>),
 }));
 
 vi.mock('shoukaku', async (importOriginal) => {
@@ -44,6 +46,17 @@ vi.mock('./spotify-resolver.js', async (importOriginal) => {
   return { ...actual, searchSpotifyBest: mocks.searchSpotifyBest };
 });
 
+vi.mock('./platform-links.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof PlatformLinksModule>();
+  return {
+    ...actual,
+    resolvePlatformLinks: ((...args: Parameters<typeof actual.resolvePlatformLinks>) =>
+      mocks.linksImpl === undefined
+        ? actual.resolvePlatformLinks(...args)
+        : mocks.linksImpl(...args)) as typeof actual.resolvePlatformLinks,
+  };
+});
+
 vi.mock('./metadata-providers.js', async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
   return { ...actual, identifyCanonicalTrack: mocks.identifyCanonicalTrack };
@@ -65,6 +78,7 @@ vi.mock('../config/env.js', async (importOriginal) => {
 const { MusicManager, resolutionAdapter } = await import('./music-manager.js');
 const { SharedCacheTier, sharedCacheKey } = await import('./shared-cache.js');
 const { resetResolutionSettings } = await import('./resolution-settings.js');
+const { resetPlatformLinksCache } = await import('./platform-links.js');
 
 const requestedBy = { id: 'u1', name: 'tester' };
 
@@ -129,6 +143,7 @@ afterEach(() => {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.linksImpl = undefined;
   resetResolutionSettings();
   mocks.getIdealNode.mockReturnValue({ rest: { resolve: mocks.nodeResolve } });
   mocks.nodeResolve.mockResolvedValue(searchResponse(goodUpload));
@@ -444,5 +459,41 @@ describe('resolution adapter codec', () => {
   ])('treats %s as a miss', async (_name, value) => {
     const { adapter } = setup(JSON.stringify({ expiresAt: Date.now() + 60_000, value }));
     await expect(adapter.read('k')).resolves.toBeUndefined();
+  });
+});
+
+describe('MusicManager platform links and the scsearch: guard', () => {
+  const track = {
+    title: 'Blinding Lights',
+    author: 'The Weeknd',
+    uri: null,
+  } as unknown as Parameters<InstanceType<typeof MusicManager>['platformLinksFor']>[0];
+
+  it('never sends scsearch: to Lavalink while SoundCloud is disabled', async () => {
+    resetPlatformLinksCache();
+    mocks.nodeResolve.mockResolvedValue(searchResponse(goodUpload));
+
+    const links = await makeManager().platformLinksFor(track);
+
+    const queries = mocks.nodeResolve.mock.calls.map(([query]) => query);
+    expect(queries.some((query) => query.startsWith('scsearch:'))).toBe(false);
+    expect(queries).toContain('ytsearch:Blinding Lights The Weeknd');
+    expect(links.soundcloud).toBeNull();
+  });
+
+  it('the central guard refuses a scsearch: identifier that gets past the call-site filters', async () => {
+    // Bypass platform-links' own SoundCloud filter: drive a scsearch: lookup
+    // straight into the manager's lookup callback, as a future caller might.
+    let looked: unknown = 'unset';
+    mocks.linksImpl = async (...args: unknown[]) => {
+      const searchUri = args[1] as (query: string) => Promise<string | null>;
+      looked = await searchUri('scsearch:Blinding Lights The Weeknd');
+      return { youtube: null, spotify: null, appleMusic: null, soundcloud: null };
+    };
+
+    await makeManager().platformLinksFor(track);
+
+    expect(looked).toBeNull();
+    expect(mocks.nodeResolve).not.toHaveBeenCalled();
   });
 });

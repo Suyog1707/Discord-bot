@@ -94,7 +94,11 @@ import {
   type ResolveOptions,
 } from './playback-resolver.js';
 import { getResolutionSettings, providerOrderFor } from './resolution-settings.js';
-import { explainSoundcloudLinkFailure, soundcloudSearchRefusal } from './soundcloud.js';
+import {
+  explainSoundcloudLinkFailure,
+  isSoundcloudSearchIdentifier,
+  soundcloudSearchRefusal,
+} from './soundcloud.js';
 import type { SpotifyResolution, SpotifyTrackMeta } from './spotify-resolver.js';
 import type { PersistedQueue, QueueStore, StayConnectedSession } from './queue-store.js';
 import {
@@ -1343,13 +1347,43 @@ export class MusicManager {
   /** Cross-platform "listen on" links for a track. */
   async platformLinksFor(track: QueuedTrack): Promise<PlatformLinks> {
     const node = this.shoukaku.getIdealNode();
-    return resolvePlatformLinks(track, async (prefixed) => {
-      if (node === undefined) return null;
-      const response = await node.rest.resolve(prefixed);
-      if (response?.loadType !== LoadType.SEARCH) return null;
-      return response.data[0]?.info.uri ?? null;
-    });
+    return resolvePlatformLinks(
+      track,
+      async (prefixed) => {
+        if (node === undefined) return null;
+        const response = await this.#loadIdentifier(node, prefixed);
+        if (response?.loadType !== LoadType.SEARCH) return null;
+        return response.data[0]?.info.uri ?? null;
+      },
+      { soundcloudEnabled: getResolutionSettings().soundcloudEnabled },
+    );
   }
+
+  /**
+   * The one place this manager asks Lavalink to resolve an identifier.
+   *
+   * Policy: while `SOUNDCLOUD_ENABLED` is off the bot never sends a `scsearch:`
+   * query (every one failed in production and only added load). Individual call
+   * sites already avoid building one, but a single missed site — the now-playing
+   * "listen on" links did exactly that — silently breaks the policy, so the rule
+   * is enforced here, where no caller can bypass it. A refused search answers
+   * `undefined`, which every caller already treats as "no matches".
+   */
+  async #loadIdentifier(node: Node, identifier: string): Promise<LavalinkResponse | undefined> {
+    if (isSoundcloudSearchIdentifier(identifier) && !getResolutionSettings().soundcloudEnabled) {
+      if (!this.#warnedSoundcloudRefusal) {
+        this.#warnedSoundcloudRefusal = true;
+        logger.warn(
+          { identifier },
+          'Refused a scsearch: lookup while SoundCloud is disabled (logged once)',
+        );
+      }
+      return undefined;
+    }
+    return node.rest.resolve(identifier);
+  }
+
+  #warnedSoundcloudRefusal = false;
 
   /**
    * Attach the recommendation-backed autoplay engine.
@@ -1770,7 +1804,7 @@ export class MusicManager {
       return candidates;
     }
 
-    const response = await node.rest.resolve(prefixed);
+    const response = await this.#loadIdentifier(node, prefixed);
     if (response?.loadType !== LoadType.SEARCH) return [];
     const candidates = response.data.slice(0, SEARCH_CANDIDATE_LIMIT);
 
@@ -2367,7 +2401,8 @@ export class MusicManager {
     for (const seed of mixSeeds) {
       if (gatherFull()) break;
       try {
-        const mix = await node.rest.resolve(
+        const mix = await this.#loadIdentifier(
+          node,
           `https://www.youtube.com/watch?v=${seed.identifier}&list=RD${seed.identifier}`,
         );
         if (mix?.loadType !== LoadType.PLAYLIST) continue;
@@ -2400,7 +2435,7 @@ export class MusicManager {
 
       let response: LavalinkResponse | undefined;
       try {
-        response = await node.rest.resolve(`ytsearch:${seed}`);
+        response = await this.#loadIdentifier(node, `ytsearch:${seed}`);
       } catch (error) {
         logger.debug({ err: error, seed }, 'Autoplay seed search failed');
         continue;
@@ -3053,7 +3088,7 @@ export class MusicManager {
 
     let response: LavalinkResponse | undefined;
     try {
-      response = await node.rest.resolve(buildSearchQuery(input, searchSource));
+      response = await this.#loadIdentifier(node, buildSearchQuery(input, searchSource));
     } catch (error) {
       if (linkFailure !== null) throw new ValidationError(linkFailure, { cause: error });
       throw new UpstreamError('Track lookup failed. Try again shortly.', { cause: error });
