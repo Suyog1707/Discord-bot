@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { canonicalTrack, type CanonicalTrack } from './canonical-track.js';
 import {
   isAcceptable,
+  isCleanAudio,
   isConfident,
   queryPlan,
   rankCandidates,
@@ -495,5 +496,51 @@ describe('snippet streams', () => {
       soundcloud,
     );
     expect(best?.candidate.author).toBe('Minh Prime');
+  });
+});
+
+describe('isCleanAudio', () => {
+  const score = (title: string, author: string): ReturnType<typeof scoreCandidate> =>
+    scoreCandidate(wanted, candidate(title, author, 200_000), youtube);
+
+  it('exposes the attribution and release tier the matcher computed', () => {
+    const topic = score('Blinding Lights', 'The Weeknd - Topic');
+    expect(topic.attribution).toBe('topic-channel');
+    expect(topic.releaseTier).toBeNull();
+
+    const video = score('Blinding Lights (Official Music Video)', 'TheWeekndVEVO');
+    expect(video.attribution).toBe('vevo-channel');
+    expect(video.releaseTier).toBe('music-video');
+  });
+
+  it('is true for a Topic channel upload, whatever its title', () => {
+    expect(isCleanAudio(score('Blinding Lights', 'The Weeknd - Topic'))).toBe(true);
+  });
+
+  it('is true for lyrics and audio titled uploads', () => {
+    expect(isCleanAudio(score('Blinding Lights (Lyrics)', 'Lyric Channel'))).toBe(true);
+    expect(isCleanAudio(score('Blinding Lights (Official Audio)', 'The Weeknd'))).toBe(true);
+    expect(isCleanAudio(score('Blinding Lights Lyric Video', 'The Weeknd'))).toBe(true);
+  });
+
+  it('is false for official music videos from VEVO or the artist channel', () => {
+    expect(isCleanAudio(score('Blinding Lights (Official Music Video)', 'TheWeekndVEVO'))).toBe(
+      false,
+    );
+    expect(isCleanAudio(score('Blinding Lights (Official Video)', 'The Weeknd'))).toBe(false);
+  });
+
+  it('is false for a plain-titled upload that is not a Topic channel', () => {
+    expect(isCleanAudio(score('Blinding Lights', 'The Weeknd'))).toBe(false);
+  });
+
+  it('is false for a rejected candidate', () => {
+    const rejected = scoreCandidate(
+      wanted,
+      candidate('Totally Unrelated Cooking Show', 'Chef TV', 200_000),
+      youtube,
+    );
+    expect(rejected.rejected).not.toBeNull();
+    expect(isCleanAudio(rejected)).toBe(false);
   });
 });

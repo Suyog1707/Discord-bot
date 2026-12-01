@@ -26,11 +26,15 @@
  * A caller may also hand in a *seed*: one provider's candidate list that it
  * started searching before the track's identity was known (the `/play` path
  * fires a search on the first provider in the auto order for the typed text
- * while the Spotify lookup is still in flight). The seed is pooled with that
- * provider's own query-plan results and judged by the very same matcher, so it
- * can only save time: a confident seed answers without a single plan query,
- * and an unconfident one is just extra candidates for the normal plan to be
- * ranked alongside.
+ * while the Spotify lookup is still in flight). The seed may only ever
+ * *answer early*, and only when its winner is confident AND clearly the audio
+ * recording itself (a Topic upload or a lyrics/audio cut). Anything else —
+ * unconfident, an official music video, empty, late, failed — and the seed is
+ * thrown away and the plan runs exactly as if there were no seed. It is never
+ * pooled with the plan's results: the plan asks for lyrics and audio first
+ * because official videos carry intros, skits and film footage, and a pooled
+ * music video could either stop the plan before it found the clean upload or
+ * outscore it afterwards.
  *
  * Falling through both is a legitimate outcome. Nothing here will play a
  * low-confidence match because something had to be played: a wrong song is a
@@ -41,6 +45,7 @@ import { getLogger } from '../lib/logger.js';
 import { canonicalKey, describeCanonical, type CanonicalTrack } from './canonical-track.js';
 import {
   isAcceptable,
+  isCleanAudio,
   isConfident,
   queryPlan,
   rankCandidates,
@@ -115,7 +120,7 @@ export interface ProviderAttempt {
   readonly provider: PlaybackProvider;
   readonly queriesRun: number;
   readonly considered: number;
-  /** How many of `considered` came from a pre-fetched seed rather than the query plan. */
+  /** Set only when a pre-fetched seed answered on its own; then equals `considered`. */
   readonly seeded?: number;
   /** Up to a handful of the most interesting refusals, best-scoring first. */
   readonly rejected: readonly { readonly title: string; readonly reason: string }[];
@@ -165,15 +170,20 @@ export interface ResolveOptions<T extends MatchCandidate = MatchCandidate> {
    * Candidates for one provider that the caller already started fetching.
    *
    * Exists to overlap work the caller was doing anyway (identifying the track)
-   * with the first provider search, instead of running them back to back. The
-   * candidates are pooled with, and ranked exactly like, that provider's
-   * query-plan results — same matcher, weights, vetoes and thresholds — so a
-   * seed can never get something accepted that the plan-only pool would not
-   * have accepted; it only changes how soon an answer is available. If the
-   * seed is confident the plan is skipped entirely; otherwise the plan runs as
-   * usual with the seed candidates still in the pool. A seed that has not
-   * arrived within `seedWaitMs` is abandoned for this resolution, and its late
-   * results are not merged.
+   * with the first provider search, instead of running them back to back.
+   *
+   * The seed answers on its own only when, ranked by itself with the same
+   * matcher, its winner is confident (`isConfident`) and clean audio
+   * (`isCleanAudio`: a Topic upload or a lyrics/audio-titled cut). In every
+   * other case — unconfident, a confident official music video, empty, timed
+   * out or failed — the seed is discarded and the plan runs untouched, with
+   * the seed candidates kept out of its pool, its stopping decision and its
+   * final ranking. Pooling was dropped because it could regress results: the
+   * plan asks for lyrics/audio first on purpose, and a pooled music video
+   * could end the plan early or outscore what the plan would have found. So
+   * the fall-through is identical to a run without a seed, and a seed can only
+   * save time. A seed not arrived within `seedWaitMs` is abandoned and its
+   * late results are never used.
    *
    * A seed for a provider that is not in `order` is ignored, and a rejected
    * promise is treated as an empty seed (never a failure). It is awaited only
@@ -282,10 +292,10 @@ type ProviderOutcome<T extends MatchCandidate> =
  * collaborations, titles that are also films — where the plan is long and
  * waiting on each search in turn was most of the delay.
  *
- * A pre-fetched `seed` for this provider is judged before the plan. It goes
- * through the same dedupe and the same ranking as plan results, so it is just
- * a head start on the pool: if it is already confident no plan query runs, and
- * if not it stays in the pool the plan's results are ranked against.
+ * A pre-fetched `seed` for this provider is judged on its own before the plan:
+ * if its winner is confident and clean audio, no plan query runs. Otherwise it
+ * is dropped and everything below — pool, `onUnsure`, stopping, ranking — is
+ * exactly the plan-only pipeline (`ResolveOptions.seed` says why).
  */
 async function searchProvider<T extends MatchCandidate>(
   wanted: CanonicalTrack,
@@ -305,7 +315,6 @@ async function searchProvider<T extends MatchCandidate>(
   const pool: T[] = [];
   let ranked: readonly ScoredCandidate<T>[] = [];
   let queriesRun = 0;
-  let seeded = 0;
 
   if (seed !== undefined) {
     // A seed is an optimisation, so its failure must be indistinguishable from
@@ -334,18 +343,36 @@ async function searchProvider<T extends MatchCandidate>(
     } finally {
       clearTimeout(timer);
     }
+    // Ranked alone, in a pool of its own that the plan never sees.
+    const seedPool: T[] = [];
+    const seedSeen = new Set<string>();
     for (const result of seedCandidates) {
-      if (seen.has(result.identifier)) continue;
-      seen.add(result.identifier);
-      pool.push(result);
+      if (seedSeen.has(result.identifier)) continue;
+      seedSeen.add(result.identifier);
+      seedPool.push(result);
     }
-    seeded = pool.length;
-    if (pool.length > 0) {
-      ranked = rankCandidates(wanted, pool, matchOptions);
-      if (isConfident(ranked[0], matchOptions.weights)) {
-        return { ranked, queriesRun, pooled: pool.length, seeded };
+    if (seedPool.length > 0) {
+      const seedRanked = rankCandidates(wanted, seedPool, matchOptions);
+      const top = seedRanked[0];
+      if (top !== undefined && isConfident(top, matchOptions.weights)) {
+        if (isCleanAudio(top)) {
+          return {
+            ranked: seedRanked,
+            queriesRun: 0,
+            pooled: seedPool.length,
+            seeded: seedPool.length,
+          };
+        }
+        logger.debug(
+          {
+            provider,
+            title: top.candidate.title,
+            releaseTier: top.releaseTier,
+            attribution: top.attribution,
+          },
+          'Confident seed is not clean audio; running the query plan',
+        );
       }
-      control.onUnsure();
     }
   }
 
@@ -377,7 +404,7 @@ async function searchProvider<T extends MatchCandidate>(
     control.onUnsure();
   }
 
-  return { ranked, queriesRun, pooled: pool.length, seeded };
+  return { ranked, queriesRun, pooled: pool.length, seeded: 0 };
 }
 
 function summariseRejections<T extends MatchCandidate>(

@@ -162,6 +162,33 @@ describe('MusicManager.resolve speculative search', () => {
     expect(mocks.nodeResolve).toHaveBeenCalledTimes(1);
   });
 
+  it('runs the plan when the raw-query result is a confident official music video', async () => {
+    const video = lavalinkTrack('Blinding Lights (Official Music Video)', 'TheWeekndVEVO', 'video');
+    // The raw text finds the video; the plan's own queries find the clean upload.
+    mocks.nodeResolve.mockImplementation((query) =>
+      Promise.resolve(
+        query === 'ytsearch:blinding lights the weeknd'
+          ? searchResponse(video)
+          : searchResponse(goodUpload),
+      ),
+    );
+    mocks.searchSpotifyBest.mockResolvedValue({
+      kind: 'track',
+      url: spotifyTrack.spotifyUrl ?? '',
+      name: spotifyTrack.title,
+      artist: spotifyTrack.artist,
+      track: spotifyTrack,
+    });
+
+    const result = await makeManager().resolve('blinding lights the weeknd', requestedBy);
+
+    const queries = mocks.nodeResolve.mock.calls.map(([query]) => query);
+    expect(queries).toContain(`ytsearch:${spotifyTrack.isrc ?? ''}`);
+    expect(result.tracks[0]?.uri).toBe(spotifyTrack.spotifyUrl);
+    // The clean upload was played, not the video the seed found.
+    expect(result.tracks[0]?.identifier).toBe('good');
+  });
+
   it('survives a failing speculative search', async () => {
     mocks.nodeResolve.mockRejectedValueOnce(new Error('lavalink down'));
     mocks.searchSpotifyBest.mockResolvedValue({

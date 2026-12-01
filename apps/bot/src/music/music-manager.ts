@@ -1737,8 +1737,10 @@ export class MusicManager {
       readonly bypassCache?: boolean;
       /**
        * A search for this same recording that is already running — see
-       * `#startSpeculativeSearch`. Handed to the resolver as
-       * a seed; only the free-text `/play` path ever sets it.
+       * `#startSpeculativeSearch`. Handed to the resolver as a seed; only the
+       * free-text `/play` path ever sets it. The resolver uses it only to
+       * answer early with a confident clean-audio winner and otherwise ignores
+       * it entirely (see `ResolveOptions.seed`).
        */
       readonly seed?: ResolveSeed | undefined;
     } = {},
@@ -2762,11 +2764,14 @@ export class MusicManager {
     // Start the first playback provider's search for the typed text *now*,
     // while Spotify is still being asked what the text means. For a typed
     // query the two used to run back to back (Spotify ~300-450 ms, then the
-    // first YouTube search ~250-320 ms); the resolver now judges this search's
-    // results alongside its own query plan, so the wait is the longer of the
-    // two rather than the sum. The resolution cache is keyed by canonical
-    // identity, which is not known until Spotify answers, so it cannot be
-    // consulted first; the resolver checks it before it ever awaits the seed.
+    // first YouTube search ~250-320 ms). The resolver may answer straight from
+    // this search when its winner is confident and clean audio (Topic upload,
+    // lyrics/audio cut), so the wait is then the longer of the two rather than
+    // the sum; anything else is ignored and the normal plan runs, because an
+    // official music video must not pre-empt the lyrics-first plan. The
+    // resolution cache is keyed by canonical identity, which is not known until
+    // Spotify answers, so it cannot be consulted first; the resolver checks it
+    // before it ever awaits the seed.
     const seed = this.#startSpeculativeSearch(node, input, source);
 
     // Spotify is the canonical catalogue and the only one of the three that
@@ -2855,7 +2860,9 @@ export class MusicManager {
    *
    * The returned promise never rejects: a failure here must neither fail the
    * command nor surface as an unhandled rejection, and it simply seeds
-   * nothing.
+   * nothing. A seed never changes which track wins except by answering early
+   * with a confident clean-audio result that clears the same acceptance
+   * thresholds.
    *
    * @returns The seed to hand to the resolver, or undefined when none applies.
    */

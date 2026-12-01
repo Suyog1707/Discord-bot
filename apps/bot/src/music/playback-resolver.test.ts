@@ -2,6 +2,9 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { canonicalTrack, type CanonicalTrack } from './canonical-track.js';
 import {
+  isCleanAudio,
+  isConfident,
+  rankCandidates,
   requestedVariantsOf,
   type MatchCandidate,
   type PlaybackProvider,
@@ -13,6 +16,7 @@ import {
   type ProviderSearch,
   type ResolveOptions,
 } from './playback-resolver.js';
+import { DEFAULT_DURATION_RULES, YOUTUBE_WEIGHTS } from './match-config.js';
 import { buildSearchQuery } from './track.js';
 
 // Exercise the supported explicit SoundCloud-first policy in the existing
@@ -506,33 +510,91 @@ describe('seeded candidates', () => {
     expect(trace.attempts[0]?.seeded).toBe(1);
   });
 
-  it('keeps an unconfident seed in the pool and lets a better plan result win', async () => {
+  it('does not short-circuit on a confident official music video', async () => {
+    const video = upload('Blinding Lights (Official Music Video)', 'TheWeekndVEVO', 200_000);
+    // The premise: confident by score and attribution, yet not clean audio.
+    const [top] = rankCandidates(wanted, [video], {
+      provider: 'youtube',
+      weights: YOUTUBE_WEIGHTS,
+      duration: DEFAULT_DURATION_RULES,
+    });
+    expect(isConfident(top, YOUTUBE_WEIGHTS)).toBe(true);
+    expect(top !== undefined && isCleanAudio(top)).toBe(false);
+    const clean = good();
+    const { search, calls } = catalogue({ youtube: [clean] });
+
+    const { result, trace } = await resolveWithDefaults(wanted, search, {
+      order: ['youtube'],
+      seed: { provider: 'youtube', candidates: Promise.resolve([video]) },
+    });
+
+    // The plan ran and the lyrics/Topic upload won; the video never entered it.
+    expect(calls.length).toBeGreaterThan(0);
+    expect(result?.candidate).toBe(clean);
+    expect(trace.attempts[0]?.considered).toBe(1);
+    expect(trace.attempts[0]?.seeded).toBeUndefined();
+  });
+
+  it('ignores an unconfident seed candidate entirely', async () => {
     const weak = upload('Blinding Lights (Sped Up)', 'nightcorezone', 150_000);
     const strong = good();
-    const { search, calls } = catalogue({ youtube: [strong] });
+    const { search } = catalogue({ youtube: [strong] });
 
     const { result, trace } = await resolveWithDefaults(wanted, search, {
       order: ['youtube'],
       seed: { provider: 'youtube', candidates: Promise.resolve([weak]) },
     });
 
-    expect(calls.length).toBeGreaterThan(0);
     expect(result?.candidate).toBe(strong);
-    expect(trace.attempts[0]?.considered).toBe(2);
-    expect(trace.attempts[0]?.seeded).toBe(1);
+    expect(trace.attempts[0]?.considered).toBe(1);
   });
 
-  it('can still accept a seed candidate the plan results do not beat', async () => {
-    const weak = upload('Blinding Lights (Sped Up)', 'nightcorezone', 150_000);
-    const { search } = catalogue({ youtube: [] });
+  describe('falling through is identical to having no seed', () => {
+    const video = (): MatchCandidate =>
+      upload('Blinding Lights (Official Music Video)', 'TheWeekndVEVO', 200_000);
+    // Attributed and clearly the song, but only a music video: it would
+    // outscore this plan-only shelf's best (acceptable, non-confident) pick.
+    const shelf = (): readonly MatchCandidate[] => [
+      upload('Blinding Lights (Official Audio)', 'Some Reupload', 200_000, {
+        identifier: 'plan-1',
+      }),
+    ];
+    const shapes: readonly (readonly [string, () => Promise<readonly MatchCandidate[]>])[] = [
+      ['a confident music video', () => Promise.resolve([video()])],
+      [
+        'an unconfident seed',
+        () => Promise.resolve([upload('Blinding Lights (Sped Up)', 'nightcorezone', 150_000)]),
+      ],
+      [
+        'an attributed music video among junk',
+        () =>
+          Promise.resolve([
+            upload('Blinding Lights reaction', 'Reaction Channel', 90_000),
+            video(),
+            upload('Blinding Lights movie scene', 'Film Clips', 150_000),
+          ]),
+      ],
+      ['an empty seed', () => Promise.resolve([])],
+      ['a rejected seed', () => Promise.reject(new Error('boom'))],
+    ];
 
-    const { result } = await resolveWithDefaults(wanted, search, {
-      order: ['youtube'],
-      seed: { provider: 'youtube', candidates: Promise.resolve([weak, good()]) },
+    it.each(shapes)('%s', async (_name, makeSeed) => {
+      const plain = catalogue({ youtube: shelf() });
+      const seeded = catalogue({ youtube: shelf() });
+
+      const without = await resolveWithDefaults(wanted, plain.search, { order: ['youtube'] });
+      const withSeed = await resolveWithDefaults(wanted, seeded.search, {
+        order: ['youtube'],
+        seed: { provider: 'youtube', candidates: makeSeed() },
+      });
+
+      expect(withSeed.result?.candidate.identifier).toBe(without.result?.candidate.identifier);
+      expect(withSeed.result?.provider).toBe(without.result?.provider);
+      expect(withSeed.result?.score).toBe(without.result?.score);
+      expect(seeded.calls).toEqual(plain.calls);
+      expect(withSeed.trace.attempts[0]?.considered).toBe(without.trace.attempts[0]?.considered);
+      expect(withSeed.trace.attempts[0]?.seeded).toBeUndefined();
     });
-
-    // The seed holds a good upload behind a bad one; ranking, not order, decides.
-    expect(result?.candidate.author).toBe('The Weeknd - Topic');
   });
 
   it('treats a rejected seed exactly like no seed', async () => {

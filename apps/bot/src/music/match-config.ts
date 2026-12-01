@@ -328,6 +328,28 @@ export const RELEASE_TIERS: readonly (readonly [phrase: string, points: number, 
   ];
 
 /**
+ * The `RELEASE_TIERS` labels that mean "this upload is the audio and nothing
+ * else": lyric and lyrics cuts, official audio, plain audio and visualisers.
+ *
+ * Deliberately a separate set rather than a flag on every tier: the tuples have
+ * other readers, and what counts as clean is a policy ("could this contain an
+ * intro, a skit, a label card or film footage?") rather than a property of the
+ * phrase. `full-song`, `official-song` and both music-video labels are left out
+ * on purpose: those are the cuts that carry such extras, so a result that is
+ * only that kind of upload is not allowed to skip the lyrics-first search plan.
+ * Labels here must exist in `RELEASE_TIERS`.
+ */
+export const CLEAN_AUDIO_TIER_LABELS: ReadonlySet<string> = new Set([
+  'lyric-video',
+  'lyrics-video',
+  'lyrics',
+  'lyric',
+  'official-audio',
+  'audio',
+  'visualiser',
+]);
+
+/**
  * Tokens that mark an uploader as a label or rights-holder rather than a
  * random account.
  *

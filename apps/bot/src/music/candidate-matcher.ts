@@ -37,6 +37,7 @@
 import { identityOf } from '../ai/identity.js';
 import { joinedArtists, normaliseIsrc, type CanonicalTrack } from './canonical-track.js';
 import {
+  CLEAN_AUDIO_TIER_LABELS,
   LABEL_CHANNEL_TOKENS,
   RELEASE_TIERS,
   type DurationRules,
@@ -96,6 +97,14 @@ export interface ScoredCandidate<T extends MatchCandidate = MatchCandidate> {
    * requirement need to tell those apart.
    */
   readonly authoritative: boolean;
+  /**
+   * The matcher's own attribution label (`topic-channel`, `vevo-channel`, …),
+   * or null when the uploader earned none. Exposed structurally so callers
+   * never have to parse `reasons`.
+   */
+  readonly attribution: string | null;
+  /** The `RELEASE_TIERS` label found in the title (`lyrics`, `music-video`, …), or null. */
+  readonly releaseTier: string | null;
   /** Set when the candidate was vetoed; `score` is then a sentinel, not evidence. */
   readonly rejected: Rejection | null;
 }
@@ -481,6 +490,8 @@ export function scoreCandidate<T extends MatchCandidate>(
     score: REJECTED_SCORE,
     reasons: [`rejected:${kind}:${detail}`],
     authoritative: false,
+    attribution: null,
+    releaseTier: null,
     rejected: { kind, detail },
   });
 
@@ -761,7 +772,15 @@ export function scoreCandidate<T extends MatchCandidate>(
   }
 
   reasons.sort((a, b) => Math.abs(Number.parseInt(b, 10)) - Math.abs(Number.parseInt(a, 10)));
-  return { candidate, score, reasons, authoritative, rejected: null };
+  return {
+    candidate,
+    score,
+    reasons,
+    authoritative,
+    attribution: attribution?.label ?? null,
+    releaseTier: tier?.[2] ?? null,
+    rejected: null,
+  };
 }
 
 /**
@@ -811,6 +830,22 @@ export function isAcceptable(entry: ScoredCandidate | undefined, weights: MatchW
 export function isConfident(entry: ScoredCandidate | undefined, weights: MatchWeights): boolean {
   if (entry === undefined) return false;
   return entry.rejected === null && entry.score >= weights.confidentScore && entry.authoritative;
+}
+
+/**
+ * Whether a candidate is clearly the audio recording itself, as opposed to a
+ * cut that may carry an intro, a skit, a label card or film footage.
+ *
+ * True for a Topic-channel upload (auto-generated from the release audio) or
+ * for a title in one of the clean-audio release tiers. An official music video
+ * can be perfectly attributed and still fail this, which is the point: it lets
+ * a caller distinguish "confident it is the song" from "confident it is the
+ * cleanest version of the song".
+ */
+export function isCleanAudio(entry: ScoredCandidate): boolean {
+  if (entry.rejected !== null) return false;
+  if (entry.attribution === 'topic-channel') return true;
+  return entry.releaseTier !== null && CLEAN_AUDIO_TIER_LABELS.has(entry.releaseTier);
 }
 
 /**
