@@ -81,8 +81,9 @@ the catch-up bursts; it is now 400. It has no effect on sound quality. Quality
 settings are at maximum (`opusEncodingQuality: 10`, `resamplingQuality: HIGH`).
 
 **`nulled` frames with low steal.** Mid-song `nulled` frames while CPU steal is
-only 1-6% point to YouTube download stalls, not the VPS. Temporary DEBUG logging
-for `dev.lavalink.youtube` and `com.sedmelluq.discord.lavaplayer.tools.io` is on
-in `docker/lavalink/application.yml` (marked TEMPORARY) to show stalls, retries,
-throttling and cipher calls in `docker logs dmp-lavalink`. Remove it after the
-investigation.
+only 1-6% point to YouTube download stalls, not the VPS. To see stalls,
+retries, throttling and cipher calls, temporarily set
+`dev.lavalink.youtube` and `com.sedmelluq.discord.lavaplayer.tools.io` to
+`DEBUG` under `logging.level` in `docker/lavalink/application.yml`. That
+logging was removed because `dev.lavalink.youtube: DEBUG` prints part of the
+OAuth refresh token at startup. Never commit it, and never share those logs.

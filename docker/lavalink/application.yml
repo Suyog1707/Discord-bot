@@ -238,9 +238,6 @@ logging:
     # Prints the device code and, after authorisation, the refresh token. The
     # OAuth flow is unusable without it (upstream's own note).
     dev.lavalink.youtube.http.YoutubeOauth2Handler: INFO
-    # TEMPORARY (2026-11): diagnose YouTube stream stalls — remove after investigation
-    dev.lavalink.youtube: DEBUG
-    com.sedmelluq.discord.lavaplayer.tools.io: DEBUG
   logback:
     rollingpolicy:
       max-file-size: 25MB
