@@ -206,6 +206,16 @@ describe('leaveRoom', () => {
     expect(a.music.getPlayer(GUILD)?.voiceChannelId).toBe('room-a');
   });
 
+  it('keeps the saved queue by default and discards it only when asked', async () => {
+    const a = fakeBot('a', { player: { voiceChannelId: 'room-a' } });
+    await new PlayerRouter([a]).leaveRoom(GUILD, 'room-a');
+    expect(a.destroyed).toHaveBeenCalledWith(GUILD, {});
+
+    const b = fakeBot('b', { player: { voiceChannelId: 'room-b' } });
+    await new PlayerRouter([b]).leaveRoom(GUILD, 'room-b', { discardQueue: true });
+    expect(b.destroyed).toHaveBeenCalledWith(GUILD, { discardQueue: true });
+  });
+
   it('is a no-op for a channel nothing is playing in', async () => {
     const a = fakeBot('a', { player: { voiceChannelId: 'room-a' } });
     await new PlayerRouter([a]).leaveRoom(GUILD, 'room-z');

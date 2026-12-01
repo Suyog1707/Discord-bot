@@ -492,12 +492,22 @@ export class PlayerRouter {
     }
   }
 
-  /** Tear down one room, leaving every other room in the guild untouched. */
-  async leaveRoom(guildId: string, voiceChannelId: string): Promise<void> {
+  /**
+   * Tear down one room, leaving every other room in the guild untouched.
+   *
+   * `discardQueue` is for a user's explicit `/disconnect`: the room's saved
+   * queue is cleared so the next `/play` starts fresh. Without it the snapshot
+   * is kept for room-resume.
+   */
+  async leaveRoom(
+    guildId: string,
+    voiceChannelId: string,
+    options: { readonly discardQueue?: boolean } = {},
+  ): Promise<void> {
     for (const bot of this.#bots) {
       const player = bot.music.getPlayer(guildId);
       if (player?.voiceChannelId === voiceChannelId) {
-        await bot.music.destroyPlayer(guildId);
+        await bot.music.destroyPlayer(guildId, options);
         return;
       }
     }

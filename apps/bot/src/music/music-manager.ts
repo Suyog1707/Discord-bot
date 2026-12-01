@@ -2776,8 +2776,18 @@ export class MusicManager {
     }
   }
 
-  /** Tear down a guild's player and leave its voice channel. */
-  async destroyPlayer(guildId: string): Promise<void> {
+  /**
+   * Tear down a guild's player and leave its voice channel.
+   *
+   * The saved queue survives by default, so every involuntary teardown (a kick,
+   * the idle leave, a voice rebuild, shutdown) can be resumed. Pass
+   * `discardQueue` only when a person asked to leave: the snapshot is then
+   * cleared as `/stop` clears it.
+   */
+  async destroyPlayer(
+    guildId: string,
+    options: { readonly discardQueue?: boolean } = {},
+  ): Promise<void> {
     const player = this.#players.get(guildId);
     if (player === undefined) return;
 
@@ -2804,7 +2814,7 @@ export class MusicManager {
     const controller = this.#controllers.get(guildId);
     this.#controllers.delete(guildId);
     if (controller !== undefined) await controller.destroy();
-    await player.destroy();
+    await player.destroy(options);
     try {
       await this.shoukaku.leaveVoiceChannel(guildId);
     } catch (error) {

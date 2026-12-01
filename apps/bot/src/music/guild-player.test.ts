@@ -1658,3 +1658,39 @@ describe('GuildPlayer.whenAudioFlows', () => {
     }
   });
 });
+
+describe('GuildPlayer.destroy and the saved queue', () => {
+  it('flushes the full queue by default, so an involuntary teardown can be resumed', async () => {
+    const h = harness();
+    await h.gp.enqueue([track('t1', 'One'), track('t2', 'Two')]);
+
+    await h.gp.destroy();
+
+    expect(h.store.flush).toHaveBeenCalledTimes(1);
+    const flushed = h.store.flush.mock.calls[0]?.[1] as GuildPlayer['queue'];
+    expect(flushed.tracks.map((entry) => entry.identifier)).toEqual(['t1', 't2']);
+  });
+
+  it('flushes an empty queue with discardQueue, so /disconnect leaves nothing to restore', async () => {
+    const h = harness();
+    await h.gp.enqueue([track('t1', 'One'), track('t2', 'Two')]);
+
+    await h.gp.destroy({ discardQueue: true });
+
+    expect(h.store.flush).toHaveBeenCalledTimes(1);
+    const flushed = h.store.flush.mock.calls[0]?.[1] as GuildPlayer['queue'];
+    expect(flushed.tracks).toHaveLength(0);
+  });
+
+  it('schedules no further save after a discarding destroy', async () => {
+    const h = harness();
+    await h.gp.enqueue([track('t1', 'One')]);
+    await h.gp.destroy({ discardQueue: true });
+    h.store.scheduleSave.mockClear();
+
+    h.gp.clearUpcoming();
+    await h.gp.enqueue([track('t2', 'Two')]).catch(() => undefined);
+
+    expect(h.store.scheduleSave).not.toHaveBeenCalled();
+  });
+});

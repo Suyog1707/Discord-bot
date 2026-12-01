@@ -25,7 +25,9 @@ export default defineCommand({
 
     // Only the caller's room leaves; any other channel this server has
     // playing carries on untouched.
-    await router.leaveRoom(context.guildId, context.voiceChannelId);
+    // The command promises to clear the queue, so the saved copy goes too;
+    // otherwise the next /play offers to restore what was just dismissed.
+    await router.leaveRoom(context.guildId, context.voiceChannelId, { discardQueue: true });
     await interaction.editReply({ content: '👋 Disconnected.' });
   },
 });

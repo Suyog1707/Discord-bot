@@ -289,3 +289,35 @@ describe('QueueStore — one queue per voice channel', () => {
     expect((await store.loadPersisted('guild', 'vc-2'))?.tracks).toHaveLength(1);
   });
 });
+
+describe('QueueStore — flushing an emptied queue (user /disconnect)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('leaves nothing restorable, and a pending debounced save cannot bring it back', async () => {
+    const store = new QueueStore(fakePrisma());
+    const queue = new TrackQueue();
+    queue.add([track('a', '111111111111111111')]);
+    await save(store, queue, null, 'vc-1');
+    expect(await store.loadPersisted('guild', 'vc-1')).not.toBeNull();
+
+    // A mutation just before the leave leaves a save pending...
+    store.scheduleSave('guild', queue, {
+      volume: 100,
+      paused: false,
+      voiceChannelId: 'vc-1',
+      textChannelId: 't',
+      listenerId: null,
+    });
+    // ...which the empty flush must cancel rather than race.
+    queue.reset();
+    await store.flush('guild', queue, false, null, { voiceChannelId: 'vc-1', textChannelId: 't' });
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(await store.loadPersisted('guild', 'vc-1')).toBeNull();
+  });
+});

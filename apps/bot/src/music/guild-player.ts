@@ -293,6 +293,8 @@ export class GuildPlayer {
    */
   #advanceIntent: 'skip' | 'jump' | null = null;
   #destroyed = false;
+  /** Set by `destroy({ discardQueue })`: the saved queue is empty and stays so. */
+  #discarded = false;
   #stayConnected: boolean;
   #autoplayEnabled: boolean;
   /**
@@ -907,10 +909,23 @@ export class GuildPlayer {
     this.#emit('QUEUE_CLEAR');
   }
 
-  /** Full teardown. Called by the manager on disconnect. */
-  async destroy(): Promise<void> {
+  /**
+   * Full teardown. Called by the manager on disconnect.
+   *
+   * The queue is flushed on the way out so a restart, a kick or an idle leave
+   * can resume the room. `discardQueue` is for the one teardown that means
+   * "I am done with this queue" — a user's `/disconnect` — and flushes an
+   * EMPTY queue instead, exactly as `/stop` leaves it, so the next `/play`
+   * does not offer to restore what they just dismissed. Every other caller
+   * keeps the default.
+   */
+  async destroy(options: { readonly discardQueue?: boolean } = {}): Promise<void> {
     if (this.#destroyed) return;
     this.#destroyed = true;
+    if (options.discardQueue === true) {
+      this.#discarded = true;
+      this.queue.reset();
+    }
     this.#playing = false;
     this.#cancelAudioFlowWaiters();
     this.#emit('PLAYER_DISCONNECT');
@@ -1792,6 +1807,9 @@ export class GuildPlayer {
   }
 
   #persist(): void {
+    // A discarded queue was flushed empty by `destroy`; a late mutation must
+    // not schedule a debounced save of anything else over it.
+    if (this.#discarded) return;
     this.#store.scheduleSave(this.guildId, this.queue, {
       volume: this.#volume,
       paused: this.paused,
