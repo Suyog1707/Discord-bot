@@ -268,6 +268,17 @@ export const botEnvSchema = requireInProduction(
       LAVALINK_PORT: port.default(2333),
       LAVALINK_PASSWORD: optional(z.string().min(1)),
       LAVALINK_SECURE: booleanish.default(false),
+      /**
+       * Warm Lavalink's YouTube cipher path (primary bot only). After Lavalink
+       * or yt-cipher restarts, the first YouTube track pays ~1.4 s resolving
+       * the player script; one silent warm-up when the node becomes ready, and
+       * periodically afterwards, moves that cost off the first listener.
+       */
+      LAVALINK_WARMUP_ENABLED: booleanish.default(true),
+      /** Direct, long-lived YouTube watch URL used for the warm-up (never a search). */
+      LAVALINK_WARMUP_TRACK: z.url().default('https://www.youtube.com/watch?v=dQw4w9WgXcQ'),
+      /** Minutes between periodic re-warms; 0 disables them. */
+      LAVALINK_WARMUP_INTERVAL_MINUTES: z.coerce.number().int().min(0).max(1440).default(180),
       /** Spotify Web API (client credentials) for URL metadata. Optional. */
       SPOTIFY_CLIENT_ID: optional(z.string().min(1)),
       SPOTIFY_CLIENT_SECRET: optional(z.string().min(1)),

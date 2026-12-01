@@ -47,6 +47,25 @@ describe('botEnvSchema', () => {
     }
   });
 
+  it('defaults the YouTube cipher warm-up on and parses its overrides', () => {
+    const env = parseEnv(botEnvSchema, validBotEnv, 'apps/bot');
+    expect(env.LAVALINK_WARMUP_ENABLED).toBe(true);
+    expect(env.LAVALINK_WARMUP_TRACK).toBe('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+    expect(env.LAVALINK_WARMUP_INTERVAL_MINUTES).toBe(180);
+
+    const off = parseEnv(
+      botEnvSchema,
+      {
+        ...validBotEnv,
+        LAVALINK_WARMUP_ENABLED: 'false',
+        LAVALINK_WARMUP_INTERVAL_MINUTES: '0',
+      },
+      'apps/bot',
+    );
+    expect(off.LAVALINK_WARMUP_ENABLED).toBe(false);
+    expect(off.LAVALINK_WARMUP_INTERVAL_MINUTES).toBe(0);
+  });
+
   it('keeps SoundCloud search off unless SOUNDCLOUD_ENABLED opts in', () => {
     // Every scsearch: lookup was failing in production ("Did not detect any
     // supported formats"), so the default is off and enabling it is explicit.

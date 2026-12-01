@@ -32,6 +32,7 @@ import { getEnv, getLavalinkNode, isDevelopment, isProduction } from '../config/
 import { getLogger, logger, type Logger } from '../lib/logger.js';
 import { PlayerCommandSubscriber } from '../music/command-subscriber.js';
 import { InteractionSubscriber } from './interaction-subscriber.js';
+import { CipherWarmup } from '../music/cipher-warmup.js';
 import { MusicManager } from '../music/music-manager.js';
 import type { PlayerRouter } from '../music/player-router.js';
 import type { PeerDirectory } from '../music/peers.js';
@@ -171,6 +172,8 @@ export class BotClient extends Client {
   #interactionSubscriber: InteractionSubscriber | undefined;
   /** Keeps this container's presence entry from expiring. */
   #heartbeat: NodeJS.Timeout | undefined;
+  /** Primary bot only: warms Lavalink's YouTube cipher after node restarts. */
+  #cipherWarmup: CipherWarmup | undefined;
   #shuttingDown = false;
 
   constructor(identity?: BotIdentity) {
@@ -304,6 +307,23 @@ export class BotClient extends Client {
       spotify: this.services.spotify,
       ...(this.#redis && { redis: this.#redis }),
     });
+    if (
+      this.identity.role === 'primary' &&
+      this.music !== undefined &&
+      lavalinkNode !== undefined &&
+      env.LAVALINK_WARMUP_ENABLED
+    ) {
+      // Subscribed before login so the node's first 'ready' is not missed.
+      this.#cipherWarmup = new CipherWarmup({
+        shoukaku: this.music.shoukaku,
+        nodeName: lavalinkNode.name,
+        identifier: env.LAVALINK_WARMUP_TRACK,
+        intervalMs: env.LAVALINK_WARMUP_INTERVAL_MINUTES * 60_000,
+        logger: getLogger('cipher-warmup'),
+      });
+      this.#cipherWarmup.start();
+    }
+
     /**
      * Every player wires its own autoplay.
      *
@@ -663,6 +683,11 @@ export class BotClient extends Client {
     this.logger.info({ reason }, 'Shutting down');
 
     if (this.#heartbeat !== undefined) clearInterval(this.#heartbeat);
+    try {
+      this.#cipherWarmup?.stop();
+    } catch {
+      // Best effort: a warm-up timer must never block shutdown.
+    }
     // Before anything is torn down, while Redis is still open: destroyAll
     // reports every room as stopped and releases the owner key, so the resume
     // record has to be written first, with "was playing" and the position
