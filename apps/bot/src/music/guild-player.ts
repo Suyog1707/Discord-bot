@@ -1447,6 +1447,17 @@ export class GuildPlayer {
     // notice below let a /jump begin another play, which resets the stamp.
     const endedPlay = { started: this.#playStarted(), playSeq: this.#playSeq };
 
+    // The intent this end was handled under, read before any await. The
+    // rescue lookup takes seconds; a /skip, /jump or /stop issued inside that
+    // window belongs to whatever the listener saw THEN, not to the play that
+    // already failed. Only this snapshot may label the failed play's history
+    // row (a window /skip must not turn a dead stream into a taste rejection).
+    const endIntent = this.#advanceIntent;
+    // Where the queue stood when the end arrived, for `#movedOn`. Taken here
+    // (not in the rescue) because /stop already emptied the queue before a
+    // stop-snapshot end reaches this handler.
+    const queueAtEnd = { current: this.queue.current, index: this.queue.currentIndex };
+
     // How much audio actually reached the listener.
     //
     // Two clocks, and the larger wins, because each is wrong in a different
@@ -1488,7 +1499,7 @@ export class GuildPlayer {
         startedAt:
           this.#trackStartedAt > 0 ? new Date(this.#trackStartedAt).toISOString() : undefined,
         endedAt: new Date().toISOString(),
-        intent: this.#advanceIntent,
+        intent: endIntent,
       },
       failureKind === null ? 'Track ended' : 'Track ended early: the source stopped delivering',
     );
@@ -1514,16 +1525,42 @@ export class GuildPlayer {
       (failureBefore === 'stuck' && reason !== 'replaced') ||
       truncated;
 
+    // Set once the player has moved on from the play this end belongs to
+    // (a new play started, the queue was emptied or rearranged under it, or the
+    // player was destroyed). From then on this handler owns nothing: it must
+    // not announce a skip or advance the queue, or it would run over the
+    // track the listener just chose.
+    let movedOn = false;
     if (sourceFailed && finished !== null && !this.#destroyed) {
-      if (await this.#playFromAnotherSource(finished)) return;
-      // Nothing playable anywhere — now the skip is real, so say so. Deferring
-      // the message to here is what keeps a rescued track from being announced
-      // as skipped a moment before it starts playing.
-      await this.#notify(`⚠️ Playback error on **${finished.title}** — skipping.`);
+      const rescue = await this.#playFromAnotherSource(finished, endIntent, endedPlay, queueAtEnd);
+      if (rescue === 'rescued') return;
+      movedOn = rescue === 'superseded';
+      // A user /skip during the lookup already answered "what happens to this
+      // track", so the "skipping" notice would be noise.
+      if (rescue === 'unavailable' && this.#advanceIntent === endIntent) {
+        // Nothing playable anywhere — now the skip is real, so say so. Deferring
+        // the message to here is what keeps a rescued track from being announced
+        // as skipped a moment before it starts playing.
+        await this.#notify(`⚠️ Playback error on **${finished.title}** — skipping.`);
+        // The notice awaits a channel lookup, which is another window.
+        movedOn = this.#movedOn(endedPlay.playSeq, queueAtEnd);
+      }
     }
 
-    const intent = this.#advanceIntent;
-    this.#advanceIntent = null;
+    // A skip that arrived during the rescue wins over the snapshot: the end
+    // is still ours to advance. When we have moved on, the live intent is
+    // someone else's and stays untouched (see below).
+    const intent = movedOn ? endIntent : (this.#advanceIntent ?? endIntent);
+    if (!movedOn) {
+      this.#advanceIntent = null;
+    } else if (this.#advanceIntent === 'jump') {
+      // A jump/stop made during the window left a 'jump' intent behind. Its
+      // usual consumer is the `replaced` end of the play it interrupted, but
+      // this play had already ended, so no such end comes and it would make
+      // the new play's natural end ignore `track` loop. A pending 'skip' is
+      // kept: it may be aimed at the new play.
+      this.#advanceIntent = null;
+    }
 
     // Record history before the cursor moves. Fire-and-forget on the normal
     // path, but the promise is kept: when the queue drains, autoplay reads
@@ -1543,7 +1580,7 @@ export class GuildPlayer {
       // Only an actual /skip is a rejection; /jump and /previous also stop the
       // track but are navigation, and labelling them skips taught the taste
       // model to avoid whatever song the listener happened to jump away from.
-      const rejected = reason === 'stopped' && intent === 'skip';
+      const rejected = reason === 'stopped' && endIntent === 'skip';
       historyWrite = this.#store
         .recordHistory(this.guildId, this.#voiceChannelId, finished, {
           playedMs,
@@ -1566,6 +1603,27 @@ export class GuildPlayer {
     }
 
     if (this.#destroyed) return;
+
+    if (movedOn) {
+      this.#logger.info(
+        { event: 'END_ADVANCE_ABANDONED', playSeq: this.#playSeq, endedPlay: endedPlay.playSeq },
+        'Not advancing: the player moved on while this end was being handled',
+      );
+      // `enqueue` declines to start playback while an end is being handled
+      // (`#endInFlight`), so a /stop then /play inside the window left the
+      // queue loaded and the player silent. When no new play began, start what
+      // enqueue would have; a plain /stop leaves the queue empty, so nothing
+      // plays.
+      if (this.#playSeq === endedPlay.playSeq && !this.isPlaying) {
+        const first = this.queue.current ?? this.queue.advance();
+        if (first !== null) {
+          await this.#playTrack(first);
+          this.#persist();
+        }
+      }
+      this.#syncIdleTimer();
+      return;
+    }
 
     // A user skip must not honour `track` loop, or /skip would replay it.
     const next = intent !== null ? this.queue.skip() : this.queue.advance();
@@ -1819,12 +1877,24 @@ export class GuildPlayer {
   /**
    * Re-source `failed` and play the replacement in its place.
    *
-   * @returns True when playback continued with an alternative; false when the
-   *   caller should fall through to its normal skip handling.
+   * The lookup takes seconds, and the listener is not frozen meanwhile: a
+   * /jump, /previous, play-now, /stop or /skip can land inside it. Applying
+   * the alternative afterwards would overwrite the track they just chose, so
+   * the play's identity is checked again once the lookup returns.
+   *
+   * @returns 'rescued' when playback continued with an alternative;
+   *   'unavailable' when the caller should fall through to its normal skip
+   *   handling (including a /skip issued meanwhile); 'superseded' when the
+   *   player moved on and the caller must not touch the queue.
    */
-  async #playFromAnotherSource(failed: QueuedTrack): Promise<boolean> {
-    if (this.#onFindAlternative === undefined) return false;
-    if (this.#reSourced.has(failed.identifier)) return false;
+  async #playFromAnotherSource(
+    failed: QueuedTrack,
+    endIntent: 'skip' | 'jump' | null,
+    endedPlay: { readonly playSeq: number },
+    queueAtEnd: { readonly current: QueuedTrack | null; readonly index: number },
+  ): Promise<'rescued' | 'unavailable' | 'superseded'> {
+    if (this.#onFindAlternative === undefined) return 'unavailable';
+    if (this.#reSourced.has(failed.identifier)) return 'unavailable';
     this.#reSourced.add(failed.identifier);
 
     let alternative: QueuedTrack | null = null;
@@ -1834,8 +1904,30 @@ export class GuildPlayer {
       this.#logger.warn({ err: error, title: failed.title }, 'Alternative source lookup failed');
     }
 
-    if (alternative === null || this.#destroyed) return false;
-    if (!this.queue.replaceCurrent(alternative)) return false;
+    if (this.#destroyed || this.#movedOn(endedPlay.playSeq, queueAtEnd)) {
+      this.#logger.info(
+        {
+          event: 'RESCUE_ABANDONED',
+          cause: this.#destroyed ? 'destroyed' : 'moved-on',
+          title: failed.title,
+          endedPlay: endedPlay.playSeq,
+          playSeq: this.#playSeq,
+          found: alternative !== null,
+        },
+        'Dropped the alternative source: the player moved on during the lookup',
+      );
+      return 'superseded';
+    }
+    if (this.#advanceIntent !== endIntent) {
+      // A /skip meanwhile: the listener already gave up on this track.
+      this.#logger.info(
+        { event: 'RESCUE_ABANDONED', cause: 'skip-requested', title: failed.title },
+        'Dropped the alternative source: the track was skipped during the lookup',
+      );
+      return 'unavailable';
+    }
+    if (alternative === null) return 'unavailable';
+    if (!this.queue.replaceCurrent(alternative)) return 'unavailable';
 
     this.#logger.info(
       { title: failed.title, from: failed.source, to: alternative.source },
@@ -1843,7 +1935,25 @@ export class GuildPlayer {
     );
     await this.#playTrack(alternative);
     this.#persist();
-    return true;
+    return 'rescued';
+  }
+
+  /**
+   * Whether something other than the end being handled has changed what the
+   * player is doing since that end arrived: a new play began, or the queue's
+   * current track or position changed (a /stop reset, a jump that has not
+   * played yet).
+   */
+  #movedOn(
+    playSeq: number,
+    queueAtEnd: { readonly current: QueuedTrack | null; readonly index: number },
+  ): boolean {
+    return (
+      this.#destroyed ||
+      this.#playSeq !== playSeq ||
+      this.queue.current !== queueAtEnd.current ||
+      this.queue.currentIndex !== queueAtEnd.index
+    );
   }
 
   /** Resolve and store the "listen on" links for `track`. */

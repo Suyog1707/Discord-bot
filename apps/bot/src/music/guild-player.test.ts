@@ -198,6 +198,10 @@ interface HarnessOptions {
   readonly stayConnected?: boolean;
   readonly onTrackStarted?: (guildId: string, track: QueuedTrack) => void;
   readonly onEvent?: (type: string, snapshot: unknown) => void;
+  readonly onFindAlternative?: (
+    failed: QueuedTrack,
+    source: QueuedTrack['source'],
+  ) => Promise<QueuedTrack | null>;
 }
 
 interface Harness {
@@ -249,6 +253,9 @@ function harness(options: HarnessOptions = {}): Harness {
     onAutoplayRequest: autoplay,
     ...(options.onTrackStarted === undefined ? {} : { onTrackStarted: options.onTrackStarted }),
     ...(options.onEvent === undefined ? {} : { onEvent: options.onEvent }),
+    ...(options.onFindAlternative === undefined
+      ? {}
+      : { onFindAlternative: options.onFindAlternative }),
   });
 
   player.startQuietly = () => {
@@ -2282,6 +2289,176 @@ describe('GuildPlayer ignores a start that is not the current play', () => {
     h.player.emit('start', { track: { encoded: 'y', info: { identifier: 't2' } } });
     await settle();
     expect(started).toHaveBeenCalledWith('t2');
+    await h.gp.destroy();
+  });
+});
+
+describe('GuildPlayer source rescue races with the listener', () => {
+  const recorded = (h: Harness): unknown[][] => h.store.recordHistory.mock.calls as unknown[][];
+  const ids = (h: Harness): unknown[] =>
+    recorded(h).map((call) => (call[2] as { identifier: string }).identifier);
+  const skippedFlags = (h: Harness): unknown[] =>
+    recorded(h).map((call) => (call[3] as { skipped: boolean }).skipped);
+
+  /**
+   * t1..t3 queued, play at `startIndex` started and then declared stuck; its
+   * `stopped` end is delivered and the alternative lookup is held open.
+   */
+  async function stuckWithHeldLookup(
+    options: Pick<HarnessOptions, 'autoplayEnabled' | 'autoplay'> = {},
+    startIndex = 0,
+  ): Promise<{
+    h: Harness;
+    resolveLookup: (alternative: QueuedTrack | null) => void;
+    lookup: ReturnType<typeof vi.fn>;
+  }> {
+    let resolveLookup: (alternative: QueuedTrack | null) => void = () => undefined;
+    const lookup = vi.fn(
+      () =>
+        new Promise<QueuedTrack | null>((resolve) => {
+          resolveLookup = resolve;
+        }),
+    );
+    const h = harness({ ...options, onFindAlternative: lookup });
+    await h.gp.enqueue([track('t1', 'One'), track('t2', 'Two'), track('t3', 'Three')]);
+    if (startIndex > 0) await h.gp.jumpTo(startIndex);
+    h.player.emit('start', {});
+    h.player.position = 5_000;
+    h.player.emit('update', { state: { position: 5_000 } });
+    h.player.stopTrack.mockImplementationOnce(() => Promise.resolve());
+    h.player.emit('stuck', { thresholdMs: 10_000 });
+    h.player.emit('end', { reason: 'stopped', track: lastPlayed(h.player) });
+    await settle();
+    expect(lookup).toHaveBeenCalledTimes(1);
+    h.fetchChannel.mockClear();
+    return {
+      h,
+      resolveLookup: (alternative) => {
+        resolveLookup(alternative);
+      },
+      lookup,
+    };
+  }
+
+  const alt = (): QueuedTrack => ({ ...track('alt1', 'One (alt)'), source: 'soundcloud' });
+
+  it('a rescue with nothing happening meanwhile still replaces the track', async () => {
+    const { h, resolveLookup } = await stuckWithHeldLookup();
+    resolveLookup(alt());
+    await settle();
+
+    expect(h.gp.queue.current?.identifier).toBe('alt1');
+    expect(played(h.player).at(-1)).toBe('encoded-alt1');
+    expect(h.fetchChannel).not.toHaveBeenCalled();
+    await h.gp.destroy();
+  });
+
+  it('a /jump during the lookup keeps the jumped-to track', async () => {
+    const { h, resolveLookup } = await stuckWithHeldLookup();
+    await h.gp.jumpTo(2);
+    const playsBefore = h.player.playTrack.mock.calls.length;
+    resolveLookup(alt());
+    await settle();
+
+    expect(h.gp.queue.current?.identifier).toBe('t3');
+    expect(h.gp.queue.currentIndex).toBe(2);
+    expect(h.player.playTrack.mock.calls.length).toBe(playsBefore);
+    expect(played(h.player).at(-1)).toBe('encoded-t3');
+    expect(h.fetchChannel).not.toHaveBeenCalled();
+    expect(ids(h)).toEqual(['t1']);
+    expect(skippedFlags(h)).toEqual([false]);
+    await h.gp.destroy();
+  });
+
+  it('a /previous during the lookup keeps the previous track', async () => {
+    const { h, resolveLookup } = await stuckWithHeldLookup({}, 1);
+    await h.gp.previous();
+    const playsBefore = h.player.playTrack.mock.calls.length;
+    resolveLookup(alt());
+    await settle();
+
+    expect(h.gp.queue.current?.identifier).toBe('t1');
+    expect(h.player.playTrack.mock.calls.length).toBe(playsBefore);
+    expect(played(h.player).at(-1)).toBe('encoded-t1');
+    expect(h.fetchChannel).not.toHaveBeenCalled();
+    expect(ids(h).filter((id) => id === 't2')).toHaveLength(1);
+    await h.gp.destroy();
+  });
+
+  it('a jump during the lookup does not leave its intent behind for the new play', async () => {
+    const { h, resolveLookup } = await stuckWithHeldLookup();
+    h.gp.queue.loopMode = 'track';
+    await h.gp.jumpTo(2);
+    resolveLookup(alt());
+    await settle();
+    // t3 ends on its own: with loop on it must repeat, not be treated as a jump.
+    endNaturally(h.player);
+    await settle();
+
+    expect(h.gp.queue.current?.identifier).toBe('t3');
+    expect(played(h.player).at(-1)).toBe('encoded-t3');
+    expect(h.player.playTrack.mock.calls.length).toBeGreaterThanOrEqual(3);
+    await h.gp.destroy();
+  });
+
+  it('a /stop during the lookup plays nothing and starts no autoplay', async () => {
+    const autoplay: AutoplayRequest = () => Promise.resolve([track('a1', 'Auto', 'autoplay')]);
+    const { h, resolveLookup } = await stuckWithHeldLookup({ autoplayEnabled: true, autoplay });
+    // The enqueue's own low-water refill is not what is under test.
+    h.autoplay.mockClear();
+    await h.gp.stop();
+    await settle();
+    const playsBefore = h.player.playTrack.mock.calls.length;
+    resolveLookup(alt());
+    await settle();
+
+    expect(h.gp.queue.isEmpty).toBe(true);
+    expect(h.player.playTrack.mock.calls.length).toBe(playsBefore);
+    expect(h.autoplay).not.toHaveBeenCalled();
+    expect(h.fetchChannel).not.toHaveBeenCalled();
+    expect(ids(h)).toEqual(['t1']);
+
+    await h.gp.destroy();
+  });
+
+  it.each([
+    ['an alternative', true],
+    ['no alternative', false],
+  ])(
+    'a /stop then /play during the lookup still plays the new track (%s)',
+    async (_name, found) => {
+      const { h, resolveLookup } = await stuckWithHeldLookup();
+      await h.gp.stop();
+      await settle();
+      // Declined by `enqueue` while the end is being handled.
+      await h.gp.enqueue([track('n1', 'New')]);
+      expect(h.gp.isPlaying).toBe(false);
+      resolveLookup(found ? alt() : null);
+      await settle();
+
+      expect(h.gp.isPlaying).toBe(true);
+      expect(h.gp.queue.current?.identifier).toBe('n1');
+      expect(played(h.player).at(-1)).toBe('encoded-n1');
+      expect(played(h.player)).not.toContain('encoded-alt1');
+      expect(h.fetchChannel).not.toHaveBeenCalled();
+      await h.gp.destroy();
+    },
+  );
+
+  it('a /skip during the lookup is honoured and the failed play is not a rejection', async () => {
+    const { h, resolveLookup } = await stuckWithHeldLookup();
+    await h.gp.skip();
+    await settle();
+    const playsBefore = h.player.playTrack.mock.calls.length;
+    resolveLookup(alt());
+    await settle();
+
+    expect(ids(h)).toEqual(['t1']);
+    expect(skippedFlags(h)).toEqual([false]);
+    expect(h.gp.queue.current?.identifier).toBe('t2');
+    expect(h.player.playTrack.mock.calls.length).toBe(playsBefore + 1);
+    expect(played(h.player).at(-1)).toBe('encoded-t2');
+    expect(h.fetchChannel).not.toHaveBeenCalled();
     await h.gp.destroy();
   });
 });
