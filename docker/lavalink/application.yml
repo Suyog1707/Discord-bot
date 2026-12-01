@@ -105,23 +105,35 @@ plugins:
     # three more playback-capable clients from the youtube-source client table.
     # Clients are tried in order and a video only fails once every one of them
     # has: widening the list is what turns "YouTube refused this client" from a
-    # dead track into a retry. Order puts the cheapest first — ANDROID_VR needs
-    # no player script at all — so the common case never pays for the fallbacks.
+    # dead track into a retry.
+    #
+    # TV is the first playback client (MUSIC before it only searches) because it
+    # is the only client that works from this host. This ordering assumes
+    # YT_OAUTH_ENABLED=true, as in production; with OAuth off, TV is just one
+    # more refused client.
+    # YouTube flags the VPS IP as a bot, so every anonymous client below answers
+    # "This video requires login" / "Sign in to confirm you're not a bot".
+    # Measured 2026-12-01: with TV last, walking those refusals cost ~1.7 s per
+    # track (2.4 s cold) before any audio, on every song and every queue change.
+    # TV plays with the OAuth session below; the anonymous clients stay as
+    # fallbacks for when OAuth is off or its token is rejected.
+    #
+    # TV has no metadata support (youtube-source README: no search, no
+    # playlists), so those still reach the first capable client after it:
+    # MUSIC for ytmsearch, ANDROID_VR for ytsearch and playlists.
     clients:
       # Do not add IOS here. The snapshot above makes it playable, but its
       # search is broken, and as the first search-capable client in the list it
       # captures every `ytsearch:` and answers "empty" — which silently breaks
       # Spotify resolution, since lavasrc reaches YouTube through ytsearch.
       - MUSIC # ytmsearch only — this client cannot play.
+      - TV # Plays with the OAuth session; see above for why it leads playback.
       - ANDROID_VR # Plays most videos without touching the player script.
       - TVHTML5_SIMPLY # Added in 1.18.0; covers videos ANDROID_VR is refused.
       - ANDROID_MUSIC
       - MWEB
       - WEB
       - WEBEMBEDDED
-      - TV # Last: the only client that plays sign-in-gated videos, and only
-      #      once `oauth` below is switched on. Harmless while it is off — it
-      #      is reached solely for tracks every other client already refused.
     # Signature deciphering is delegated to yt-cipher. youtube-source's built-in
     # extractor could not parse YouTube's current player script — that is the
     # literal "Must find sig function from script" failure — and upstream now
