@@ -343,6 +343,26 @@ describe('strict language-specific autoplay', () => {
   });
 });
 
+describe('AutoplayPlanner — log purpose', () => {
+  it('stamps every plan-level log line with prefetch for a background pass and autoplay otherwise', async () => {
+    const h = harness({ pool: bigLibrary(10), discoveries: manyDiscoveries(5) });
+    logged.lines.length = 0;
+    await h.planner.generate(ROOM, seeds, 2, { background: true });
+    for (const event of ['AUTOPLAY_PLAN', 'CANDIDATE_GENERATION', 'AUTOPLAY_SELECTION']) {
+      const lines = eventLines(event);
+      expect(lines.length).toBeGreaterThan(0);
+      expect(lines.every((line) => line.purpose === 'prefetch')).toBe(true);
+    }
+
+    logged.lines.length = 0;
+    await h.planner.generate(ROOM, seeds, 2, { background: false });
+    expect(eventLines('AUTOPLAY_PLAN').every((line) => line.purpose === 'autoplay')).toBe(true);
+    expect(eventLines('AUTOPLAY_SELECTION').every((line) => line.purpose === 'autoplay')).toBe(
+      true,
+    );
+  });
+});
+
 /** Generate `batches` × `count` tracks, recording each as played so the cadence carries. */
 async function playThrough(
   h: Harness,

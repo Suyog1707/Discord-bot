@@ -309,3 +309,37 @@ describe('AutoplayEngine — recordOutcome wiring', () => {
     expect(snapshot.outcomes.recommended).toBe(served.length);
   });
 });
+
+describe('AutoplayEngine — a take never depends on a prefetch having run', () => {
+  it('generates fresh on a buffer miss (autoplay switched on mid-track, no warm-up before it)', async () => {
+    const session = new AutoplaySessionStore();
+    const trackA = queuedTrack('a1', 'Artist A', 'Song A');
+    const trackB = queuedTrack('b1', 'Artist B', 'Song B');
+    const { generator, calls } = makeFakeGenerator(session, () => [trackA, trackB]);
+    const engine = new AutoplayEngine(generator, session, { prefetchSize: 2 });
+
+    // No prefetch() call at all: with autoplay off at track start none runs.
+    const served = await engine.take(ROOM, 2, seeds);
+
+    expect(served.map((track) => track.identifier)).toEqual(['a1', 'b1']);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('releases the reservations of a buffer replaced by a drifted prefetch', async () => {
+    const session = new AutoplaySessionStore();
+    const old = queuedTrack('o1', 'Old Artist', 'Old Song');
+    const fresh = queuedTrack('f1', 'New Artist', 'New Song');
+    const { generator } = makeFakeGenerator(session, (call) =>
+      call.seeds[0]?.title === 'Seed Song' ? [old] : [fresh],
+    );
+    const engine = new AutoplayEngine(generator, session, { prefetchSize: 1 });
+
+    engine.prefetch(ROOM, seeds);
+    await waitUntil(() => false, 20);
+    engine.prefetch(ROOM, [{ title: 'Other', artist: 'Other Artist' }]);
+    await waitUntil(() => false, 20);
+
+    const snapshot = await session.snapshot(ROOM.roomId);
+    expect(snapshot.reservedKeys).not.toContain(trackKeyOf(old.author, old.title));
+  });
+});

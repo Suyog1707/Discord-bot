@@ -35,6 +35,7 @@ import { delay } from '../lib/delay.js';
 import { selectAutoplaySeeds, type AnchorHistoryEntry } from '../ai/anchors.js';
 import type { AutoplayPlanner } from '../ai/autoplay-planner.js';
 import type { AutoplayEngine } from '../ai/autoplay.js';
+import { warmAutoplayBuffer } from '../ai/autoplay-warmup.js';
 import type { FamiliarCandidate } from '../ai/familiar-scoring.js';
 import { identityOf } from '../ai/identity.js';
 import type { MusicOrchestrator } from '../ai/orchestrator.js';
@@ -1132,15 +1133,19 @@ export class MusicManager {
         // with the current track joining as anchor or discounted context
         // according to who chose it. Async and fire-and-forget: the playback
         // path never waits on the history read.
+        // Only while autoplay is ON for this room right now (see
+        // warmAutoplayBuffer). The flag is read from the player, not the
+        // creation-time settings, because /autoplay and the dashboard flip it
+        // there. Switching autoplay on mid-track needs no warm-up: the setter
+        // kicks an immediate refill and a buffer miss falls back to generating.
         if (this.#autoplay !== undefined) {
-          void this.#anchorSeeds(guildId, track)
-            .then((seeds) => {
-              const room = this.#roomOf(guildId);
-              if (seeds.length > 0 && room !== undefined) {
-                this.#autoplay?.prefetch(room, seeds);
-              }
-            })
-            .catch(() => undefined);
+          const engine = this.#autoplay;
+          void warmAutoplayBuffer({
+            engine,
+            isAutoplayEnabled: () => this.#players.get(guildId)?.autoplayEnabled === true,
+            roomOf: () => this.#roomOf(guildId),
+            loadSeeds: () => this.#anchorSeeds(guildId, track),
+          });
         }
       },
       // Learning: completions and early skips of autoplay picks are the
@@ -1175,7 +1180,20 @@ export class MusicManager {
         // be the wrong music for whatever comes next, and their reservations
         // must be released so the songs are not penalised unheard.
         if (type === 'QUEUE_CLEAR') {
-          this.#autoplay?.clear(roomIdOf(options.guildId, options.voiceChannelId));
+          // Live channel, not the creation-time one: the player can be moved
+          // between channels, and the warm-up buffers under the live room.
+          const liveRoom = this.#roomOf(options.guildId);
+          if (liveRoom !== undefined) this.#autoplay?.clear(liveRoom.roomId);
+        }
+        // Autoplay switched OFF: whatever a warm-up parked in the buffer will
+        // never be drained, so hand its reservations back now instead of
+        // locking those songs out until the buffer's TTL. Switching back on
+        // simply generates fresh (a buffer miss), so nothing is lost.
+        if (type === 'AUTOPLAY_CHANGE' && state !== null && !state.autoplayEnabled) {
+          // Live channel, not the creation-time one: the player can be moved
+          // between channels, and the warm-up buffers under the live room.
+          const liveRoom = this.#roomOf(options.guildId);
+          if (liveRoom !== undefined) this.#autoplay?.clear(liveRoom.roomId);
         }
         this.#emitEvent(options.guildId, options.voiceChannelId, type, state);
       },

@@ -310,6 +310,12 @@ export class AutoplayPlanner implements AutoplayGenerator {
     }
     if (count <= 0) return [];
     const startedAt = Date.now();
+    // 'prefetch' = a background buffer fill (the track-start warm-up AND the
+    // refill after a take); 'autoplay' = a synchronous generation for a request.
+    // Stamping that on every line of the pass keeps a warm-up from reading like
+    // autoplay serving tracks (production logs showed "served 2 familiar
+    // tracks" in guilds with autoplay off).
+    const purpose = options.background ? 'prefetch' : 'autoplay';
 
     /**
      * `room.roomId` for anything about this channel — the ledger, the
@@ -452,7 +458,7 @@ export class AutoplayPlanner implements AutoplayGenerator {
         (entry) => entry.score >= this.#config.familiarStrongScore,
       ).length;
       constraintRelaxLevel = judged.level;
-      this.#logConstraint(roomId, 'planner', constraint, {
+      this.#logConstraint(roomId, 'planner', constraint, purpose, {
         kept: familiarRanked.length + discoveryRanked.length,
         strictKept: judged.strictKept,
         relaxLevel: judged.level,
@@ -463,6 +469,7 @@ export class AutoplayPlanner implements AutoplayGenerator {
     logger.info(
       {
         event: 'CANDIDATE_GENERATION',
+        purpose,
         guildId,
         familiarPool: pool.length,
         familiarEligible: familiarRanked.length,
@@ -525,7 +532,7 @@ export class AutoplayPlanner implements AutoplayGenerator {
 
     /* --- Fill the slots -------------------------------------------------- */
 
-    const cycle = new CycleState(exclusions);
+    const cycle = new CycleState(exclusions, purpose);
     const results: GeneratedTrack[] = [];
     let blocked = 0;
 
@@ -585,6 +592,7 @@ export class AutoplayPlanner implements AutoplayGenerator {
     logger.info(
       {
         event: 'AUTOPLAY_PLAN',
+        purpose,
         guildId,
         requested: count,
         plan: kinds,
@@ -745,7 +753,7 @@ export class AutoplayPlanner implements AutoplayGenerator {
           (_track, index) => judged.allowed[index] === true && judged.strict[index] !== true,
         ),
       ];
-      this.#logConstraint(roomId, 'refill', context, {
+      this.#logConstraint(roomId, 'refill', context, 'autoplay', {
         kept: kept.length,
         strictKept: judged.strictKept,
         relaxLevel: judged.level,
@@ -924,6 +932,7 @@ export class AutoplayPlanner implements AutoplayGenerator {
     roomId: string,
     path: 'planner' | 'refill',
     context: ConstraintContext,
+    purpose: 'prefetch' | 'autoplay',
     counts: {
       kept: number;
       strictKept: number;
@@ -937,6 +946,7 @@ export class AutoplayPlanner implements AutoplayGenerator {
     logger.info(
       {
         event: 'AUTOPLAY_CONSTRAINT',
+        purpose,
         roomId,
         path,
         seed: { language, style, confidence, sources },
@@ -1035,6 +1045,7 @@ export class AutoplayPlanner implements AutoplayGenerator {
       logger.info(
         {
           event: 'AUTOPLAY_SELECTION',
+          purpose: cycle.purpose,
           guildId,
           roomId,
           slot: candidate.kind,
@@ -1453,8 +1464,12 @@ class CycleState {
   readonly #artists = new Map<string, number>();
   readonly #exclusions: RecommendationExclusions;
 
-  constructor(exclusions: RecommendationExclusions) {
+  /** Carried here so slot-level logs can say whether this pass was a warm-up. */
+  readonly purpose: 'prefetch' | 'autoplay';
+
+  constructor(exclusions: RecommendationExclusions, purpose: 'prefetch' | 'autoplay') {
     this.#exclusions = exclusions;
+    this.purpose = purpose;
   }
 
   /**
