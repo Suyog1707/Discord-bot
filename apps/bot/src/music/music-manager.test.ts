@@ -18,6 +18,9 @@ const mocks = vi.hoisted(() => ({
   identifyCanonicalTrack: vi.fn<(query: string) => Promise<unknown>>(),
   nodeResolve: vi.fn<(query: string) => Promise<unknown>>(),
   getIdealNode: vi.fn<() => unknown>(),
+  /** What the settled wrappers report; tests flip these to model an outage. */
+  spotifySettled: true,
+  identifySettled: true,
   linksImpl: undefined as undefined | ((...args: unknown[]) => Promise<unknown>),
 }));
 
@@ -43,7 +46,14 @@ vi.mock('shoukaku', async (importOriginal) => {
 
 vi.mock('./spotify-resolver.js', async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
-  return { ...actual, searchSpotifyBest: mocks.searchSpotifyBest };
+  return {
+    ...actual,
+    searchSpotifyBest: mocks.searchSpotifyBest,
+    searchSpotifyBestSettled: async (query: string) => ({
+      match: await mocks.searchSpotifyBest(query),
+      settled: mocks.spotifySettled,
+    }),
+  };
 });
 
 vi.mock('./platform-links.js', async (importOriginal) => {
@@ -59,7 +69,18 @@ vi.mock('./platform-links.js', async (importOriginal) => {
 
 vi.mock('./metadata-providers.js', async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
-  return { ...actual, identifyCanonicalTrack: mocks.identifyCanonicalTrack };
+  return {
+    ...actual,
+    identifyCanonicalTrack: mocks.identifyCanonicalTrack,
+    identifyCanonicalTrackSettled: async (query: string) => {
+      // The real function never rejects: an error is an unsettled null.
+      try {
+        return { track: await mocks.identifyCanonicalTrack(query), settled: mocks.identifySettled };
+      } catch {
+        return { track: null, settled: false };
+      }
+    },
+  };
 });
 
 vi.mock('../config/env.js', async (importOriginal) => {
@@ -144,6 +165,8 @@ afterEach(() => {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.linksImpl = undefined;
+  mocks.spotifySettled = true;
+  mocks.identifySettled = true;
   resetResolutionSettings();
   mocks.getIdealNode.mockReturnValue({ rest: { resolve: mocks.nodeResolve } });
   mocks.nodeResolve.mockResolvedValue(searchResponse(goodUpload));
@@ -396,6 +419,272 @@ describe('MusicManager shared search cache', () => {
     const bad = fake('{garbage');
     await sharedManager(bad).resolve('blinding lights the weeknd', requestedBy);
     expect(mocks.nodeResolve).toHaveBeenCalled();
+  });
+});
+
+describe('MusicManager typed-query alias', () => {
+  /** One Redis for every "bot" in a test: a Map that honours GET/SET. */
+  function sharedRedis() {
+    const store = new Map<string, string>();
+    return {
+      store,
+      status: 'ready',
+      get: vi.fn((key: string) => Promise.resolve(store.get(key) ?? null)),
+      set: vi.fn((key: string, value: string) => {
+        store.set(key, value);
+        return Promise.resolve('OK');
+      }),
+    };
+  }
+  function bot(redis: unknown): InstanceType<typeof MusicManager> {
+    return new MusicManager({
+      client: {} as Client,
+      node: { name: 'main', url: 'localhost:2333', auth: 'x', secure: false },
+      store: {} as never,
+      guilds: {} as never,
+      spotify: {} as never,
+      sharedCacheRedis: () => redis as never,
+    });
+  }
+  const pasooriUploads = (): unknown[] => [
+    lavalinkTrack('Pasoori | Ali Sethi x Shae Gill | Coke Studio', 'Coke Studio', 'orig'),
+  ];
+  const aliasKeys = (redis: ReturnType<typeof sharedRedis>): string[] =>
+    [...redis.store.keys()].filter((key) => key.includes(':query-alias-v1:'));
+  const nothingAsked = (): void => {
+    expect(mocks.searchSpotifyBest).not.toHaveBeenCalled();
+    expect(mocks.identifyCanonicalTrack).not.toHaveBeenCalled();
+    expect(mocks.nodeResolve).not.toHaveBeenCalled();
+  };
+
+  beforeEach(() => {
+    mocks.searchSpotifyBest.mockResolvedValue(null);
+    mocks.nodeResolve.mockResolvedValue(searchResponse(...pasooriUploads()));
+  });
+
+  it('answers a repeat on another bot with no Spotify, Deezer/Apple or Lavalink call', async () => {
+    const redis = sharedRedis();
+    const first = await bot(redis).resolve('Pasoori Ali Sethi', requestedBy);
+    expect(first.tracks[0]?.title).toBe('Pasoori | Ali Sethi x Shae Gill | Coke Studio');
+    expect(aliasKeys(redis)).toHaveLength(1);
+
+    vi.clearAllMocks();
+    const second = await bot(redis).resolve('  pasoori   ali SETHI ', { id: 'u2', name: 'other' });
+    nothingAsked();
+    expect(second.tracks[0]).toMatchObject({
+      title: first.tracks[0]?.title,
+      author: first.tracks[0]?.author,
+      source: first.tracks[0]?.source,
+      playbackSource: 'youtube',
+      encoded: first.tracks[0]?.encoded,
+      requestedById: 'u2',
+    });
+  });
+
+  it('keeps the same bot instant on a repeat, from memory', async () => {
+    const manager = bot(sharedRedis());
+    await manager.resolve('pasoori ali sethi', requestedBy);
+    vi.clearAllMocks();
+    await manager.resolve('pasoori ali sethi', requestedBy);
+    nothingAsked();
+  });
+
+  it('aliases a Spotify hit too, keeping the Spotify identity', async () => {
+    const redis = sharedRedis();
+    mocks.searchSpotifyBest.mockResolvedValue({
+      kind: 'track',
+      url: spotifyTrack.spotifyUrl,
+      name: spotifyTrack.title,
+      artist: spotifyTrack.artist,
+      track: spotifyTrack,
+    });
+    mocks.nodeResolve.mockResolvedValue(searchResponse(goodUpload));
+    const first = await bot(redis).resolve('blinding lights', requestedBy);
+    expect(first.tracks[0]?.source).toBe('spotify');
+
+    vi.clearAllMocks();
+    const second = await bot(redis).resolve('blinding lights', requestedBy);
+    nothingAsked();
+    expect(second.tracks[0]).toMatchObject({
+      title: 'Blinding Lights',
+      author: 'The Weeknd',
+      source: 'spotify',
+      uri: spotifyTrack.spotifyUrl,
+    });
+  });
+
+  it('keys a version word separately from the bare query', async () => {
+    const redis = sharedRedis();
+    await bot(redis).resolve('pasoori', requestedBy);
+    vi.clearAllMocks();
+    mocks.searchSpotifyBest.mockResolvedValue(null);
+    mocks.nodeResolve.mockResolvedValue(
+      searchResponse(lavalinkTrack('Pasoori (Acoustic)', 'Ali Sethi - Topic', 'acoustic')),
+    );
+    await bot(redis).resolve('pasoori acoustic', requestedBy);
+    expect(mocks.searchSpotifyBest).toHaveBeenCalledWith('pasoori acoustic');
+    expect(aliasKeys(redis)).toHaveLength(2);
+  });
+
+  it('lets a source pin neither read nor write the unpinned alias', async () => {
+    const redis = sharedRedis();
+    await bot(redis).resolve('pasoori ali sethi', requestedBy, 'youtube');
+    expect(aliasKeys(redis)).toHaveLength(0);
+
+    await bot(redis).resolve('pasoori ali sethi', requestedBy);
+    expect(aliasKeys(redis)).toHaveLength(1);
+
+    vi.clearAllMocks();
+    mocks.searchSpotifyBest.mockResolvedValue(null);
+    mocks.nodeResolve.mockResolvedValue(searchResponse(...pasooriUploads()));
+    await bot(redis).resolve('pasoori ali sethi', requestedBy, 'youtube');
+    // The pinned call went through the normal path despite the alias.
+    expect(mocks.searchSpotifyBest).toHaveBeenCalledTimes(1);
+  });
+
+  it('falls back to a normal resolve when the aliased resolution is gone', async () => {
+    const redis = sharedRedis();
+    await bot(redis).resolve('pasoori ali sethi', requestedBy);
+    for (const key of [...redis.store.keys()]) {
+      if (key.includes(':resolve:')) redis.store.delete(key);
+    }
+
+    vi.clearAllMocks();
+    mocks.searchSpotifyBest.mockResolvedValue(null);
+    mocks.nodeResolve.mockResolvedValue(searchResponse(...pasooriUploads()));
+    const result = await bot(redis).resolve('pasoori ali sethi', requestedBy);
+    expect(result.tracks[0]?.title).toBe('Pasoori | Ali Sethi x Shae Gill | Coke Studio');
+    expect(mocks.searchSpotifyBest).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['garbage', '{not json'],
+    ['an old shape', JSON.stringify({ expiresAt: Date.now() + 60_000, value: { key: 7 } })],
+    [
+      'an unknown source',
+      JSON.stringify({
+        expiresAt: Date.now() + 60_000,
+        value: { key: 'k', title: 't', author: 'a', artworkUrl: null, uri: null, source: 'tidal' },
+      }),
+    ],
+    [
+      'an expired envelope',
+      JSON.stringify({
+        expiresAt: Date.now() - 1,
+        value: {
+          key: 'k',
+          title: 't',
+          author: 'a',
+          artworkUrl: null,
+          uri: null,
+          source: 'youtube',
+        },
+      }),
+    ],
+  ])('ignores %s under the alias key', async (_name, raw) => {
+    const redis = sharedRedis();
+    redis.store.set(sharedCacheKey('query-alias-v1', 'pasoori ali sethi'), raw);
+    const result = await bot(redis).resolve('Pasoori Ali Sethi', requestedBy);
+    expect(result.tracks[0]?.title).toBe('Pasoori | Ali Sethi x Shae Gill | Coke Studio');
+    expect(mocks.searchSpotifyBest).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not alias an answer built on a failed Spotify search', async () => {
+    const redis = sharedRedis();
+    mocks.spotifySettled = false;
+    const result = await bot(redis).resolve('pasoori ali sethi', requestedBy);
+    expect(result.tracks).toHaveLength(1);
+    expect(aliasKeys(redis)).toHaveLength(0);
+  });
+
+  it('does not alias an answer built on a provisional Spotify refusal', async () => {
+    // Same signal the resolver raises for a refusal whose original lookup failed.
+    const redis = sharedRedis();
+    mocks.spotifySettled = false;
+    mocks.identifyCanonicalTrack.mockResolvedValue(
+      canonicalTrack({
+        title: 'Pasoori',
+        artist: 'Ali Sethi',
+        durationMs: 200_000,
+        provider: 'deezer',
+      }),
+    );
+    await bot(redis).resolve('pasoori ali sethi', requestedBy);
+    expect(aliasKeys(redis)).toHaveLength(0);
+  });
+
+  it('does not alias when Deezer/Apple errored, however the query then resolved', async () => {
+    const redis = sharedRedis();
+    mocks.identifySettled = false;
+    await bot(redis).resolve('pasoori ali sethi', requestedBy);
+    expect(aliasKeys(redis)).toHaveLength(0);
+    mocks.identifyCanonicalTrack.mockRejectedValue(new Error('timeout'));
+    mocks.identifySettled = true;
+    await bot(redis).resolve('pasoori ali sethi', requestedBy);
+    expect(aliasKeys(redis)).toHaveLength(0);
+  });
+
+  it('does not alias when an identified track had no playable match and the query fell through', async () => {
+    const redis = sharedRedis();
+    mocks.identifyCanonicalTrack.mockResolvedValue(
+      canonicalTrack({
+        title: 'Blinding Lights',
+        artist: 'The Weeknd',
+        durationMs: 200_000,
+        isrc: 'USUM71900028',
+        provider: 'deezer',
+      }),
+    );
+    const result = await bot(redis).resolve('pasoori ali sethi', requestedBy);
+    expect(result.tracks[0]?.title).toBe('Pasoori | Ali Sethi x Shae Gill | Coke Studio');
+    expect(aliasKeys(redis)).toHaveLength(0);
+  });
+
+  it('does not alias after a Spotify hit that fell through', async () => {
+    const redis = sharedRedis();
+    mocks.searchSpotifyBest.mockResolvedValue({
+      kind: 'playlist',
+      url: 'https://open.spotify.com/playlist/p',
+      name: 'x',
+      artist: null,
+    });
+    const spotifyModule = await import('./spotify-resolver.js');
+    vi.spyOn(spotifyModule, 'resolveSpotifyUrl').mockRejectedValue(new Error('gone'));
+    await bot(redis).resolve('pasoori ali sethi', requestedBy);
+    expect(aliasKeys(redis)).toHaveLength(0);
+  });
+
+  it('aliases a settled refusal plus settled no-match, and a later settled resolve after an outage', async () => {
+    const redis = sharedRedis();
+    mocks.spotifySettled = false;
+    await bot(redis).resolve('pasoori ali sethi', requestedBy);
+    expect(aliasKeys(redis)).toHaveLength(0);
+
+    mocks.spotifySettled = true;
+    await bot(redis).resolve('pasoori ali sethi', requestedBy);
+    expect(aliasKeys(redis)).toHaveLength(1);
+  });
+
+  it('never aliases a failed resolution', async () => {
+    const redis = sharedRedis();
+    mocks.nodeResolve.mockResolvedValue(searchResponse());
+    await expect(bot(redis).resolve('qqq zzz', requestedBy)).rejects.toThrow();
+    expect(aliasKeys(redis)).toHaveLength(0);
+    // Nothing is remembered, so the next attempt asks again.
+    vi.clearAllMocks();
+    mocks.searchSpotifyBest.mockResolvedValue(null);
+    mocks.nodeResolve.mockResolvedValue(searchResponse());
+    await expect(bot(redis).resolve('qqq zzz', requestedBy)).rejects.toThrow();
+    expect(mocks.searchSpotifyBest).toHaveBeenCalledTimes(1);
+  });
+
+  it('never aliases a result the resolver rejected as low confidence', async () => {
+    const redis = sharedRedis();
+    mocks.nodeResolve.mockResolvedValue(
+      searchResponse(lavalinkTrack('Totally Unrelated Song', 'Nobody', 'bad')),
+    );
+    await expect(bot(redis).resolve('pasoori ali sethi', requestedBy)).rejects.toThrow();
+    expect(aliasKeys(redis)).toHaveLength(0);
   });
 });
 

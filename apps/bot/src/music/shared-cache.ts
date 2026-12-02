@@ -46,7 +46,27 @@ export const SHARED_CACHE_VERSION = 'v1';
  * plain query. Old containers keep reading the old kind during a rolling
  * deploy, which only delays the fix for them.
  */
-export type SharedCacheKind = 'search' | 'resolve' | 'meta' | 'spotify-search-v4';
+/**
+ * `query-alias-v1` is derived from the Spotify ranking and the identification
+ * rules, so bumping `spotify-search-vN` (a ranking or variant-rule change) must
+ * bump `query-alias-vN` in the same commit; otherwise an alias keeps serving
+ * the answer the old rules produced.
+ */
+export type SharedCacheKind =
+  'search' | 'resolve' | 'meta' | 'spotify-search-v4' | 'spotify-refusal-v1' | 'query-alias-v1';
+
+/*
+ * `spotify-refusal-v1` holds only a marker for "Spotify's page held nothing
+ * but an unrequested variant of the queried song". It is its own kind rather
+ * than a null stored under `spotify-search-v4`, so that kind keeps exactly one
+ * shape and a container that predates this one can never read, misparse or
+ * overwrite a marker: it simply never looks at the key.
+ *
+ * `query-alias-v1` maps a normalised typed query to the canonical key of the
+ * resolution that answered it, plus the listener-facing identity, so a repeat
+ * skips every catalogue and playback search. The playable track itself stays
+ * in the `resolve` kind (one copy). See `MusicManager` for the rules.
+ */
 
 /** Past this a key is hashed: Redis keys are binary-safe but huge ones are costly. */
 const MAX_PLAIN_KEY_LENGTH = 200;

@@ -684,14 +684,37 @@ const SEARCH_TTL_MS = 6 * 60 * 60 * 1000;
  * "Spotify answered, nothing credible" is remembered in this process only, and
  * briefly. It is a legitimate answer, but sharing it fleet-wide would let one
  * odd ranking suppress a catalogue hit in every container, so L2 never sees it.
+ * The one exception is a variant refusal, see {@link REFUSAL_TTL_MS}.
  */
 const NO_MATCH_TTL_MS = 3 * 60 * 1000;
+
+/**
+ * A refusal (Spotify's page held only an unrequested variant of the queried
+ * song, see {@link refuseUnrequestedVariant}) is different from a plain "no
+ * match": it rests on a catalogue entry Spotify positively returned, not on an
+ * empty or odd-looking page, so one bad ranking cannot fabricate it. It is
+ * shared fleet-wide so the other six bots, and this one after three minutes,
+ * stop paying two Spotify calls plus the fall-through (Pasoori: ~3.9 s). Thirty
+ * minutes: a market's catalogue does not gain a missing recording that fast,
+ * yet a wrongly shared refusal only costs a detour through Deezer/YouTube (the
+ * song still plays) and clears within the hour. Far shorter than the 6 h of a
+ * hit, which is a positive identity. A plain "no match" stays in this process
+ * for three minutes: an empty page can be a Spotify blip and must not be
+ * amplified across containers. A refusal reached through a failed original
+ * lookup (provisional) is never shared either.
+ */
+const REFUSAL_TTL_MS = 30 * 60 * 1000;
 
 const SEARCH_CACHE_MAX_ENTRIES = 500;
 
 const searchCache = new Map<
   string,
-  { readonly value: SpotifySearchMatch | null; readonly expiresAt: number }
+  {
+    readonly value: SpotifySearchMatch | null;
+    readonly expiresAt: number;
+    /** False for an unconfirmed (provisional) answer; see {@link searchSpotifyBestSettled}. */
+    readonly settled: boolean;
+  }
 >();
 
 /** Identical concurrent queries in one process share one Spotify request. */
@@ -704,8 +727,12 @@ type SearchOutcome =
       readonly match: SpotifySearchMatch | null;
       /** An unconfirmed variant: kept briefly in L1 only, like "no match". */
       readonly provisional?: boolean;
+      /** Null because an unrequested variant was refused, not because nothing matched. */
+      readonly refused?: boolean;
     }
   | { readonly status: 'failed' };
+
+const refusalSchema = z.object({ refused: z.literal(true) });
 
 const searchMatchSchema = z.object({
   kind: z.enum(['track', 'album', 'artist', 'playlist']),
@@ -736,13 +763,18 @@ export function normaliseSpotifySearchQuery(query: string): string {
   return query.trim().replace(/\s+/gu, ' ').toLowerCase();
 }
 
-function storeSearch(key: string, value: SpotifySearchMatch | null, expiresAt: number): void {
+function storeSearch(
+  key: string,
+  value: SpotifySearchMatch | null,
+  expiresAt: number,
+  settled = true,
+): void {
   searchCache.delete(key);
   if (searchCache.size >= SEARCH_CACHE_MAX_ENTRIES) {
     const oldest = searchCache.keys().next();
     if (oldest.done !== true) searchCache.delete(oldest.value);
   }
-  searchCache.set(key, { value, expiresAt });
+  searchCache.set(key, { value, expiresAt, settled });
 }
 
 /** Test seam: drops the memoised answers and the shared tier. */
@@ -861,17 +893,19 @@ async function searchSpotifyUncached(query: string): Promise<SearchOutcome> {
     const page = await searchPage(query);
     const original = await preferOriginal(query, bestSpotifyMatch(query, page), page);
     // After the original lookup, so a failed lookup (variant kept
-    // provisionally) is refused too. The null is cached like "no match":
-    // this process only, for the short TTL (see searchAndRemember).
+    // provisionally) is refused too. A confirmed refusal is shared for
+    // REFUSAL_TTL_MS; a provisional one stays short and local (see
+    // searchAndRemember).
     const best = refuseUnrequestedVariant(query, original.match);
     const provisional = original.provisional;
+    const refused = original.match !== null && best === null;
     logger.debug(
       best === null
         ? { query, matched: false }
         : { query, matched: true, kind: best.kind, name: best.name },
       'Spotify free-text search',
     );
-    return { status: 'answered', match: best, provisional };
+    return { status: 'answered', match: best, provisional, refused };
   } catch (error) {
     logger.debug({ err: error, query }, 'Spotify free-text search failed');
     return { status: 'failed' };
@@ -882,9 +916,14 @@ async function searchAndRemember(query: string, key: string): Promise<SearchOutc
   const outcome = await searchSpotifyUncached(query);
   if (outcome.status === 'failed') return outcome;
   if (outcome.provisional === true) {
-    storeSearch(key, outcome.match, Date.now() + NO_MATCH_TTL_MS);
+    storeSearch(key, outcome.match, Date.now() + NO_MATCH_TTL_MS, false);
+  } else if (outcome.match === null && outcome.refused === true) {
+    storeSearch(key, null, Date.now() + REFUSAL_TTL_MS);
+    sharedTier?.write(sharedCacheKey('spotify-refusal-v1', key), { refused: true }, REFUSAL_TTL_MS);
   } else if (outcome.match === null) {
-    storeSearch(key, null, Date.now() + NO_MATCH_TTL_MS);
+    // Unsettled: an empty page can be a blip, so it must not seed anything
+    // long-lived (the typed-query alias) either.
+    storeSearch(key, null, Date.now() + NO_MATCH_TTL_MS, false);
   } else {
     storeSearch(key, outcome.match, Date.now() + SEARCH_TTL_MS);
     sharedTier?.write(sharedCacheKey('spotify-search-v4', key), outcome.match, SEARCH_TTL_MS);
@@ -904,20 +943,57 @@ async function searchAndRemember(query: string, key: string): Promise<SearchOutc
  * hours of fall-through for a song.
  */
 export async function searchSpotifyBest(query: string): Promise<SpotifySearchMatch | null> {
-  if (!isSpotifyConfigured()) return null;
+  return (await searchSpotifyBestSettled(query)).match;
+}
+
+/** A Spotify answer, and whether it can be trusted as the final word for this query. */
+export interface SettledSpotifyMatch {
+  readonly match: SpotifySearchMatch | null;
+  /**
+   * False when the answer stands on a failed or unconfirmed step: the request
+   * failed, the original-recording lookup failed (provisional), or Spotify
+   * answered with nothing credible (an empty page can be a blip). A confirmed
+   * variant refusal, a hit and unconfigured Spotify are settled.
+   *
+   * A caller that derives something long-lived from the answer (the
+   * typed-query alias) must not do so from an unsettled one: it would freeze a
+   * transient outage's fall-through for hours.
+   */
+  readonly settled: boolean;
+}
+
+/**
+ * {@link searchSpotifyBest} plus whether the answer is settled. The plain
+ * function delegates here, so autocomplete and other callers are unchanged.
+ */
+export async function searchSpotifyBestSettled(query: string): Promise<SettledSpotifyMatch> {
+  if (!isSpotifyConfigured()) return { match: null, settled: true };
 
   const key = normaliseSpotifySearchQuery(query);
   const local = searchCache.get(key);
-  if (local !== undefined && local.expiresAt > Date.now()) return local.value;
+  if (local !== undefined && local.expiresAt > Date.now()) {
+    return { match: local.value, settled: local.settled };
+  }
 
   if (sharedTier !== undefined) {
-    const shared = await sharedTier.read(sharedCacheKey('spotify-search-v4', key), (raw) => {
-      const parsed = searchMatchSchema.safeParse(raw);
-      return parsed.success ? (parsed.data as SpotifySearchMatch) : undefined;
-    });
+    // Both keys are asked at once: a refusal is stored under its own kind, and
+    // a second serial read would add a Redis round trip to every L1 miss.
+    const [shared, refusal] = await Promise.all([
+      sharedTier.read(sharedCacheKey('spotify-search-v4', key), (raw) => {
+        const parsed = searchMatchSchema.safeParse(raw);
+        return parsed.success ? (parsed.data as SpotifySearchMatch) : undefined;
+      }),
+      sharedTier.read(sharedCacheKey('spotify-refusal-v1', key), (raw) =>
+        refusalSchema.safeParse(raw).success ? true : undefined,
+      ),
+    ]);
     if (shared !== undefined) {
       storeSearch(key, shared.value, shared.expiresAt);
-      return shared.value;
+      return { match: shared.value, settled: true };
+    }
+    if (refusal !== undefined) {
+      storeSearch(key, null, refusal.expiresAt);
+      return { match: null, settled: true };
     }
   }
 
@@ -931,7 +1007,13 @@ export async function searchSpotifyBest(query: string): Promise<SpotifySearchMat
     searchInFlight.set(key, pending);
   }
   const outcome = await pending;
-  return outcome.status === 'answered' ? outcome.match : null;
+  return outcome.status === 'answered'
+    ? {
+        match: outcome.match,
+        settled:
+          outcome.provisional !== true && (outcome.match !== null || outcome.refused === true),
+      }
+    : { match: null, settled: false };
 }
 
 /**

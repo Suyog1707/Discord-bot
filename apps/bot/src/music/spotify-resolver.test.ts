@@ -19,6 +19,7 @@ import {
   normaliseSpotifySearchQuery,
   pickBestSpotifyResult,
   searchSpotifyBest,
+  searchSpotifyBestSettled,
   setSharedSpotifySearchCache,
   type SpotifySearchPage,
 } from './spotify-resolver.js';
@@ -685,22 +686,96 @@ describe('searchSpotifyBest caching', () => {
     expect(redis.get.mock.calls.every(([k]) => !k.includes(':spotify-search-v2:'))).toBe(true);
   });
 
-  it('answers null for a variant-only artist query, in L1 only', async () => {
+  it('answers null for a variant-only artist query and shares the refusal for 30 minutes', async () => {
     const redis = fakeRedis();
     attach(redis);
     const fetchMock = respond(ok(PASOORI_PAGE_ONLY_ACOUSTIC));
     expect(await searchSpotifyBest('Pasoori Ali Sethi')).toBeNull();
     expect(searchCalls(fetchMock)).toBe(2);
-    expect(redis.set).not.toHaveBeenCalled();
-    // The null is remembered briefly in this process...
+    // The refusal goes to its own kind, never into the v4 match kind.
+    expect(redis.set).toHaveBeenCalledTimes(1);
+    const [refusalKey, , mode, ttl] = redis.set.mock.calls[0] as unknown as [
+      string,
+      string,
+      string,
+      number,
+    ];
+    expect(refusalKey).toContain(':spotify-refusal-v1:pasoori ali sethi');
+    expect(mode).toBe('PX');
+    expect(ttl).toBe(30 * 60 * 1000);
     expect(await searchSpotifyBest('pasoori  ali sethi')).toBeNull();
     expect(searchCalls(fetchMock)).toBe(2);
-    // ...so a later correct answer is only ever 3 minutes away, never pinned.
+    // After the 30 minutes (L1 and the Redis envelope alike) it is asked again.
     vi.useFakeTimers();
-    vi.setSystemTime(Date.now() + 4 * 60 * 1000);
+    vi.setSystemTime(Date.now() + 31 * 60 * 1000);
     expect(await searchSpotifyBest('Pasoori Ali Sethi')).toBeNull();
     vi.useRealTimers();
     expect(searchCalls(fetchMock)).toBe(4);
+  });
+
+  it('serves a refusal written by another process with zero Spotify requests', async () => {
+    const store = new Map<string, string>();
+    const shared = {
+      status: 'ready',
+      get: vi.fn((key: string) => Promise.resolve(store.get(key) ?? null)),
+      set: vi.fn((key: string, value: string) => {
+        store.set(key, value);
+        return Promise.resolve('OK');
+      }),
+    };
+    attach(shared);
+    const first = respond(ok(PASOORI_PAGE_ONLY_ACOUSTIC));
+    expect(await searchSpotifyBest('Pasoori Ali Sethi')).toBeNull();
+    expect(searchCalls(first)).toBe(2);
+
+    // A second bot: empty memory, same Redis.
+    clearSpotifySearchCache();
+    attach(shared);
+    const second = respond(ok(PASOORI_PAGE_ONLY_ACOUSTIC));
+    expect(await searchSpotifyBest('pasoori ali sethi')).toBeNull();
+    expect(searchCalls(second)).toBe(0);
+  });
+
+  it('treats a plain no-match as unsettled, from the request and from L1', async () => {
+    respond(ok({}));
+    expect(await searchSpotifyBestSettled('zzzz qqqq')).toEqual({ match: null, settled: false });
+    expect(await searchSpotifyBestSettled('zzzz qqqq')).toEqual({ match: null, settled: false });
+  });
+
+  it('reports settledness: refusal settled, provisional and failed not', async () => {
+    respond(ok(PASOORI_PAGE_ONLY_ACOUSTIC));
+    expect(await searchSpotifyBestSettled('Pasoori Ali Sethi')).toEqual({
+      match: null,
+      settled: true,
+    });
+    // Served again from L1, still settled.
+    expect((await searchSpotifyBestSettled('Pasoori Ali Sethi')).settled).toBe(true);
+
+    clearSpotifySearchCache();
+    variantOnlyFetch('fail');
+    const provisional = await searchSpotifyBestSettled('Song Tyler');
+    expect(provisional).toEqual({ match: null, settled: false });
+    // The provisional answer is remembered in L1 and must stay unsettled there.
+    expect((await searchSpotifyBestSettled('Song Tyler')).settled).toBe(false);
+
+    clearSpotifySearchCache();
+    respond(() => new Response('{}', { status: 503 }));
+    expect(await searchSpotifyBestSettled('anything')).toEqual({ match: null, settled: false });
+  });
+
+  it('ignores a malformed refusal marker', async () => {
+    const bad = JSON.stringify({ expiresAt: Date.now() + 60_000, value: { refused: 'yes' } });
+    const redis = {
+      status: 'ready',
+      get: vi.fn((key: string) =>
+        Promise.resolve(key.includes(':spotify-refusal-v1:') ? bad : null),
+      ),
+      set: vi.fn(() => Promise.resolve('OK')),
+    };
+    attach(redis);
+    const fetchMock = respond(ok(PASOORI_PAGE_ONLY_ACOUSTIC));
+    expect(await searchSpotifyBest('Pasoori Ali Sethi')).toBeNull();
+    expect(searchCalls(fetchMock)).toBe(2);
   });
 
   const variantOnlyFetch = (original: 'ok' | 'fail' | 'same-title') => {
@@ -756,6 +831,8 @@ describe('searchSpotifyBest caching', () => {
     // An artist-named query never adopts the unconfirmed variant (Fix M).
     expect(await searchSpotifyBest('Song Tyler')).toBeNull();
     expect(searchCalls(fetchMock)).toBe(2);
+    // Neither the variant nor its refusal is shared: the lookup that would
+    // have confirmed it failed, so the refusal is unconfirmed too.
     expect(redis.set).not.toHaveBeenCalled();
   });
 });

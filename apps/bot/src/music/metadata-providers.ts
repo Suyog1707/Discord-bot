@@ -123,19 +123,66 @@ function cacheStore(key: string, value: CanonicalTrack | null, expiresAt: number
   cache.set(key, { value, expiresAt });
 }
 
-/** Fetch JSON with a deadline, returning null instead of throwing. */
-async function fetchJson<T>(url: string): Promise<T | null> {
+/** Filled in by a lookup so its caller can tell "no match" from "could not ask". */
+export interface LookupStatus {
+  failed: boolean;
+}
+
+/**
+ * Fetch JSON with a deadline, returning null instead of throwing. `status`, when
+ * given, is marked failed on a timeout, network error or non-2xx answer, which
+ * all look like "nothing found" in the return value.
+ */
+async function fetchJson<T>(
+  url: string,
+  status?: LookupStatus,
+  isAnswer?: (body: unknown) => boolean,
+): Promise<T | null> {
   try {
     const response = await fetch(url, {
       headers: { Accept: 'application/json' },
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
-    if (!response.ok) return null;
-    return (await response.json()) as T;
+    if (!response.ok) {
+      if (status !== undefined) status.failed = true;
+      return null;
+    }
+    const body: unknown = await response.json();
+    // Some catalogues report a rate limit or an error as HTTP 200 with an
+    // error body. That is a failure, not "nothing found".
+    if (isAnswer !== undefined && !isAnswer(body)) {
+      if (status !== undefined) status.failed = true;
+      return null;
+    }
+    return body as T;
   } catch {
+    if (status !== undefined) status.failed = true;
     return null;
   }
 }
+
+/**
+ * After a provider fails (timeout, 5xx, rate limit in a 200 body) it is skipped
+ * for this long and counted as unsettled, so an outage or a rate limit is not
+ * hammered by every /play. Per process, memory only.
+ */
+const PROVIDER_BACKOFF_MS = 45_000;
+const backoffUntil = { deezer: 0, apple: 0 };
+
+/** Deezer search/track bodies: `{data: [...]}` is an answer, `{error: {...}}` is not. */
+const isDeezerSearchAnswer = (body: unknown): boolean =>
+  typeof body === 'object' &&
+  body !== null &&
+  !('error' in body) &&
+  'data' in body &&
+  Array.isArray(body.data);
+const isDeezerTrackAnswer = (body: unknown): boolean =>
+  typeof body === 'object' && body !== null && !('error' in body);
+/** iTunes search always carries a `results` array, even when empty. */
+const isAppleAnswer = (body: unknown): boolean =>
+  typeof body === 'object' &&
+  body !== null &&
+  Array.isArray((body as { results?: unknown }).results);
 
 /* ------------------------------------------------------------------ ranking */
 
@@ -236,24 +283,41 @@ interface ItunesSong {
  * album and a release date but no ISRC, so a track identified here is a
  * candidate for the Deezer enrichment step below.
  */
-export async function lookupAppleMusic(query: string): Promise<CanonicalTrack | null> {
+export async function lookupAppleMusic(
+  query: string,
+  status?: LookupStatus,
+): Promise<CanonicalTrack | null> {
   const key = `apple:${normalise(query)}`;
   const cached = await cacheLookup(key);
   if (cached !== null) return cached.value;
+  // Tracked locally even when the caller does not ask, so a failure is never
+  // cached as "no such song" under the key a typed /play reads.
+  const s = status ?? { failed: false };
+  if (Date.now() < backoffUntil.apple) {
+    s.failed = true;
+    return null;
+  }
 
   const url = new URL(ITUNES_SEARCH);
   url.searchParams.set('term', query);
   url.searchParams.set('entity', 'song');
   url.searchParams.set('limit', String(SEARCH_LIMIT));
 
-  const body = await fetchJson<{ readonly results?: readonly ItunesSong[] }>(url.toString());
+  const body = await fetchJson<{ readonly results?: readonly ItunesSong[] }>(
+    url.toString(),
+    s,
+    isAppleAnswer,
+  );
+  if (s.failed) backoffUntil.apple = Date.now() + PROVIDER_BACKOFF_MS;
   const song = bestOf(query, body?.results ?? [], (item) => ({
     title: item.trackName ?? '',
     artist: item.artistName ?? '',
   }));
 
   if (song?.trackName === undefined || song.artistName === undefined) {
-    cacheSet(key, null);
+    // A failed request is not an answer: caching it would turn an outage into
+    // "no such song" for the whole TTL.
+    if (!s.failed) cacheSet(key, null);
     return null;
   }
 
@@ -327,30 +391,55 @@ function deezerCanonical(track: DeezerTrack): CanonicalTrack | null {
  * is in this layer, so it is not optional — an identification without the
  * strongest identifier is exactly the weaker thing this architecture replaced.
  */
-export async function lookupDeezer(query: string): Promise<CanonicalTrack | null> {
+export async function lookupDeezer(
+  query: string,
+  status?: LookupStatus,
+): Promise<CanonicalTrack | null> {
   const key = `deezer:${normalise(query)}`;
   const cached = await cacheLookup(key);
   if (cached !== null) return cached.value;
+  const s = status ?? { failed: false };
+  if (Date.now() < backoffUntil.deezer) {
+    s.failed = true;
+    return null;
+  }
 
   const url = new URL(DEEZER_SEARCH);
   url.searchParams.set('q', query);
   url.searchParams.set('limit', String(SEARCH_LIMIT));
 
-  const body = await fetchJson<{ readonly data?: readonly DeezerSearchResult[] }>(url.toString());
+  const body = await fetchJson<{ readonly data?: readonly DeezerSearchResult[] }>(
+    url.toString(),
+    s,
+    isDeezerSearchAnswer,
+  );
+  if (s.failed) backoffUntil.deezer = Date.now() + PROVIDER_BACKOFF_MS;
   const hit = bestOf(query, body?.data ?? [], (item) => ({
     title: item.title ?? '',
     artist: item.artist?.name ?? '',
   }));
 
   if (hit?.id === undefined) {
-    cacheSet(key, null);
+    if (!s.failed) cacheSet(key, null);
     return null;
   }
 
-  const full = await fetchJson<DeezerTrack>(`${DEEZER_TRACK}/${String(hit.id)}`);
+  const detail: LookupStatus = { failed: false };
+  const full = await fetchJson<DeezerTrack>(
+    `${DEEZER_TRACK}/${String(hit.id)}`,
+    detail,
+    isDeezerTrackAnswer,
+  );
   // A failed detail lookup still leaves a usable identification, just without
   // the ISRC — better than discarding a good match over one flaky request.
   const track = deezerCanonical(full ?? hit);
+  if (detail.failed) {
+    // The weaker, ISRC-less identity serves this request only. Caching it (L2
+    // for 12 h) would pin it fleet-wide, and the caller must not treat it as a
+    // settled answer.
+    s.failed = true;
+    return track;
+  }
   if (track === null) cacheSet(key, null);
   else cacheSetShared(key, track);
   return track;
@@ -399,32 +488,58 @@ export async function enrichIsrc(track: CanonicalTrack): Promise<CanonicalTrack>
  * answer" and "fall back to searching a playback provider blind".
  */
 export async function identifyCanonicalTrack(query: string): Promise<CanonicalTrack | null> {
-  const trimmed = query.trim();
-  if (trimmed.length === 0) return null;
+  return (await identifyCanonicalTrackSettled(query)).track;
+}
 
+/** An identification, and whether every lookup that could have changed it answered. */
+export interface SettledIdentification {
+  readonly track: CanonicalTrack | null;
+  /**
+   * False when Deezer or Apple errored (and the answer is not Deezer's own
+   * hit). Callers that persist something derived from the result, such as the
+   * typed-query alias, must skip it: a timeout would otherwise be remembered
+   * as "nobody knows this song" or as a weaker, ISRC-less identity.
+   */
+  readonly settled: boolean;
+}
+
+/** {@link identifyCanonicalTrack} with the settled flag; the plain function delegates here. */
+export async function identifyCanonicalTrackSettled(query: string): Promise<SettledIdentification> {
+  const trimmed = query.trim();
+  if (trimmed.length === 0) return { track: null, settled: true };
+
+  const appleStatus: LookupStatus = { failed: false };
+  const deezerStatus: LookupStatus = { failed: false };
+  const thrown: LookupStatus = { failed: false };
   // Both asked at once, Deezer's answer preferred: it is the only one that
   // returns an ISRC, so when both match, the identification that comes back is
   // the stronger one. Asking Apple only once Deezer had come back empty put two
   // catalogue round trips in a row in front of somebody waiting on `/play`.
-  const applePending = lookupAppleMusic(trimmed).catch((error: unknown) => {
+  const applePending = lookupAppleMusic(trimmed, appleStatus).catch((error: unknown) => {
+    thrown.failed = true;
     logger.debug({ err: error, query: trimmed }, 'Apple Music identification failed');
     return null;
   });
-  const deezer = await lookupDeezer(trimmed).catch((error: unknown) => {
+  const deezer = await lookupDeezer(trimmed, deezerStatus).catch((error: unknown) => {
+    thrown.failed = true;
     logger.debug({ err: error, query: trimmed }, 'Deezer identification failed');
     return null;
   });
-  if (deezer !== null) return deezer;
+  // Deezer's hit is the strongest identity available whatever Apple did.
+  if (deezer !== null) return { track: deezer, settled: !deezerStatus.failed };
 
   const apple = await applePending;
-  if (apple !== null) return await enrichIsrc(apple);
+  const settled = !thrown.failed && !appleStatus.failed && !deezerStatus.failed;
+  if (apple !== null) return { track: await enrichIsrc(apple), settled };
 
-  return null;
+  return { track: null, settled };
 }
 
 /** Test seam: drops the memoised catalogue answers. */
 export function clearMetadataCache(): void {
   cache.clear();
+  backoffUntil.deezer = 0;
+  backoffUntil.apple = 0;
   // Test seam: the shared tier is process config, so it is unset here too.
   sharedTier = undefined;
 }

@@ -74,10 +74,12 @@ import {
   isSpotifyUrl,
   isSpotifyWebUrl,
   resolveSpotifyUrl,
-  searchSpotifyBest,
+  normaliseSpotifySearchQuery,
+  searchSpotifyBestSettled,
   setSharedSpotifySearchCache,
 } from './spotify-resolver.js';
 import {
+  canonicalKey,
   canonicalTrack,
   describeCanonical,
   joinedArtists,
@@ -89,7 +91,8 @@ import {
   type PlaybackProvider,
 } from './candidate-matcher.js';
 import { AUTOPLAY_WEIGHTS } from './match-config.js';
-import { identifyCanonicalTrack, setSharedMetadataCache } from './metadata-providers.js';
+import { identifyCanonicalTrackSettled, setSharedMetadataCache } from './metadata-providers.js';
+import { QueryAliasCache, type QueryAlias } from './query-alias.js';
 import {
   resolvePlayback,
   ResolutionCache,
@@ -460,6 +463,12 @@ export class MusicManager {
    */
   readonly #resolutionCache: ResolutionCache<LavalinkCandidate>;
 
+  /**
+   * Typed query -> canonical key of the resolution that answered it, so a
+   * repeat skips every catalogue and playback search. See `query-alias.ts`.
+   */
+  readonly #queryAliases: QueryAliasCache;
+
   /** Redis-backed L2 under the search cache; absent means memory-only. */
   readonly #sharedCache: SharedCacheTier | undefined;
 
@@ -539,6 +548,7 @@ export class MusicManager {
       undefined,
       this.#sharedCache === undefined ? undefined : resolutionAdapter(this.#sharedCache),
     );
+    this.#queryAliases = new QueryAliasCache(this.#sharedCache);
     setSharedMetadataCache(this.#sharedCache);
     setSharedSpotifySearchCache(this.#sharedCache);
 
@@ -3149,6 +3159,26 @@ export class MusicManager {
     // Free text. Identity first, playback second — see `canonical-track.ts`.
     const requestedVariants = requestedVariantsOf(input);
 
+    // A query answered before (by this bot or any other) skips identity and
+    // playback entirely. Only unpinned requests take part, in both directions:
+    // a `source:` pin is answered from its own provider and must neither read
+    // the unpinned answer nor become it. Keyed like the Spotify search cache:
+    // case and spacing folded, version words kept ("pasoori acoustic" is not
+    // "pasoori").
+    const aliasKey = source === 'auto' ? normaliseSpotifySearchQuery(input) : '';
+    if (aliasKey !== '') {
+      // Memory first and synchronously: only a configured Redis is worth an
+      // await in front of the searches below.
+      const alias =
+        this.#queryAliases.peek(aliasKey) ??
+        (this.#queryAliases.hasSharedTier
+          ? await this.#queryAliases.lookupShared(aliasKey)
+          : undefined);
+      const remembered =
+        alias === undefined ? null : await this.#resolveFromAlias(alias, requestedBy);
+      if (remembered !== null) return { tracks: [remembered], playlistName: null };
+    }
+
     // Start the first playback provider's search for the typed text *now*,
     // while Spotify is still being asked what the text means. For a typed
     // query the two used to run back to back (Spotify ~300-450 ms, then the
@@ -3165,7 +3195,12 @@ export class MusicManager {
     // Spotify is the canonical catalogue and the only one of the three that
     // can answer with an album, an artist or a playlist rather than a single
     // track, so it keeps its own path.
-    const hit = await searchSpotifyBest(input);
+    const { match: hit, settled: spotifySettled } = await searchSpotifyBestSettled(input);
+    // Every identity stage before the one that wins must have given a real
+    // answer, not a failure, before the outcome is aliased for six hours: a
+    // Spotify timeout, a provisional refusal or a Deezer/Apple error would
+    // otherwise pin the weaker fall-through answer fleet-wide.
+    let identitySettled = spotifySettled;
     if (hit !== null) {
       try {
         // A track hit already carries the track, so it is not fetched again.
@@ -3173,16 +3208,34 @@ export class MusicManager {
           hit.track === undefined ? undefined : { tracks: [hit.track], collectionName: null };
         // Only a single track is the recording the typed text names; the seed
         // means nothing for a collection's tracks.
-        return await this.#resolveSpotify(
+        const answered = await this.#resolveSpotify(
           hit.url,
           requestedBy,
           source,
           known,
           hit.track === undefined ? undefined : seed,
         );
+        // A collection resolves to other recordings than the text names and
+        // may continue in the background, so only a lone track is aliased.
+        // Spotify hits are aliased too: the spotify-search cache holds the same
+        // 6 h answer, and both are keyed by the same normalised text, so they
+        // age together; the alias just saves the Spotify lookup (and the
+        // speculative search above) on top of the resolution.
+        const [only] = answered.tracks;
+        if (
+          hit.track !== undefined &&
+          only !== undefined &&
+          answered.tracks.length === 1 &&
+          answered.background === undefined &&
+          identitySettled
+        ) {
+          this.#rememberAlias(aliasKey, canonicalKey(canonicalFromSpotify(hit.track)), only);
+        }
+        return answered;
       } catch (error) {
         // The catalogue had a match but nothing playable came of it. The other
         // metadata providers still get their turn below.
+        identitySettled = false;
         logger.debug(
           { err: error, query: input, kind: hit.kind, name: hit.name },
           'Spotify-first resolution fell through',
@@ -3193,17 +3246,26 @@ export class MusicManager {
     // Deezer, then Apple Music. Deezer is asked first because it is the only
     // one of the three that exposes an ISRC, and an identification carrying the
     // strongest identifier is worth more than one that does not.
-    const identified = await identifyCanonicalTrack(input).catch((error: unknown) => {
+    const { track: identified, settled: identifySettled } = await identifyCanonicalTrackSettled(
+      input,
+    ).catch((error: unknown) => {
       logger.debug({ err: error, query: input }, 'Metadata identification failed');
-      return null;
+      return { track: null, settled: false };
     });
+    identitySettled &&= identifySettled;
     if (identified !== null) {
       const track = await this.#resolveIdentified(node, identified, requestedBy, {
         preference: source,
         requestedVariants,
         seed,
       });
-      if (track !== null) return { tracks: [track], playlistName: null };
+      if (track !== null) {
+        if (identitySettled) this.#rememberAlias(aliasKey, canonicalKey(identified), track);
+        return { tracks: [track], playlistName: null };
+      }
+      // Same as the Spotify branch: the identity did not lead to playback, so
+      // what plays next is a weaker fall-through, not the settled answer.
+      identitySettled = false;
       logger.debug(
         { query: input, identifiedAs: describeCanonical(identified) },
         'Identified the track but no provider had a confident match',
@@ -3231,9 +3293,60 @@ export class MusicManager {
       // exactly the evidence this resolution wants.
       seed,
     });
-    if (track !== null) return { tracks: [track], playlistName: null };
+    if (track !== null) {
+      if (identitySettled) this.#rememberAlias(aliasKey, canonicalKey(fromQuery), track);
+      return { tracks: [track], playlistName: null };
+    }
 
     throw new NotFoundError('No reliable playable version of that track was found.');
+  }
+
+  /**
+   * Answer a repeated typed query from its alias and the resolution cache.
+   *
+   * Null on every doubt (no alias, resolution expired or never stored, its
+   * provider no longer allowed), and the caller then resolves normally and
+   * re-learns the alias. The provider check is the one `resolvePlayback` makes
+   * on its own cache hits.
+   */
+  async #resolveFromAlias(
+    alias: QueryAlias,
+    requestedBy: { readonly id: string; readonly name: string },
+  ): Promise<QueuedTrack | null> {
+    const resolved = await this.#resolutionCache.lookup(alias.key);
+    if (resolved === undefined) return null;
+    if (!providerOrderFor('auto', getResolutionSettings()).includes(resolved.provider)) {
+      return null;
+    }
+    // Same overlay as `#queuedFromResolution`: the catalogue's identity over
+    // the upload's own details.
+    return {
+      ...fromLavalinkTrack(resolved.candidate.track, requestedBy),
+      title: alias.title,
+      author: alias.author,
+      artworkUrl: alias.artworkUrl,
+      uri: alias.uri,
+      source: alias.source,
+      playbackSource: resolved.provider,
+    };
+  }
+
+  /**
+   * Remember which resolution answered an unpinned typed query. Never called
+   * for failures or low-confidence results: only a track that came out of
+   * `resolvePlayback` (which caches accepted matches only) gets here, and the
+   * alias points at that cache entry rather than copying it.
+   */
+  #rememberAlias(aliasKey: string, key: string, track: QueuedTrack): void {
+    if (aliasKey === '') return;
+    this.#queryAliases.set(aliasKey, {
+      key,
+      title: track.title,
+      author: track.author,
+      artworkUrl: track.artworkUrl,
+      uri: track.uri,
+      source: track.source,
+    });
   }
 
   /**
