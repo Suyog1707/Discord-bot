@@ -237,6 +237,23 @@ describe('MusicManager.resolve speculative search', () => {
     expect(raw).toHaveLength(1);
   });
 
+  // Fix M: Spotify refuses the variant-only answer (null), no catalogue
+  // identifies it, and the query itself becomes the identity.
+  it('plays the original upload when Spotify has only an unrequested variant', async () => {
+    mocks.searchSpotifyBest.mockResolvedValue(null);
+    mocks.nodeResolve.mockResolvedValue(
+      searchResponse(
+        lavalinkTrack('Pasoori (Acoustic)', 'Ali Sethi - Topic', 'acoustic'),
+        lavalinkTrack('Pasoori - Cover Version', 'Some Singer', 'cover'),
+        lavalinkTrack('Pasoori | Ali Sethi x Shae Gill | Coke Studio', 'Coke Studio', 'orig'),
+      ),
+    );
+
+    const result = await makeManager().resolve('Pasoori Ali Sethi', requestedBy);
+
+    expect(result.tracks[0]?.title).toBe('Pasoori | Ali Sethi x Shae Gill | Coke Studio');
+  });
+
   it('does not seed a Spotify collection hit', async () => {
     mocks.searchSpotifyBest.mockResolvedValue({
       kind: 'album',

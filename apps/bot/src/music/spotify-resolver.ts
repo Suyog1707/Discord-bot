@@ -674,7 +674,7 @@ export function setSharedSpotifySearchCache(tier: SharedCacheTier | undefined): 
  * encoded track), so six hours is cheap insurance against a stale relabel.
  * SHARED_CACHE_VERSION is deliberately not bumped: a new kind adds keys and
  * changes no existing value's shape, so old and new containers can share the
- * namespace during a rolling deploy. The kind is `spotify-search-v2` because
+ * namespace during a rolling deploy. The kind is `spotify-search-v3` because
  * v1 held variant mismatches (see SharedCacheKind).
  */
 const SEARCH_TTL_MS = 6 * 60 * 60 * 1000;
@@ -806,15 +806,62 @@ async function preferOriginal(
   return keep;
 }
 
+/**
+ * Whether the typed text says more than the hit's own title: words left over
+ * once the title's words are removed are, in practice, the artist
+ * ("Pasoori Ali Sethi" against "Pasoori (Acoustic)").
+ */
+function namesMoreThanTitle(query: string, hitName: string): boolean {
+  const words = (value: string): string[] =>
+    value
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+      .split(/\s+/u)
+      .filter((word) => word.length > 0);
+  const title = new Set(words(hitName));
+  return words(query).some((word) => !title.has(word));
+}
+
+/**
+ * The last word on a Spotify identity for a typed query: refuses a version
+ * nobody asked for.
+ *
+ * Spotify's catalogue is per market and does not always hold the recording the
+ * user means (Coke Studio's "Pasoori" is absent from the IN catalogue; only
+ * "Pasoori (Acoustic)" by the same artists is there). When the query names an
+ * artist, asks for no version, and what survives ranking and the original
+ * lookup is still a variant, adopting it plays the wrong recording with full
+ * Spotify authority. Answering null instead hands the query to the Deezer /
+ * Apple identification and then query-as-identity, where YouTube can find the
+ * real upload.
+ *
+ * Deliberately limited to queries that name more than the title: for a bare
+ * "Song" with only "Song (Acoustic)" on offer there is no artist to hold the
+ * recording against, so the variant is still the best available answer (as in
+ * 23607a1). Plain originals by OTHER artists never reach this point: ranking
+ * drops them because their credits do not cover the queried artist words.
+ */
+function refuseUnrequestedVariant(
+  query: string,
+  match: SpotifySearchMatch | null,
+): SpotifySearchMatch | null {
+  if (match === null || (match.kind !== 'track' && match.kind !== 'album')) return match;
+  const requested = requestedVariantsOf(query);
+  if (requested.size > 0) return match;
+  if (introducedHardVariants(match.name, requested).length === 0) return match;
+  return namesMoreThanTitle(query, match.name) ? null : match;
+}
+
 /** One Spotify request, with "no match" and "request failed" told apart. */
 async function searchSpotifyUncached(query: string): Promise<SearchOutcome> {
   try {
     const page = await searchPage(query);
-    const { match: best, provisional } = await preferOriginal(
-      query,
-      bestSpotifyMatch(query, page),
-      page,
-    );
+    const original = await preferOriginal(query, bestSpotifyMatch(query, page), page);
+    // After the original lookup, so a failed lookup (variant kept
+    // provisionally) is refused too. The null is cached like "no match":
+    // this process only, for the short TTL (see searchAndRemember).
+    const best = refuseUnrequestedVariant(query, original.match);
+    const provisional = original.provisional;
     logger.debug(
       best === null
         ? { query, matched: false }
@@ -837,7 +884,7 @@ async function searchAndRemember(query: string, key: string): Promise<SearchOutc
     storeSearch(key, null, Date.now() + NO_MATCH_TTL_MS);
   } else {
     storeSearch(key, outcome.match, Date.now() + SEARCH_TTL_MS);
-    sharedTier?.write(sharedCacheKey('spotify-search-v2', key), outcome.match, SEARCH_TTL_MS);
+    sharedTier?.write(sharedCacheKey('spotify-search-v3', key), outcome.match, SEARCH_TTL_MS);
   }
   return outcome;
 }
@@ -861,7 +908,7 @@ export async function searchSpotifyBest(query: string): Promise<SpotifySearchMat
   if (local !== undefined && local.expiresAt > Date.now()) return local.value;
 
   if (sharedTier !== undefined) {
-    const shared = await sharedTier.read(sharedCacheKey('spotify-search-v2', key), (raw) => {
+    const shared = await sharedTier.read(sharedCacheKey('spotify-search-v3', key), (raw) => {
       const parsed = searchMatchSchema.safeParse(raw);
       return parsed.success ? (parsed.data as SpotifySearchMatch) : undefined;
     });

@@ -211,6 +211,32 @@ describe('rankCandidates — choosing between plausible uploads', () => {
     expect(winner).toBe('Blinding Lights (Chill Remix)');
   });
 
+  // Fix M: with no Spotify identity the query itself is the identity
+  // ("Pasoori Ali Sethi", no artist split, no runtime).
+  it('prefers the original upload over acoustic, cover and remix uploads for a query identity', () => {
+    const fromQuery: CanonicalTrack = canonicalTrack({
+      title: 'Pasoori Ali Sethi',
+      artist: '',
+      durationMs: 0,
+      provider: 'query',
+    });
+    const candidates = [
+      candidate('Pasoori (Acoustic)', 'Ali Sethi - Topic', 200_000),
+      candidate('Pasoori - Cover Version', 'Some Singer', 210_000),
+      candidate('Pasoori - SHNKR VIP Remix', 'SHNKR', 190_000),
+      candidate('Pasoori | Ali Sethi x Shae Gill | Coke Studio S14', 'Coke Studio', 235_000),
+    ];
+    expect(winnerOf(fromQuery, candidates)).toBe(
+      'Pasoori | Ali Sethi x Shae Gill | Coke Studio S14',
+    );
+    // Each variant is marked down as unwanted, not merely outranked by luck.
+    const ranked = rankCandidates(fromQuery, candidates, youtube);
+    for (const entry of ranked) {
+      if (entry.candidate.title.includes('Coke Studio')) continue;
+      expect(entry.reasons.join(' ')).toMatch(/unwanted-/u);
+    }
+  });
+
   it('prefers the studio recording over a live take nobody asked for', () => {
     const winner = winnerOf(wanted, [
       candidate('Blinding Lights (Live at the Super Bowl)', 'The Weeknd - Topic', 205_000),

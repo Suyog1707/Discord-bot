@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { rankSpotifyResults } from '@discord-music/shared';
 import type { Redis } from '@discord-music/shared/redis';
 
 vi.mock('../config/env.js', () => ({
@@ -561,7 +562,7 @@ describe('searchSpotifyBest caching', () => {
     const first = await searchSpotifyBest('tum hi ho');
     expect(redis.set).toHaveBeenCalledTimes(1);
     const [key, payload] = redis.set.mock.calls[0] as unknown as [string, string];
-    expect(key).toBe(sharedCacheKey('spotify-search-v2', 'tum hi ho'));
+    expect(key).toBe(sharedCacheKey('spotify-search-v3', 'tum hi ho'));
 
     clearSpotifySearchCache();
     const second = fakeRedis(payload);
@@ -663,6 +664,45 @@ describe('searchSpotifyBest caching', () => {
     expect(redis.get.mock.calls.every(([k]) => !k.includes(':spotify-search:'))).toBe(true);
   });
 
+  // 23607a1 wrote spotify-search-v2 entries holding "Pasoori (Acoustic)" for
+  // 6 h; the v3 kind must never read them.
+  it('ignores an entry cached under spotify-search-v2', async () => {
+    const stale = JSON.stringify({
+      expiresAt: Date.now() + 60_000,
+      value: { kind: 'track', url: url('track', 'stale'), name: 'Pasoori (Acoustic)', artist: 'x' },
+    });
+    const redis = {
+      status: 'ready',
+      get: vi.fn((key: string) =>
+        Promise.resolve(key.includes(':spotify-search-v2:') ? stale : null),
+      ),
+      set: vi.fn(() => Promise.resolve('OK')),
+    };
+    setSharedSpotifySearchCache(new SharedCacheTier({ redis: () => redis as unknown as Redis }));
+    const fetchMock = respond(ok(PASOORI_PAGE_ONLY_ACOUSTIC));
+    expect(await searchSpotifyBest('Pasoori Ali Sethi')).toBeNull();
+    expect(searchCalls(fetchMock)).toBe(2);
+    expect(redis.get.mock.calls.every(([k]) => !k.includes(':spotify-search-v2:'))).toBe(true);
+  });
+
+  it('answers null for a variant-only artist query, in L1 only', async () => {
+    const redis = fakeRedis();
+    attach(redis);
+    const fetchMock = respond(ok(PASOORI_PAGE_ONLY_ACOUSTIC));
+    expect(await searchSpotifyBest('Pasoori Ali Sethi')).toBeNull();
+    expect(searchCalls(fetchMock)).toBe(2);
+    expect(redis.set).not.toHaveBeenCalled();
+    // The null is remembered briefly in this process...
+    expect(await searchSpotifyBest('pasoori  ali sethi')).toBeNull();
+    expect(searchCalls(fetchMock)).toBe(2);
+    // ...so a later correct answer is only ever 3 minutes away, never pinned.
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.now() + 4 * 60 * 1000);
+    expect(await searchSpotifyBest('Pasoori Ali Sethi')).toBeNull();
+    vi.useRealTimers();
+    expect(searchCalls(fetchMock)).toBe(4);
+  });
+
   const variantOnlyFetch = (original: 'ok' | 'fail' | 'same-title') => {
     const full = (name: string, id: string) => ({
       ...track(name, ['Tyler, The Creator'.split(',')[0] ?? ''], 80, id),
@@ -713,8 +753,173 @@ describe('searchSpotifyBest caching', () => {
     const redis = fakeRedis();
     attach(redis);
     const fetchMock = variantOnlyFetch('fail');
-    expect((await searchSpotifyBest('Song Tyler'))?.name).toBe('Song (Acoustic)');
+    // An artist-named query never adopts the unconfirmed variant (Fix M).
+    expect(await searchSpotifyBest('Song Tyler')).toBeNull();
     expect(searchCalls(fetchMock)).toBe(2);
     expect(redis.set).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * Real Spotify data (market IN, client credentials) for "Pasoori Ali Sethi",
+ * 2026-12-02. `popularity` is absent from every item: Spotify stopped sending
+ * it. The Coke Studio original by Ali Sethi and Shae Gill is not in this
+ * catalogue.
+ */
+const fixtureTrack = (name: string, artists: readonly string[], id: string) => ({
+  name,
+  artists: artists.map((entry) => ({ name: entry })),
+  external_urls: { spotify: url('track', id) },
+});
+
+const PASOORI_PAGE: SpotifySearchPage = {
+  tracks: {
+    items: [
+      fixtureTrack('Pasoori', ['All India Permit'], 'permit'),
+      fixtureTrack('Pasoori (Acoustic)', ['Ali Sethi', 'Shae Gill', 'Noah Georgeson'], 'ac'),
+      fixtureTrack('Pasoori Nu (From "Satyaprem Ki Katha")', ['Arijit Singh', 'Tulsi Kumar'], 'nu'),
+      fixtureTrack('Pasoori - Cover Version', ['Yash Tiwari'], 'cover'),
+      fixtureTrack('Pasoori (Lofi) [Instrumental Version]', ['Backing Business'], 'inst'),
+      fixtureTrack('Pasoori - SHNKR VIP Remix', ['SHNKR'], 'vip'),
+      fixtureTrack('Chan Kithan', ['Ali Sethi'], 'chan'),
+    ],
+  },
+  albums: {
+    items: [
+      {
+        name: 'Pasoori (Acoustic)',
+        artists: [{ name: 'Ali Sethi' }],
+        album_type: 'single',
+        external_urls: { spotify: url('album', 'ac-album') },
+      },
+    ],
+  },
+};
+
+/** The `track:Pasoori artist:Ali Sethi` lookup: only the acoustic. */
+const PASOORI_PAGE_ONLY_ACOUSTIC = {
+  tracks: {
+    items: [
+      {
+        ...fixtureTrack('Pasoori (Acoustic)', ['Ali Sethi', 'Shae Gill', 'Noah Georgeson'], 'ac'),
+        id: 'ac',
+        duration_ms: 200_000,
+        album: { name: 'Pasoori (Acoustic)', images: [] },
+        external_ids: {},
+      },
+    ],
+  },
+};
+
+describe('Fix M: no Spotify identity for a variant-only artist query', () => {
+  beforeEach(() => {
+    clearSpotifySearchCache();
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  const pasooriFetch = () => {
+    const fetchMock = vi.fn((input: string | URL | Request) => {
+      const target =
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (target.includes('/api/token')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ access_token: 'tok', expires_in: 3600 }), { status: 200 }),
+        );
+      }
+      const body = target.includes(encodeURIComponent('track:'))
+        ? PASOORI_PAGE_ONLY_ACOUSTIC
+        : PASOORI_PAGE;
+      return Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    return fetchMock;
+  };
+
+  it('does not score the other artist\'s plain "Pasoori" for the queried artist', () => {
+    const urls = (query: string): string[] =>
+      rankSpotifyResults(query, PASOORI_PAGE).map((hit) => hit.url);
+    expect(urls('Pasoori Ali Sethi')).not.toContain(url('track', 'permit'));
+    expect(urls('Pasoori Ali Sethi')[0]).toBe(url('track', 'ac'));
+  });
+
+  it.each(['Pasoori Ali Sethi', 'Ali Sethi Pasoori', '  pasoori   ALI sethi '])(
+    'answers null for %j so the caller falls through',
+    async (query) => {
+      const fetchMock = pasooriFetch();
+      expect(await searchSpotifyBest(query)).toBeNull();
+      expect(fetchMock.mock.calls.filter(([u]) => (u as string).includes('/search'))).toHaveLength(
+        2,
+      );
+    },
+  );
+
+  it('still honours an explicit request for the acoustic version', async () => {
+    pasooriFetch();
+    expect((await searchSpotifyBest('pasoori acoustic'))?.name).toBe('Pasoori (Acoustic)');
+    clearSpotifySearchCache();
+    expect((await searchSpotifyBest('Ali Sethi Pasoori acoustic'))?.name).toBe(
+      'Pasoori (Acoustic)',
+    );
+  });
+
+  // No artist in the query: nothing to hold the recording against, so the
+  // best available answer stands, exactly as in 23607a1.
+  it('keeps a variant for a title-only query when it is the only credible hit', async () => {
+    const only = { tracks: { items: [PASOORI_PAGE_ONLY_ACOUSTIC.tracks.items[0]] } };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL | Request) =>
+        Promise.resolve(
+          (input as string).includes('/api/token')
+            ? new Response(JSON.stringify({ access_token: 'tok', expires_in: 3600 }), {
+                status: 200,
+              })
+            : new Response(JSON.stringify(only), { status: 200 }),
+        ),
+      ),
+    );
+    expect((await searchSpotifyBest('Pasoori'))?.name).toBe('Pasoori (Acoustic)');
+  });
+});
+
+describe('popularity absent from Spotify items', () => {
+  const bare = (name: string, artists: readonly string[], id: string) =>
+    fixtureTrack(name, artists, id);
+
+  it('scores finitely and keeps Spotify order among ties', () => {
+    const page: SpotifySearchPage = {
+      tracks: {
+        items: [
+          bare('Believer', ['A'], 'a'),
+          bare('Believer', ['B'], 'b'),
+          bare('Believer', ['C'], 'c'),
+        ],
+      },
+      artists: { items: [{ name: 'Believer', external_urls: { spotify: url('artist', 'x') } }] },
+    };
+    const first = rankSpotifyResults('Believer', page).map((hit) => hit.url);
+    // The exact artist's kind bonus leads; the tied tracks keep Spotify's order.
+    expect(first).toEqual([
+      url('artist', 'x'),
+      url('track', 'a'),
+      url('track', 'b'),
+      url('track', 'c'),
+    ]);
+    expect(rankSpotifyResults('Believer', page).map((hit) => hit.url)).toEqual(first);
+  });
+
+  it('ignores a non-numeric popularity instead of producing NaN', () => {
+    const page = {
+      tracks: {
+        items: [
+          { ...bare('Believer', ['A'], 'a'), popularity: Number.NaN },
+          { ...bare('Believer', ['B'], 'b'), popularity: 80 },
+        ],
+      },
+    } as SpotifySearchPage;
+    expect(rankSpotifyResults('Believer', page).map((hit) => hit.url)[0]).toBe(url('track', 'b'));
   });
 });

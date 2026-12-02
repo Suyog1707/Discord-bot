@@ -24,7 +24,7 @@
  */
 import { canonicalTrack, normaliseIsrc, type CanonicalTrack } from './canonical-track.js';
 import { sharedCacheKey, type SharedCacheTier } from './shared-cache.js';
-import { requestedVariantsOf } from './candidate-matcher.js';
+import { introducedHardVariants, requestedVariantsOf } from '@discord-music/shared';
 import { z } from 'zod';
 
 import { getLogger } from '../lib/logger.js';
@@ -150,13 +150,6 @@ function normalise(value: string): string {
 }
 
 /**
- * Penalty for a catalogue result that is a version of the song nobody asked
- * for. Large enough to demote it beneath any plain match, small enough that it
- * still wins when it is the only credible answer.
- */
-const UNREQUESTED_VARIANT_PENALTY = 1;
-
-/**
  * How well a catalogue result answers the typed query.
  *
  * Deliberately simple, and deliberately not "the first result". These endpoints
@@ -183,6 +176,15 @@ function relevance(
   const wanted = normalise(query).split(' ').filter(Boolean);
   if (wanted.length === 0) return 0;
 
+  // A version nobody asked for is not this song's identity: it is refused, not
+  // merely demoted. A catalogue's "Pasoori (Acoustic)" adopted as the canonical
+  // track would make the playback layer hunt for the acoustic recording. A
+  // refusal falls through to the next catalogue and then to query-as-identity,
+  // where the YouTube matcher can find the original. (A demotion by a fixed
+  // penalty was already a refusal in practice, because a full word overlap
+  // scores exactly 1 and the penalty took it to 0; this says so outright.)
+  if (introducedHardVariants(title, requested).length > 0) return 0;
+
   const haystack = `${normalise(title)} ${normalise(artist)}`;
   const hits = wanted.filter((word) => haystack.includes(word)).length;
   const overlap = hits / wanted.length;
@@ -192,10 +194,7 @@ function relevance(
   // the whole title beats "Blinding Lights" when "lights" is what was typed.
   const exact = normalise(title) === normalise(query) ? 1 : 0;
 
-  const introduced = [...requestedVariantsOf(title)].filter((mark) => !requested.has(mark));
-  const penalty = introduced.length > 0 ? UNREQUESTED_VARIANT_PENALTY : 0;
-
-  return overlap + exact - penalty;
+  return overlap + exact;
 }
 
 function bestOf<T>(

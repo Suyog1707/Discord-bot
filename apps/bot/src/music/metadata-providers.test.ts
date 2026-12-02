@@ -232,3 +232,71 @@ describe('shared metadata cache: Deezer split', () => {
     expect(redis.set).not.toHaveBeenCalled();
   });
 });
+
+describe('unrequested variants are not adopted as identity (Fix M)', () => {
+  beforeEach(() => {
+    clearMetadataCache();
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const acousticOnly = (): void => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL) => {
+        const url = new URL(String(input));
+        if (url.hostname === 'api.deezer.com') {
+          return Promise.resolve(
+            json({
+              data: [
+                {
+                  id: 5,
+                  title: 'Pasoori (Acoustic)',
+                  duration: 200,
+                  artist: { name: 'Ali Sethi' },
+                },
+                {
+                  id: 6,
+                  title: 'Pasoori - Cover Version',
+                  duration: 190,
+                  artist: { name: 'Ali Sethi' },
+                },
+              ],
+            }),
+          );
+        }
+        return Promise.resolve(
+          json({
+            results: [
+              {
+                trackId: 7,
+                trackName: 'Pasoori (Acoustic)',
+                artistName: 'Ali Sethi',
+                trackTimeMillis: 200_000,
+              },
+              {
+                trackId: 8,
+                trackName: 'Pasoori - SHNKR VIP Remix',
+                artistName: 'Ali Sethi',
+                trackTimeMillis: 180_000,
+              },
+            ],
+          }),
+        );
+      }),
+    );
+  };
+
+  it('returns null when only variants exist, so query-as-identity takes over', async () => {
+    acousticOnly();
+    expect(await identifyCanonicalTrack('Pasoori Ali Sethi')).toBeNull();
+  });
+
+  it('still identifies the variant when the query asked for it', async () => {
+    acousticOnly();
+    expect((await identifyCanonicalTrack('pasoori acoustic Ali Sethi'))?.title).toBe(
+      'Pasoori (Acoustic)',
+    );
+  });
+});

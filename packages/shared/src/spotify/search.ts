@@ -219,6 +219,17 @@ function resultIdentities(hit: SpotifySearchHit): readonly string[] {
 }
 
 /**
+ * The popularity tiebreak, 0..1. Spotify stopped returning `popularity` in
+ * 2026, so it is routinely absent: anything that is not a finite number counts
+ * as 0, never NaN (a NaN score would make the sort order undefined). With every
+ * score tied, the stable sort keeps Spotify's own order.
+ */
+function popularityBonus(popularity: number | null | undefined): number {
+  if (typeof popularity !== 'number' || !Number.isFinite(popularity)) return 0;
+  return Math.min(Math.max(popularity, 0), 100) / 100;
+}
+
+/**
  * Every credible result across every kind Spotify returned, most relevant
  * first. Relevance is tiers of exactness first, kind and popularity only as
  * tiebreakers — never "blindly the first result".
@@ -237,7 +248,7 @@ export function rankSpotifyResults(
     name: string | undefined,
     artist: string | null,
     url: string | undefined,
-    popularity: number,
+    popularity: number | null | undefined,
     albumType?: string,
     credited: readonly string[] = [],
   ): void => {
@@ -251,8 +262,7 @@ export function rankSpotifyResults(
       artist,
       tier: text,
       credited: credited.map((entry) => normalise(entry)).filter((entry) => entry.length > 0),
-      score:
-        text + kindBonus(kind, albumType, text === TIER_EXACT) + Math.min(popularity, 100) / 100,
+      score: text + kindBonus(kind, albumType, text === TIER_EXACT) + popularityBonus(popularity),
     });
   };
 
@@ -263,7 +273,7 @@ export function rankSpotifyResults(
       track.name,
       (track.artists ?? []).map((entry) => entry.name ?? '').join(', ') || null,
       track.external_urls?.spotify,
-      track.popularity ?? 0,
+      track.popularity,
       undefined,
       (track.artists ?? []).map((entry) => entry.name ?? ''),
     );
@@ -282,7 +292,7 @@ export function rankSpotifyResults(
   }
   for (const artist of page.artists?.items ?? []) {
     if (artist == null) continue;
-    consider('artist', artist.name, null, artist.external_urls?.spotify, artist.popularity ?? 0);
+    consider('artist', artist.name, null, artist.external_urls?.spotify, artist.popularity);
   }
   for (const playlist of page.playlists?.items ?? []) {
     if (playlist == null) continue;
