@@ -13,7 +13,7 @@
  * so per-process, which is exactly what it was before the move.
  */
 import { UpstreamError, ValidationError } from '../errors/index.js';
-import { baseTitleOf, introducedHardVariants, requestedVariantsOf } from './variants.js';
+import { introducedHardVariants, requestedVariantsOf, songFamilyKey } from './variants.js';
 
 export interface SpotifyCredentials {
   readonly clientId: string;
@@ -311,7 +311,7 @@ export function rankSpotifyResults(
     const isRecording = (hit: ScoredHit): boolean => hit.kind === 'track' || hit.kind === 'album';
     const isVersioned = (hit: ScoredHit): boolean =>
       isRecording(hit) && introducedHardVariants(hit.name, requested).length > 0;
-    const familyKey = (hit: ScoredHit): string => `${hit.kind}:${normalise(baseTitleOf(hit.name))}`;
+    const familyKey = (hit: ScoredHit): string => `${hit.kind}:${songFamilyKey(hit.name)}`;
     const raised = new Map<number, number>();
     for (const hit of scored) {
       if (!isVersioned(hit)) continue;

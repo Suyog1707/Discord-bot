@@ -32,10 +32,12 @@ const logger = getLogger('shared-cache');
 export const SHARED_CACHE_VERSION = 'v1';
 
 /**
- * `spotify-search-v3`: the Spotify free-text ranking used to let a variant
+ * `spotify-search-v4`: the Spotify free-text ranking used to let a variant
  * ("Pasoori (Acoustic)") win a plain query (v1 -> v2), and v2 still kept it
  * when no original by the queried artist exists in the market (v2 -> v3, now
- * answered null so YouTube finds the original). Those answers are cached for
+ * answered null so YouTube finds the original), and v3 could still hold a
+ * variant (or null) that the original lookup now replaces with the real
+ * original under a credited or remastered title (v3 -> v4). Those answers are cached for
  * six hours in Redis. Renaming just this kind orphans them. Bumping
  * SHARED_CACHE_VERSION instead would also throw away every Lavalink search and
  * resolution entry, which are expensive to rebuild and not wrong: resolutions
@@ -44,7 +46,7 @@ export const SHARED_CACHE_VERSION = 'v1';
  * plain query. Old containers keep reading the old kind during a rolling
  * deploy, which only delays the fix for them.
  */
-export type SharedCacheKind = 'search' | 'resolve' | 'meta' | 'spotify-search-v3';
+export type SharedCacheKind = 'search' | 'resolve' | 'meta' | 'spotify-search-v4';
 
 /** Past this a key is hashed: Redis keys are binary-safe but huge ones are costly. */
 const MAX_PLAIN_KEY_LENGTH = 200;

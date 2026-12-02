@@ -96,3 +96,82 @@ export function baseTitleOf(title: string): string {
     .replace(/\s+/gu, ' ')
     .trim();
 }
+
+/*
+ * All patterns below run on a title whose whitespace is already collapsed to
+ * single spaces, so they use a literal space (never `\s+`) and cannot backtrack
+ * quadratically on long whitespace runs.
+ */
+
+/**
+ * A credit clause inside brackets or after a dash: "feat. X", "ft X",
+ * "featuring X", and, in brackets only, "with X". The clause names who else
+ * performs on the SAME recording.
+ */
+const CREDIT_START = String.raw`(?:feat|ft|featuring)\b\.?`;
+
+/**
+ * A re-mastering note, used only inside a bracket or dash clause: "Remastered",
+ * "2013 Remaster", "Remastered 2011", "Remastered Version", "Digital(ly)
+ * Remaster(ed)", "2001 Remastered Edition", "2011 - Remaster". The same
+ * performance, re-mastered. Anniversary forms are not handled.
+ */
+const REMASTER_NOTE = String.raw`(?:\d{4}(?: [-–—])? )?(?:digitall?y )?(?:digital )?remaster(?:ed)?(?: (?:version|edition))?(?: \d{4})?(?: (?:version|edition))?`;
+
+const BRACKETED_SAME_RECORDING = new RegExp(
+  String.raw`[([{] ?(?:(?:${CREDIT_START}|with )[^)\]}]*|${REMASTER_NOTE}) ?[)\]}]`,
+  'giu',
+);
+const DASHED_SAME_RECORDING = new RegExp(
+  String.raw` [-–—] (?:${CREDIT_START}.*|${REMASTER_NOTE})$`,
+  'iu',
+);
+/** Unbracketed, undashed: only the unmistakable "feat." / "ft." / "featuring". */
+const BARE_CREDIT = / (?:feat\.|ft\.|featuring) .*$/iu;
+/** Unbracketed: the word alone, never a year ("Party Like 1999 Remastered"). */
+const BARE_REMASTER = / (?:digitall?y )?remaster(?:ed)?(?: (?:version|edition))?$/iu;
+
+/**
+ * A title reduced to the identity of its RECORDING: case-folded, punctuation
+ * and extra whitespace gone, and everything that does not change the
+ * recording removed.
+ *
+ * Stripped (same performance, different label on it):
+ * - credit clauses: "(feat. Sia)", "[ft. X]", "(with X)", "- feat. X",
+ *   a bare trailing "feat. X";
+ * - re-mastering notes: "- 2013 Remaster", "(Remastered 2011)", "- Remastered",
+ *   "(Remastered Version)", "(2009 Remaster)".
+ *
+ * Deliberately NOT stripped: radio edit, extended mix, edit, single/album
+ * version, mono/stereo (different edits or mixes, so the title is not the same
+ * recording) and every hard variant (live, acoustic, remix, ...). A bracketed
+ * "(With You)" is read as a credit; the artist check at the call sites keeps
+ * that from matching a different artist's song. "Titanium" and "Titanium
+ * Heart" stay different keys: only whole clauses are removed, never words.
+ */
+export function recordingTitleKey(title: string): string {
+  let text = title.replace(/\s+/gu, ' ').trim().replace(BRACKETED_SAME_RECORDING, ' ').trim();
+  // A suffix can chain ("Song - Remastered 2011 (feat. X)"): repeat to a fixpoint.
+  for (let previous = ''; previous !== text;) {
+    previous = text;
+    text = text
+      .replace(DASHED_SAME_RECORDING, '')
+      .replace(BARE_CREDIT, '')
+      .replace(BARE_REMASTER, '');
+  }
+  return text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/gu, ' ')
+    .trim();
+}
+
+/**
+ * The key a song's versions share: `recordingTitleKey` of the title with all
+ * version decoration (`baseTitleOf`) removed. "Hotel California - Live 1994",
+ * "Hotel California - 2013 Remaster" and "Hotel California (feat. X)" share
+ * one key.
+ */
+export function songFamilyKey(title: string): string {
+  return recordingTitleKey(baseTitleOf(title));
+}

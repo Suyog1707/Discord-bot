@@ -14,6 +14,7 @@ import {
   baseTitleOf,
   introducedHardVariants,
   rankSpotifyResults,
+  recordingTitleKey,
   requestedVariantsOf,
   searchSpotifySuggestions as sharedSpotifySuggestions,
   spotifyApiGet,
@@ -674,8 +675,8 @@ export function setSharedSpotifySearchCache(tier: SharedCacheTier | undefined): 
  * encoded track), so six hours is cheap insurance against a stale relabel.
  * SHARED_CACHE_VERSION is deliberately not bumped: a new kind adds keys and
  * changes no existing value's shape, so old and new containers can share the
- * namespace during a rolling deploy. The kind is `spotify-search-v3` because
- * v1 held variant mismatches (see SharedCacheKind).
+ * namespace during a rolling deploy. The kind is `spotify-search-v4` because
+ * older kinds held variant mismatches (see SharedCacheKind).
  */
 const SEARCH_TTL_MS = 6 * 60 * 60 * 1000;
 
@@ -756,7 +757,9 @@ export function clearSpotifySearchCache(): void {
  * plain "Song Artist"), the original may simply have been missing from the
  * first page of results. Look once more for the title without its version
  * marker and take that hit only if it is the same song by the same primary
- * artist with no unrequested variant; otherwise keep the first answer.
+ * artist with no unrequested variant; otherwise keep the first answer. "Same
+ * song" is `recordingTitleKey`, so "Titanium (feat. Sia)" and "Hotel California
+ * - 2013 Remaster" count as the original, "Titanium Heart" does not.
  *
  * Skipped when the query asked for any version at all, and when stripping the
  * marker leaves the title unchanged ("Live Forever" is the real name). Never
@@ -793,7 +796,7 @@ async function preferOriginal(
     if (
       better?.kind === 'track' &&
       introducedHardVariants(better.name, requested).length === 0 &&
-      better.name.trim().toLowerCase() === baseTitle.toLowerCase() &&
+      recordingTitleKey(better.name) === recordingTitleKey(baseTitle) &&
       (primaryArtist === '' ||
         (better.artist ?? '').toLowerCase().includes(primaryArtist.toLowerCase()))
     ) {
@@ -884,7 +887,7 @@ async function searchAndRemember(query: string, key: string): Promise<SearchOutc
     storeSearch(key, null, Date.now() + NO_MATCH_TTL_MS);
   } else {
     storeSearch(key, outcome.match, Date.now() + SEARCH_TTL_MS);
-    sharedTier?.write(sharedCacheKey('spotify-search-v3', key), outcome.match, SEARCH_TTL_MS);
+    sharedTier?.write(sharedCacheKey('spotify-search-v4', key), outcome.match, SEARCH_TTL_MS);
   }
   return outcome;
 }
@@ -908,7 +911,7 @@ export async function searchSpotifyBest(query: string): Promise<SpotifySearchMat
   if (local !== undefined && local.expiresAt > Date.now()) return local.value;
 
   if (sharedTier !== undefined) {
-    const shared = await sharedTier.read(sharedCacheKey('spotify-search-v3', key), (raw) => {
+    const shared = await sharedTier.read(sharedCacheKey('spotify-search-v4', key), (raw) => {
       const parsed = searchMatchSchema.safeParse(raw);
       return parsed.success ? (parsed.data as SpotifySearchMatch) : undefined;
     });

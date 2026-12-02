@@ -562,7 +562,7 @@ describe('searchSpotifyBest caching', () => {
     const first = await searchSpotifyBest('tum hi ho');
     expect(redis.set).toHaveBeenCalledTimes(1);
     const [key, payload] = redis.set.mock.calls[0] as unknown as [string, string];
-    expect(key).toBe(sharedCacheKey('spotify-search-v3', 'tum hi ho'));
+    expect(key).toBe(sharedCacheKey('spotify-search-v4', 'tum hi ho'));
 
     clearSpotifySearchCache();
     const second = fakeRedis(payload);
@@ -882,6 +882,98 @@ describe('Fix M: no Spotify identity for a variant-only artist query', () => {
       ),
     );
     expect((await searchSpotifyBest('Pasoori'))?.name).toBe('Pasoori (Acoustic)');
+  });
+});
+
+describe('Fix N: the original is adopted under its real catalogue title', () => {
+  beforeEach(() => {
+    clearSpotifySearchCache();
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const full = (name: string, artists: readonly string[], id: string) => ({
+    ...fixtureTrack(name, artists, id),
+    id,
+    duration_ms: 200_000,
+    album: { name: 'A', images: [] },
+    external_ids: {},
+  });
+
+  /** First page `first`, and the `track:` lookup answering `lookup`. */
+  const stubPages = (first: readonly unknown[], lookup: readonly unknown[]) => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL | Request) => {
+        const target =
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (target.includes('/api/token')) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ access_token: 'tok', expires_in: 3600 }), {
+              status: 200,
+            }),
+          );
+        }
+        const items = target.includes(encodeURIComponent('track:')) ? lookup : first;
+        return Promise.resolve(
+          new Response(JSON.stringify({ tracks: { items } }), { status: 200 }),
+        );
+      }),
+    );
+  };
+
+  it('adopts "Titanium (feat. Sia)" when only the Alesso remix is on the first page', async () => {
+    stubPages(
+      [full('Titanium - Alesso Remix', ['David Guetta', 'Sia', 'Alesso'], 'remix')],
+      [full('Titanium (feat. Sia)', ['David Guetta', 'Sia'], 'orig')],
+    );
+    expect((await searchSpotifyBest('Titanium David Guetta Alesso'))?.name).toBe(
+      'Titanium (feat. Sia)',
+    );
+  });
+
+  it('adopts the remaster when only the live recording is on the first page', async () => {
+    stubPages(
+      [full('Hotel California - Live 1994', ['Eagles'], 'live')],
+      [full('Hotel California - 2013 Remaster', ['Eagles'], 'orig')],
+    );
+    expect((await searchSpotifyBest('Hotel California Eagles'))?.name).toBe(
+      'Hotel California - 2013 Remaster',
+    );
+  });
+
+  it('does not adopt a different song that shares the words', async () => {
+    stubPages(
+      [full('Titanium - Alesso Remix', ['David Guetta', 'Sia', 'Alesso'], 'remix')],
+      [full('Titanium Heart', ['David Guetta'], 'heart')],
+    );
+    expect(await searchSpotifyBest('Titanium David Guetta Alesso')).toBeNull();
+  });
+
+  it('does not adopt a lookup hit that is itself a variant', async () => {
+    stubPages(
+      [full('Titanium - Alesso Remix', ['David Guetta', 'Sia', 'Alesso'], 'remix')],
+      [full('Titanium (feat. Sia) [Live]', ['David Guetta'], 'live')],
+    );
+    expect(await searchSpotifyBest('Titanium David Guetta Alesso')).toBeNull();
+  });
+
+  it('still answers null for the Pasoori page', async () => {
+    stubPages(PASOORI_PAGE.tracks?.items ?? [], PASOORI_PAGE_ONLY_ACOUSTIC.tracks.items);
+    expect(await searchSpotifyBest('Pasoori Ali Sethi')).toBeNull();
+  });
+
+  it('raises a "(feat. X)" original above its remix sibling on the same page', () => {
+    const page: SpotifySearchPage = {
+      tracks: {
+        items: [
+          track('Titanium - Alesso Remix', ['David Guetta', 'Alesso'], 90, 'remix'),
+          track('Titanium (feat. Sia)', ['David Guetta', 'Sia'], 50, 'orig'),
+        ],
+      },
+    };
+    expect(pickBestSpotifyResult('Titanium David Guetta', page)?.url).toBe(url('track', 'orig'));
   });
 });
 
