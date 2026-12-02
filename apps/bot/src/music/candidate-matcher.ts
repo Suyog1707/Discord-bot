@@ -34,6 +34,8 @@
  * provider found, and SoundCloud and YouTube differ only by the weights they
  * are scored with.
  */
+import { HARD_VARIANTS, RAW_VARIANT_PATTERNS, requestedVariantsOf } from '@discord-music/shared';
+
 import { identityOf } from '../ai/identity.js';
 import { joinedArtists, normaliseIsrc, type CanonicalTrack } from './canonical-track.js';
 import {
@@ -321,64 +323,9 @@ const NON_MUSIC_CHANNEL: readonly RegExp[] = [
   /\btv\s*series\b/iu,
 ];
 
-/** Variants that mean a different recording rather than a different master. */
-const HARD_VARIANTS = new Set([
-  'live',
-  'cover',
-  'karaoke',
-  'instrumental',
-  'remix',
-  'acoustic',
-  'unplugged',
-  'mashup',
-  'nightcore',
-  'sped-up',
-  'slowed',
-  'reverb',
-  'lofi',
-]);
-
-/**
- * Word-boundary patterns for the variant markers, scanned against raw titles
- * and raw user queries.
- *
- * `identityOf` alone is not enough: it strips a whole bracket group when the
- * group contains noise words, so "(Official Remix Audio)" loses its `remix`
- * marker along with the "official" and "audio" — and the remix then looks
- * identical to the original. Scanning raw text recovers exactly those, and the
- * union of the two is what gets compared.
- */
-const RAW_VARIANT_PATTERNS: readonly (readonly [string, RegExp])[] = [
-  ['remix', /\bremix(?:ed)?\b/iu],
-  ['live', /\blive\b/iu],
-  ['acoustic', /\bacoustic\b/iu],
-  ['unplugged', /\bunplugged\b/iu],
-  ['cover', /\bcover\b/iu],
-  ['instrumental', /\binstrumental\b/iu],
-  ['karaoke', /\bkaraoke\b/iu],
-  ['sped-up', /\bsped[\s-]*up\b/iu],
-  ['slowed', /\bslowed\b/iu],
-  ['reverb', /\breverb\b/iu],
-  ['mashup', /\bmash[\s-]?up\b/iu],
-  ['lofi', /\blo[\s-]?fi\b/iu],
-  ['nightcore', /\bnightcore\b/iu],
-];
-
-/**
- * Version markers the user typed for themselves.
- *
- * "Song X remix" and "Song X live" are requests, not accidents. Without this
- * the resolver would penalise the very thing that was asked for and hand back
- * the studio original — the same class of silent substitution as playing a
- * scene, just in the other direction.
- */
-export function requestedVariantsOf(rawQuery: string): ReadonlySet<string> {
-  const found = new Set<string>();
-  for (const [marker, pattern] of RAW_VARIANT_PATTERNS) {
-    if (pattern.test(rawQuery)) found.add(marker);
-  }
-  return found;
-}
+// HARD_VARIANTS, RAW_VARIANT_PATTERNS and requestedVariantsOf live in
+// @discord-music/shared so the Spotify ranking reads variants the same way.
+export { requestedVariantsOf };
 
 /**
  * Variant markers for one side of the comparison: what `identityOf` found, plus

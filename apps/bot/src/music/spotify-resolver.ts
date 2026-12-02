@@ -11,7 +11,10 @@
  * effort fallback.
  */
 import {
+  baseTitleOf,
+  introducedHardVariants,
   rankSpotifyResults,
+  requestedVariantsOf,
   searchSpotifySuggestions as sharedSpotifySuggestions,
   spotifyApiGet,
   spotifyAppToken,
@@ -649,9 +652,9 @@ export function bestSpotifyMatch(
   return isWholeTrack(raw) ? { ...best, track: toMeta(raw) } : best;
 }
 
-async function searchPage(query: string): Promise<SpotifySearchPage> {
+async function searchPage(query: string, spotifyQuery = query): Promise<SpotifySearchPage> {
   return catalogueGet<SpotifySearchPage>(
-    `/search?type=track,album,artist,playlist&limit=10&q=${encodeURIComponent(query)}`,
+    `/search?type=track,album,artist,playlist&limit=10&q=${encodeURIComponent(spotifyQuery)}`,
   );
 }
 
@@ -671,7 +674,8 @@ export function setSharedSpotifySearchCache(tier: SharedCacheTier | undefined): 
  * encoded track), so six hours is cheap insurance against a stale relabel.
  * SHARED_CACHE_VERSION is deliberately not bumped: a new kind adds keys and
  * changes no existing value's shape, so old and new containers can share the
- * namespace during a rolling deploy.
+ * namespace during a rolling deploy. The kind is `spotify-search-v2` because
+ * v1 held variant mismatches (see SharedCacheKind).
  */
 const SEARCH_TTL_MS = 6 * 60 * 60 * 1000;
 
@@ -694,7 +698,12 @@ const searchInFlight = new Map<string, Promise<SearchOutcome>>();
 
 /** What a Spotify search yielded; `failed` is kept apart so it is never cached. */
 type SearchOutcome =
-  | { readonly status: 'answered'; readonly match: SpotifySearchMatch | null }
+  | {
+      readonly status: 'answered';
+      readonly match: SpotifySearchMatch | null;
+      /** An unconfirmed variant: kept briefly in L1 only, like "no match". */
+      readonly provisional?: boolean;
+    }
   | { readonly status: 'failed' };
 
 const searchMatchSchema = z.object({
@@ -742,17 +751,77 @@ export function clearSpotifySearchCache(): void {
   sharedTier = undefined;
 }
 
+/**
+ * When the best hit is a variant nobody asked for ("Song (Acoustic)" for a
+ * plain "Song Artist"), the original may simply have been missing from the
+ * first page of results. Look once more for the title without its version
+ * marker and take that hit only if it is the same song by the same primary
+ * artist with no unrequested variant; otherwise keep the first answer.
+ *
+ * Skipped when the query asked for any version at all, and when stripping the
+ * marker leaves the title unchanged ("Live Forever" is the real name). Never
+ * throws. `provisional` is set when the lookup failed, so the caller does not
+ * pin the unconfirmed variant for hours.
+ *
+ * Autocomplete (`searchSpotifySuggestions`) uses the ranking only, with no
+ * such lookup, so in the variant-only case its top suggestion can be the
+ * variant while /play settles on the original.
+ */
+async function preferOriginal(
+  query: string,
+  first: SpotifySearchMatch | null,
+  page: SpotifySearchPage,
+): Promise<{ readonly match: SpotifySearchMatch | null; readonly provisional: boolean }> {
+  const keep = { match: first, provisional: false };
+  if (first?.kind !== 'track') return keep;
+  const requested = requestedVariantsOf(query);
+  if (requested.size > 0) return keep;
+  if (introducedHardVariants(first.name, requested).length === 0) return keep;
+
+  const baseTitle = baseTitleOf(first.name);
+  if (baseTitle.length === 0 || baseTitle.toLowerCase() === first.name.trim().toLowerCase()) {
+    return keep;
+  }
+  const rawFirst = page.tracks?.items?.find((item) => item?.external_urls?.spotify === first.url);
+  const primaryArtist = rawFirst?.artists?.[0]?.name?.trim() ?? '';
+  const refined = `${baseTitle} ${primaryArtist}`.trim();
+  try {
+    // Spotify gets field filters (an exact title, not a fuzzy phrase); the
+    // ranking reads the plain words.
+    const filtered = `track:${baseTitle}${primaryArtist === '' ? '' : ` artist:${primaryArtist}`}`;
+    const better = bestSpotifyMatch(refined, await searchPage(refined, filtered));
+    if (
+      better?.kind === 'track' &&
+      introducedHardVariants(better.name, requested).length === 0 &&
+      better.name.trim().toLowerCase() === baseTitle.toLowerCase() &&
+      (primaryArtist === '' ||
+        (better.artist ?? '').toLowerCase().includes(primaryArtist.toLowerCase()))
+    ) {
+      return { match: better, provisional: false };
+    }
+  } catch (error) {
+    logger.debug({ err: error, query }, 'Spotify original-recording lookup failed');
+    return { match: first, provisional: true };
+  }
+  return keep;
+}
+
 /** One Spotify request, with "no match" and "request failed" told apart. */
 async function searchSpotifyUncached(query: string): Promise<SearchOutcome> {
   try {
-    const best = bestSpotifyMatch(query, await searchPage(query));
+    const page = await searchPage(query);
+    const { match: best, provisional } = await preferOriginal(
+      query,
+      bestSpotifyMatch(query, page),
+      page,
+    );
     logger.debug(
       best === null
         ? { query, matched: false }
         : { query, matched: true, kind: best.kind, name: best.name },
       'Spotify free-text search',
     );
-    return { status: 'answered', match: best };
+    return { status: 'answered', match: best, provisional };
   } catch (error) {
     logger.debug({ err: error, query }, 'Spotify free-text search failed');
     return { status: 'failed' };
@@ -762,11 +831,13 @@ async function searchSpotifyUncached(query: string): Promise<SearchOutcome> {
 async function searchAndRemember(query: string, key: string): Promise<SearchOutcome> {
   const outcome = await searchSpotifyUncached(query);
   if (outcome.status === 'failed') return outcome;
-  if (outcome.match === null) {
+  if (outcome.provisional === true) {
+    storeSearch(key, outcome.match, Date.now() + NO_MATCH_TTL_MS);
+  } else if (outcome.match === null) {
     storeSearch(key, null, Date.now() + NO_MATCH_TTL_MS);
   } else {
     storeSearch(key, outcome.match, Date.now() + SEARCH_TTL_MS);
-    sharedTier?.write(sharedCacheKey('spotify-search', key), outcome.match, SEARCH_TTL_MS);
+    sharedTier?.write(sharedCacheKey('spotify-search-v2', key), outcome.match, SEARCH_TTL_MS);
   }
   return outcome;
 }
@@ -790,7 +861,7 @@ export async function searchSpotifyBest(query: string): Promise<SpotifySearchMat
   if (local !== undefined && local.expiresAt > Date.now()) return local.value;
 
   if (sharedTier !== undefined) {
-    const shared = await sharedTier.read(sharedCacheKey('spotify-search', key), (raw) => {
+    const shared = await sharedTier.read(sharedCacheKey('spotify-search-v2', key), (raw) => {
       const parsed = searchMatchSchema.safeParse(raw);
       return parsed.success ? (parsed.data as SpotifySearchMatch) : undefined;
     });

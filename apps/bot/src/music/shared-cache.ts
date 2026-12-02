@@ -31,7 +31,18 @@ const logger = getLogger('shared-cache');
  */
 export const SHARED_CACHE_VERSION = 'v1';
 
-export type SharedCacheKind = 'search' | 'resolve' | 'meta' | 'spotify-search';
+/**
+ * `spotify-search-v2`: the Spotify free-text ranking used to let a variant
+ * ("Pasoori (Acoustic)") win a plain query, and those wrong matches are cached
+ * for six hours in Redis. Renaming just this kind orphans them. Bumping
+ * SHARED_CACHE_VERSION instead would also throw away every Lavalink search and
+ * resolution entry, which are expensive to rebuild and not wrong: resolutions
+ * are keyed by canonical identity, so the acoustic recording's entry stays
+ * correct for the acoustic recording and is simply no longer reached by a
+ * plain query. Old containers keep reading the old kind during a rolling
+ * deploy, which only delays the fix for them.
+ */
+export type SharedCacheKind = 'search' | 'resolve' | 'meta' | 'spotify-search-v2';
 
 /** Past this a key is hashed: Redis keys are binary-safe but huge ones are costly. */
 const MAX_PLAIN_KEY_LENGTH = 200;

@@ -13,6 +13,7 @@
  * so per-process, which is exactly what it was before the move.
  */
 import { UpstreamError, ValidationError } from '../errors/index.js';
+import { baseTitleOf, introducedHardVariants, requestedVariantsOf } from './variants.js';
 
 export interface SpotifyCredentials {
   readonly clientId: string;
@@ -129,6 +130,10 @@ export interface SpotifySearchPage {
 
 interface ScoredHit extends SpotifySearchHit {
   readonly score: number;
+  /** The text tier alone, so version families compare like with like. */
+  readonly tier: number;
+  /** Normalised credited artists, exactly as the page lists them. */
+  readonly credited: readonly string[];
 }
 
 const TIER_EXACT = 400;
@@ -225,6 +230,7 @@ export function rankSpotifyResults(
   const normalisedQuery = normalise(query);
   if (normalisedQuery.length === 0) return [];
 
+  const requested = requestedVariantsOf(query);
   const scored: ScoredHit[] = [];
   const consider = (
     kind: SpotifySearchKind,
@@ -233,6 +239,7 @@ export function rankSpotifyResults(
     url: string | undefined,
     popularity: number,
     albumType?: string,
+    credited: readonly string[] = [],
   ): void => {
     if (name === undefined || name.length === 0 || url === undefined) return;
     const text = textScore(normalisedQuery, name, artist);
@@ -242,6 +249,8 @@ export function rankSpotifyResults(
       url,
       name,
       artist,
+      tier: text,
+      credited: credited.map((entry) => normalise(entry)).filter((entry) => entry.length > 0),
       score:
         text + kindBonus(kind, albumType, text === TIER_EXACT) + Math.min(popularity, 100) / 100,
     });
@@ -255,6 +264,8 @@ export function rankSpotifyResults(
       (track.artists ?? []).map((entry) => entry.name ?? '').join(', ') || null,
       track.external_urls?.spotify,
       track.popularity ?? 0,
+      undefined,
+      (track.artists ?? []).map((entry) => entry.name ?? ''),
     );
   }
   for (const album of page.albums?.items ?? []) {
@@ -266,6 +277,7 @@ export function rankSpotifyResults(
       album.external_urls?.spotify,
       0,
       album.album_type,
+      (album.artists ?? []).map((entry) => entry.name ?? ''),
     );
   }
   for (const artist of page.artists?.items ?? []) {
@@ -277,6 +289,41 @@ export function rankSpotifyResults(
     consider('playlist', playlist.name, null, playlist.external_urls?.spotify, 0);
   }
 
+  // Versions of one song: an unrequested variant (live, acoustic, remix...)
+  // may never outrank the plain recording of the same title and kind by a
+  // shared artist. The plain recording is RAISED to just above the variant, so
+  // it takes the variant's slot and nothing that ranked below the variant can
+  // overtake it. Applies only when that recording's text tier is at least the
+  // variant's. Skipped when the query asked for any version ("unplugged" must
+  // not be read as a ban on "acoustic"). A sibling in a lower tier is left to
+  // the bot's original-recording lookup.
+  if (requested.size === 0) {
+    const isRecording = (hit: ScoredHit): boolean => hit.kind === 'track' || hit.kind === 'album';
+    const isVersioned = (hit: ScoredHit): boolean =>
+      isRecording(hit) && introducedHardVariants(hit.name, requested).length > 0;
+    const familyKey = (hit: ScoredHit): string => `${hit.kind}:${normalise(baseTitleOf(hit.name))}`;
+    const raised = new Map<number, number>();
+    for (const hit of scored) {
+      if (!isVersioned(hit)) continue;
+      let bestIndex = -1;
+      scored.forEach((original, index) => {
+        if (!isRecording(original) || isVersioned(original)) return;
+        if (familyKey(original) !== familyKey(hit) || original.tier < hit.tier) return;
+        if (!original.credited.some((name) => hit.credited.includes(name))) return;
+        if (bestIndex === -1 || original.score > (scored[bestIndex]?.score ?? -Infinity)) {
+          bestIndex = index;
+        }
+      });
+      const sibling = scored[bestIndex];
+      if (sibling === undefined || sibling.score > hit.score) continue;
+      raised.set(bestIndex, Math.max(raised.get(bestIndex) ?? -Infinity, hit.score + 0.001));
+    }
+    for (const [index, score] of raised) {
+      const hit = scored[index];
+      if (hit !== undefined) scored[index] = { ...hit, score };
+    }
+  }
+
   scored.sort((a, b) => b.score - a.score);
 
   // Deduplicate AFTER ranking, so the survivor of each duplicate group is the
@@ -284,7 +331,7 @@ export function rankSpotifyResults(
   // never merely the first one the API happened to return.
   const seen = new Set<string>();
   const unique: SpotifySearchHit[] = [];
-  for (const { score: _score, ...hit } of scored) {
+  for (const { score: _score, tier: _tier, credited: _credited, ...hit } of scored) {
     const identities = resultIdentities(hit);
     if (identities.some((identity) => seen.has(identity))) continue;
     for (const identity of identities) seen.add(identity);

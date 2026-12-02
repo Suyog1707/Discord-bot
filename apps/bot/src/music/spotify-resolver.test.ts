@@ -280,6 +280,202 @@ describe('bestSpotifyMatch', () => {
   });
 });
 
+describe('variant handling in the ranking', () => {
+  // Spotify lists the variant first and more popular; both tie on text tier
+  // for an artist-first query, so only the variant rule can separate them.
+  const ACOUSTIC = track(
+    'Pasoori (Acoustic)',
+    ['Ali Sethi', 'Shae Gill', 'Noah Georgeson'],
+    90,
+    'ac',
+  );
+  const ORIGINAL = track('Pasoori', ['Ali Sethi', 'Shae Gill'], 70, 'orig');
+  const page: SpotifySearchPage = { tracks: { items: [ACOUSTIC, ORIGINAL] } };
+
+  it('prefers the original recording when no variant was asked for', () => {
+    expect(pickBestSpotifyResult('Ali Sethi Pasoori', page)?.url).toBe(url('track', 'orig'));
+    expect(pickBestSpotifyResult('Pasoori Ali Sethi', page)?.url).toBe(url('track', 'orig'));
+  });
+
+  it('honours a requested variant', () => {
+    expect(pickBestSpotifyResult('pasoori acoustic', page)?.url).toBe(url('track', 'ac'));
+    expect(pickBestSpotifyResult('Ali Sethi Pasoori acoustic', page)?.url).toBe(url('track', 'ac'));
+  });
+
+  it.each([
+    ['Song (Live)', 'live'],
+    ['Song - Remix', 'remix'],
+  ])('demotes %s unless it was requested', (title, word) => {
+    const variantPage: SpotifySearchPage = {
+      tracks: {
+        items: [
+          track(title, ['Ali Sethi', 'Other'], 90, 'v'),
+          track('Song', ['Ali Sethi'], 70, 'o'),
+        ],
+      },
+    };
+    expect(pickBestSpotifyResult('Ali Sethi Song', variantPage)?.url).toBe(url('track', 'o'));
+    expect(pickBestSpotifyResult(`Ali Sethi Song ${word}`, variantPage)?.url).toBe(
+      url('track', 'v'),
+    );
+  });
+
+  it('still returns a variant when it is the only credible match', () => {
+    const only: SpotifySearchPage = { tracks: { items: [ACOUSTIC] } };
+    expect(pickBestSpotifyResult('Ali Sethi Pasoori', only)?.url).toBe(url('track', 'ac'));
+  });
+
+  // The rule reorders versions of one song only; it must never lift another
+  // song or a playlist above the variant, so these keep HEAD's picks.
+  it.each([
+    [
+      'Pasoori',
+      {
+        tracks: {
+          items: [
+            track('Pasoori (Acoustic)', ['Ali Sethi'], 90, 'ac'),
+            track('Pasoori Nu', ['Arijit Singh'], 60, 'nu'),
+          ],
+        },
+      },
+      'ac',
+    ],
+    [
+      'Pasoori Ali Sethi',
+      {
+        tracks: { items: [track('Pasoori (Acoustic)', ['Ali Sethi', 'Shae Gill'], 60, 'ac')] },
+        playlists: { items: [playlist('Pasoori Ali Sethi Shae Gill', 'pl')] },
+      },
+      'ac',
+    ],
+    [
+      'pasoori',
+      {
+        tracks: { items: [track('Pasoori (Acoustic)', ['Ali Sethi'], 60, 'ac')] },
+        playlists: { items: [playlist('Pasoori Hits', 'pl')] },
+      },
+      'ac',
+    ],
+    [
+      'hotel california eagles',
+      {
+        tracks: {
+          items: [
+            track('Hotel California - Live 1994', ['Eagles'], 60, 'live'),
+            track('California Hotel', ['Somebody'], 90, 'other'),
+          ],
+        },
+      },
+      'live',
+    ],
+  ] as const)('does not lift another song over a variant: %s', (query, input, expected) => {
+    expect(pickBestSpotifyResult(query, input as SpotifySearchPage)?.url).toBe(
+      url('track', expected),
+    );
+  });
+
+  it.each([
+    [
+      'Ali Sethi Noah Georgeson Pasoori',
+      {
+        tracks: {
+          items: [
+            track('Pasoori (Acoustic)', ['Ali Sethi', 'Shae Gill', 'Noah Georgeson'], 90, 'ac'),
+            track('Pasoori', ['Ali Sethi', 'Shae Gill'], 70, 'orig'),
+            track('Pasoori Noah', ['Georgeson Ali Sethi'], 50, 'noah'),
+          ],
+        },
+      },
+      'ac',
+    ],
+    [
+      'Titanium David Guetta Alesso',
+      {
+        tracks: {
+          items: [
+            track('Titanium (Alesso Remix)', ['David Guetta', 'Sia', 'Alesso'], 60, 'remix'),
+            track('Titanium', ['David Guetta', 'Sia'], 90, 'orig'),
+          ],
+        },
+      },
+      'remix',
+    ],
+    [
+      'Ali Sethi Pasoori',
+      {
+        tracks: {
+          items: [
+            track('Pasoori (Acoustic)', ['Ali Sethi', 'Shae Gill', 'Noah Georgeson'], 90, 'ac'),
+            track('Pasoori', ['Ali Sethi', 'Shae Gill'], 70, 'orig'),
+            track('Pasoori', ['Ali Sethi Tribute Band'], 80, 'tribute'),
+          ],
+        },
+      },
+      'orig',
+    ],
+    [
+      'Ali Sethi Pasoori',
+      {
+        tracks: {
+          items: [
+            track('Pasoori (Acoustic)', ['Ali Sethi', 'Shae Gill', 'Noah Georgeson'], 90, 'ac'),
+            track('Pasoori', ['Ali Sethi', 'Shae Gill'], 70, 'orig'),
+            track('Pasoori Remake', ['Ali Sethi Fans'], 80, 'remake'),
+          ],
+        },
+      },
+      'orig',
+    ],
+    [
+      'Ali Pasoori',
+      {
+        tracks: {
+          items: [
+            track('Pasoori (Acoustic)', ['Ali Sethi'], 90, 'ac'),
+            track('Pasoori', ['Ali Zafar'], 10, 'zafar'),
+          ],
+        },
+      },
+      'ac',
+    ],
+  ] as const)(
+    'only caps a variant against its own tier and artist: %s',
+    (query, input, expected) => {
+      expect(pickBestSpotifyResult(query, input as SpotifySearchPage)?.url).toBe(
+        url('track', expected),
+      );
+    },
+  );
+
+  it('puts the original in the variant slot without passing a hit just above it', async () => {
+    const { rankSpotifyResults } = await import('./spotify-resolver.js');
+    const input: SpotifySearchPage = {
+      tracks: {
+        items: [
+          track('Pasoori (Acoustic)', ['Ali Sethi', 'Shae Gill', 'Noah Georgeson'], 90, 'ac'),
+          track('Pasoori', ['Ali Sethi', 'Shae Gill'], 10, 'orig'),
+          track('Pasoori Remake', ['Ali Sethi Fans'], 91, 'remake'),
+        ],
+      },
+    };
+    const ranked = rankSpotifyResults('Ali Sethi Pasoori', input).map((hit) => hit.url);
+    expect(ranked[0]).toBe(url('track', 'remake'));
+    expect(ranked.indexOf(url('track', 'orig'))).toBeLessThan(ranked.indexOf(url('track', 'ac')));
+  });
+
+  it('treats a synonym request as asking for a version and skips the rule', () => {
+    expect(pickBestSpotifyResult('pasoori unplugged ali sethi', page)?.url).toBe(
+      url('track', 'ac'),
+    );
+  });
+
+  it('keeps autocomplete order consistent with the pick', async () => {
+    const { rankSpotifyResults } = await import('./spotify-resolver.js');
+    const ranked = rankSpotifyResults('Ali Sethi Pasoori', page);
+    expect(ranked.map((hit) => hit.url)).toEqual([url('track', 'orig'), url('track', 'ac')]);
+  });
+});
+
 describe('searchSpotifyBest caching', () => {
   const TRACK_PAGE = {
     tracks: {
@@ -365,7 +561,7 @@ describe('searchSpotifyBest caching', () => {
     const first = await searchSpotifyBest('tum hi ho');
     expect(redis.set).toHaveBeenCalledTimes(1);
     const [key, payload] = redis.set.mock.calls[0] as unknown as [string, string];
-    expect(key).toBe(sharedCacheKey('spotify-search', 'tum hi ho'));
+    expect(key).toBe(sharedCacheKey('spotify-search-v2', 'tum hi ho'));
 
     clearSpotifySearchCache();
     const second = fakeRedis(payload);
@@ -413,5 +609,112 @@ describe('searchSpotifyBest caching', () => {
     ]);
     expect(a).toEqual(b);
     expect(searchCalls(fetchMock)).toBe(1);
+  });
+
+  it('looks up the original when the first page only has the unrequested variant', async () => {
+    const full = (name: string, artists: string[], id: string) => ({
+      ...track(name, artists, 80, id),
+      id,
+      duration_ms: 200_000,
+      album: { name: 'A', images: [] },
+      external_ids: {},
+    });
+    const fetchMock = vi.fn((input: string | URL | Request) => {
+      const target =
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (target.includes('/api/token')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ access_token: 'tok', expires_in: 3600 }), { status: 200 }),
+        );
+      }
+      // Only the title-filtered lookup surfaces the original.
+      const items = target.includes(encodeURIComponent('track:Pasoori'))
+        ? [full('Pasoori', ['Ali Sethi', 'Shae Gill'], 'orig')]
+        : [full('Pasoori (Acoustic)', ['Ali Sethi', 'Shae Gill'], 'ac')];
+      return Promise.resolve(new Response(JSON.stringify({ tracks: { items } }), { status: 200 }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const hit = await searchSpotifyBest('Pasoori Ali Sethi');
+    expect(hit?.name).toBe('Pasoori');
+    expect(searchCalls(fetchMock)).toBe(2);
+
+    // A requested variant needs no second look.
+    const before = searchCalls(fetchMock);
+    clearSpotifySearchCache();
+    expect((await searchSpotifyBest('Pasoori acoustic'))?.name).toBe('Pasoori (Acoustic)');
+    expect(searchCalls(fetchMock) - before).toBe(1);
+  });
+
+  it('ignores an entry cached under the old spotify-search kind', async () => {
+    const stale = JSON.stringify({
+      expiresAt: Date.now() + 60_000,
+      value: { kind: 'track', url: url('track', 'stale'), name: 'Pasoori (Acoustic)', artist: 'x' },
+    });
+    const redis = {
+      status: 'ready',
+      get: vi.fn((key: string) => Promise.resolve(key.includes(':spotify-search:') ? stale : null)),
+      set: vi.fn(() => Promise.resolve('OK')),
+    };
+    setSharedSpotifySearchCache(new SharedCacheTier({ redis: () => redis as unknown as Redis }));
+    const fetchMock = respond(ok(TRACK_PAGE));
+    expect((await searchSpotifyBest('tum hi ho'))?.name).toBe('Tum Hi Ho');
+    expect(searchCalls(fetchMock)).toBe(1);
+    expect(redis.get.mock.calls.every(([k]) => !k.includes(':spotify-search:'))).toBe(true);
+  });
+
+  const variantOnlyFetch = (original: 'ok' | 'fail' | 'same-title') => {
+    const full = (name: string, id: string) => ({
+      ...track(name, ['Tyler, The Creator'.split(',')[0] ?? ''], 80, id),
+      id,
+      duration_ms: 200_000,
+      album: { name: 'A', images: [] },
+      external_ids: {},
+    });
+    const fetchMock = vi.fn((input: string | URL | Request) => {
+      const target =
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (target.includes('/api/token')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ access_token: 'tok', expires_in: 3600 }), { status: 200 }),
+        );
+      }
+      if (target.includes(encodeURIComponent('track:'))) {
+        return Promise.resolve(
+          original === 'fail'
+            ? new Response('{}', { status: 503 })
+            : new Response(JSON.stringify({ tracks: { items: [full('Song', 'orig')] } }), {
+                status: 200,
+              }),
+        );
+      }
+      const name = original === 'same-title' ? 'Live Forever' : 'Song (Acoustic)';
+      return Promise.resolve(
+        new Response(JSON.stringify({ tracks: { items: [full(name, 'v')] } }), { status: 200 }),
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    return fetchMock;
+  };
+
+  it('does not look again when the marker is part of the real title', async () => {
+    const fetchMock = variantOnlyFetch('same-title');
+    expect((await searchSpotifyBest('Live Forever Tyler'))?.name).toBe('Live Forever');
+    expect(searchCalls(fetchMock)).toBe(1);
+  });
+
+  it('skips the original lookup when any version was requested', async () => {
+    const fetchMock = variantOnlyFetch('ok');
+    expect((await searchSpotifyBest('Song unplugged Tyler'))?.name).toBe('Song (Acoustic)');
+    expect(searchCalls(fetchMock)).toBe(1);
+  });
+
+  it('keeps an unconfirmed variant out of Redis when the lookup fails', async () => {
+    const redis = fakeRedis();
+    attach(redis);
+    const fetchMock = variantOnlyFetch('fail');
+    expect((await searchSpotifyBest('Song Tyler'))?.name).toBe('Song (Acoustic)');
+    expect(searchCalls(fetchMock)).toBe(2);
+    expect(redis.set).not.toHaveBeenCalled();
   });
 });
