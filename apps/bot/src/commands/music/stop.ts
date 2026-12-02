@@ -14,6 +14,7 @@ export default defineCommand({
     .setName('stop')
     .setDescription('Stop playback and clear the queue.'),
   category: 'music',
+  respond: 'immediate',
   guildOnly: true,
   cooldownSeconds: 3,
   djOnly: true,

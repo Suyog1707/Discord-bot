@@ -33,6 +33,10 @@ import {
   type MessageComponentInteraction,
 } from 'discord.js';
 
+import type { Logger } from '../lib/logger.js';
+
+import { installImmediateGate } from './immediate-response.js';
+
 /**
  * discord.js marks interaction constructors as internal, because the gateway
  * is normally the only thing that builds one. A routed command is the same
@@ -56,14 +60,33 @@ const Construct = ChatInputCommandInteraction as unknown as InteractionConstruct
  * placeholder that was never public and Discord would answer 404.
  * @param acknowledged Given when the router's acknowledgement may still be in
  * flight: responses wait for it (see `holdResponsesUntil`).
+ * @param immediate Given when the router sent NOTHING (`respondBy` on the
+ * envelope): the interaction is rebuilt un-acknowledged and a gate makes the
+ * command's first response the initial callback (see `immediate-response.ts`).
+ * `acknowledged` is ignored then, as there is no acknowledgement to wait for.
  */
 export function rehydrateChatInputInteraction(
   client: Client<true>,
   payload: APIChatInputApplicationCommandInteraction,
   deferral: DeferralMode,
   acknowledged?: Promise<void>,
+  immediate?: { readonly respondBy: number; readonly logger: Logger },
 ): ChatInputCommandInteraction {
   const interaction = new Construct(client, payload);
+
+  if (immediate !== undefined) {
+    // Nothing has been sent, so discord.js's own state says so (`ephemeral`
+    // stays null until something is). The originals keep `deferred`/`replied`/
+    // `ephemeral` truthful from here on; the visibility lives in the gate.
+    interaction.deferred = false;
+    interaction.replied = false;
+    installImmediateGate(interaction, {
+      visibility: deferral,
+      respondBy: immediate.respondBy,
+      logger: immediate.logger,
+    });
+    return interaction;
+  }
 
   /**
    * Reflect the acknowledgement that has already gone out.

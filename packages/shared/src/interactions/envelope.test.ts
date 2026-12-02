@@ -36,6 +36,25 @@ describe('keys', () => {
   });
 });
 
+describe('respondBy', () => {
+  it('decodes with and without it', () => {
+    const without = decodeInteractionEnvelope(encodeInteractionEnvelope(envelope));
+    expect(without?.respondBy).toBeUndefined();
+
+    const withIt = decodeInteractionEnvelope(
+      encodeInteractionEnvelope({ ...envelope, respondBy: 1_700_000_002_000 }),
+    );
+    expect(withIt?.respondBy).toBe(1_700_000_002_000);
+  });
+
+  it('rejects a malformed deadline', () => {
+    expect(
+      decodeInteractionEnvelope(JSON.stringify({ ...envelope, respondBy: 'soon' })),
+    ).toBeNull();
+    expect(decodeInteractionEnvelope(JSON.stringify({ ...envelope, respondBy: 0 }))).toBeNull();
+  });
+});
+
 describe('the envelope codec', () => {
   it('round trips', () => {
     expect(decodeInteractionEnvelope(encodeInteractionEnvelope(envelope))).toEqual(envelope);

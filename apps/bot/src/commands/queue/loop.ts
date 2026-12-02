@@ -27,6 +27,7 @@ export default defineCommand({
         .addChoices(...LOOP_MODES.map((mode) => ({ name: mode, value: mode }))),
     ),
   category: 'queue',
+  respond: 'immediate',
   guildOnly: true,
   cooldownSeconds: 2,
   djOnly: true,

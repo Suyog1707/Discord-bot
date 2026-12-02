@@ -11,6 +11,7 @@ import {
 export default defineCommand({
   data: new SlashCommandBuilder().setName('shuffle').setDescription('Shuffle the upcoming tracks.'),
   category: 'queue',
+  respond: 'immediate',
   guildOnly: true,
   cooldownSeconds: 3,
   djOnly: true,

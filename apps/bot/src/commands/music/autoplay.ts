@@ -32,6 +32,7 @@ export default defineCommand({
       subcommand.setName('listener').setDescription('Show whose taste autoplay is following.'),
     ),
   category: 'music',
+  respond: 'immediate',
   guildOnly: true,
   cooldownSeconds: 3,
 

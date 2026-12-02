@@ -16,6 +16,9 @@ import {
 } from 'discord.js';
 import { describe, expect, it, vi } from 'vitest';
 
+import type { Logger } from '../lib/logger.js';
+
+import { immediateGateOf } from './immediate-response.js';
 import { rehydrateChatInputInteraction } from './interaction-rehydrate.js';
 
 const APPLICATION_ID = '111111111111111111';
@@ -256,5 +259,69 @@ describe('rehydrateChatInputInteraction', () => {
     await interaction.editReply({ content: 'done' });
 
     expect(patch).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('rehydrating without an acknowledgement (immediate mode)', () => {
+  const log = {
+    debug: vi.fn(),
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+    child: vi.fn(() => log),
+  } as unknown as Logger;
+
+  it('is not deferred, reflects the visibility, and installs a gate', () => {
+    const interaction = rehydrateChatInputInteraction(
+      offlineClient(),
+      payload(),
+      'ephemeral',
+      undefined,
+      { respondBy: Date.now() + 60_000, logger: log },
+    );
+    const gate = immediateGateOf(interaction);
+
+    expect(interaction.deferred).toBe(false);
+    expect(interaction.replied).toBe(false);
+    expect(interaction.ephemeral).toBeNull();
+    expect(gate?.state()).toBe('pending');
+    gate?.dispose();
+  });
+
+  it('turns the first editReply into one initial callback, then edits', async () => {
+    const client = offlineClient();
+    const message = { id: '9', channel_id: CHANNEL_ID };
+    const post = vi.spyOn(client.rest, 'post').mockResolvedValue({
+      interaction: { id: INTERACTION_ID },
+      resource: { type: 4, message },
+    });
+    const patch = vi.spyOn(client.rest, 'patch').mockResolvedValue(message);
+
+    const interaction = rehydrateChatInputInteraction(client, payload(), 'ephemeral', undefined, {
+      respondBy: Date.now() + 60_000,
+      logger: log,
+    });
+    const sent = await interaction.editReply({ content: 'one' });
+    await interaction.editReply({ content: 'two' });
+
+    expect(post).toHaveBeenCalledTimes(1);
+    const [route, options] = post.mock.calls[0] ?? [];
+    expect(route).toBe(`/interactions/${INTERACTION_ID}/${TOKEN}/callback`);
+    expect(options).toMatchObject({
+      auth: false,
+      body: { type: 4, data: { flags: 64 } },
+    });
+    expect(sent.id).toBe('9');
+    expect(patch).toHaveBeenCalledTimes(1);
+    // discord.js's own state stays truthful.
+    expect(interaction.replied).toBe(true);
+    expect(interaction.ephemeral).toBe(true);
+    immediateGateOf(interaction)?.dispose();
+  });
+
+  it('without the immediate option rehydrates deferred, with no gate, as before', () => {
+    const interaction = rehydrateChatInputInteraction(offlineClient(), payload(), 'ephemeral');
+    expect(interaction.deferred).toBe(true);
+    expect(immediateGateOf(interaction)).toBeUndefined();
   });
 });

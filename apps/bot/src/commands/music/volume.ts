@@ -23,6 +23,7 @@ export default defineCommand({
         .setRequired(true),
     ),
   category: 'music',
+  respond: 'immediate',
   guildOnly: true,
   cooldownSeconds: 2,
   djOnly: true,

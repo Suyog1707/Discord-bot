@@ -28,6 +28,7 @@ import {
   DISCORD_ACK_TTL_SECONDS,
   decodeInteractionEnvelope,
   discordAckKey,
+  IMMEDIATE_RESPONSE_DEADLINE_MS,
   interactionAckKey,
   routeInteraction,
   type BotPresence,
@@ -44,6 +45,8 @@ import type { BotClient } from './bot-client.js';
 import { dispatchChatInputCommand } from './dispatch-command.js';
 import { FleetUnavailableError, type FleetSnapshot } from './gateway-fleet.js';
 import {
+  IMMEDIATE_MAX_AGE_MS,
+  PICKUP_CHECK_MIN_WAIT_MS,
   OVERLAP_MAX_AGE_MS,
   PICKUP_CHECKS_MS,
   routeGatewayCommand,
@@ -210,7 +213,7 @@ interface ClientOptions {
   readonly role?: 'primary' | 'player';
   readonly redis?: ReturnType<typeof fakeRedis> | undefined;
   readonly raw?: RawInteraction | undefined;
-  readonly commands?: Record<string, { deferral?: unknown }>;
+  readonly commands?: Record<string, { deferral?: unknown; respond?: unknown }>;
   /** Whether main's own queue is being read. Defaults to true. */
   readonly subscriberRunning?: boolean;
 }
@@ -248,6 +251,7 @@ interface FakeCommandInteraction {
   inGuild: () => boolean;
   deferReply: ReturnType<typeof vi.fn>;
   editReply: ReturnType<typeof vi.fn>;
+  reply: ReturnType<typeof vi.fn>;
 }
 
 function fakeCommand(
@@ -286,6 +290,10 @@ function fakeCommand(
     }),
     editReply: vi.fn(() => {
       order.push('editReply');
+      return Promise.resolve();
+    }),
+    reply: vi.fn(() => {
+      order.push('reply');
       return Promise.resolve();
     }),
   };
@@ -999,5 +1007,347 @@ describe('routeGatewayComponent', () => {
 
     expect(handled).toBe(false);
     expect(interaction.deferUpdate).not.toHaveBeenCalled();
+  });
+});
+
+describe('routeGatewayCommand in immediate mode', () => {
+  const IMMEDIATE = { play: { deferral: 'ephemeral', respond: 'immediate' } };
+  const OWNED = () =>
+    deps({ readFleet: vi.fn(() => Promise.resolve(snapshot(OWNED_FLEET, 'player-2'))) });
+
+  it('sends nothing to Discord, records no outcome, and tells the bot to own the response', async () => {
+    const router = OWNED();
+    const redis = fakeRedis();
+    const interaction = fakeCommand();
+    const logger = fakeLogger();
+
+    await routeGatewayCommand(
+      fakeClient({ commands: IMMEDIATE, redis }),
+      interaction,
+      logger,
+      router,
+    );
+
+    expect(interaction.deferReply).not.toHaveBeenCalled();
+    expect(interaction.editReply).not.toHaveBeenCalled();
+    expect(interaction.reply).not.toHaveBeenCalled();
+    expect(redis.set).not.toHaveBeenCalledWith(
+      discordAckKey('int-1'),
+      expect.anything(),
+      expect.anything(),
+      expect.anything(),
+    );
+    const { envelope } = envelopeHandedTo(router, 'handOver');
+    expect(envelope?.respondBy).toBe(interaction.createdTimestamp + IMMEDIATE_RESPONSE_DEADLINE_MS);
+    expect(envelope?.respondBy).toBe(NOW - 50 + 2_000);
+    expect(envelope?.ackPending).toBeUndefined();
+    expect(envelope?.deferral).toBe('ephemeral');
+    expect(logger.info).toHaveBeenCalledWith(
+      expect.objectContaining({ via: 'gateway', respond: 'immediate', ackMs: undefined }),
+      'Command routed',
+    );
+  });
+
+  it('still confirms pickup, and stays quiet when the bot picked it up', async () => {
+    const router = OWNED();
+    const interaction = fakeCommand();
+    await routeGatewayCommand(
+      fakeClient({ commands: IMMEDIATE }),
+      interaction,
+      fakeLogger(),
+      router,
+    );
+    expect(router.sleep).toHaveBeenCalledTimes(1);
+    expect(interaction.reply).not.toHaveBeenCalled();
+  });
+
+  it('answers a refusal with the initial reply and the deferral visibility', async () => {
+    const router = deps({
+      readFleet: vi.fn(() => Promise.resolve(snapshot(FULL_FLEET))),
+    });
+    const interaction = fakeCommand();
+
+    await routeGatewayCommand(
+      fakeClient({ commands: IMMEDIATE }),
+      interaction,
+      fakeLogger(),
+      router,
+    );
+
+    expect(router.handOver).not.toHaveBeenCalled();
+    expect(interaction.editReply).not.toHaveBeenCalled();
+    expect(interaction.deferReply).not.toHaveBeenCalled();
+    expect(interaction.reply).toHaveBeenCalledTimes(1);
+    expect(interaction.reply).toHaveBeenCalledWith({
+      content: expect.any(String),
+      flags: MessageFlags.Ephemeral,
+    });
+  });
+
+  it('replies publicly (no flags) when the command is public', async () => {
+    const router = deps({ readFleet: vi.fn(() => Promise.resolve(snapshot(FULL_FLEET))) });
+    const interaction = fakeCommand();
+
+    await routeGatewayCommand(
+      fakeClient({ commands: { play: { deferral: 'public', respond: 'immediate' } } }),
+      interaction,
+      fakeLogger(),
+      router,
+    );
+
+    expect(interaction.reply).toHaveBeenCalledWith({
+      content: expect.any(String),
+      flags: undefined,
+    });
+  });
+
+  it('says every player is busy with the initial reply when it loses the race', async () => {
+    const router = deps({
+      claimAndHandOver: vi.fn(() => Promise.resolve({ kind: 'lost' as const, holder: null })),
+    });
+    const interaction = fakeCommand();
+
+    await routeGatewayCommand(
+      fakeClient({ commands: IMMEDIATE }),
+      interaction,
+      fakeLogger(),
+      router,
+    );
+
+    expect(interaction.reply).toHaveBeenCalledWith({
+      content: 'Every player is busy in another channel right now. Try again shortly.',
+      flags: MessageFlags.Ephemeral,
+    });
+    expect(interaction.editReply).not.toHaveBeenCalled();
+  });
+
+  it('answers a routing failure with the initial reply, and never throws', async () => {
+    const router = deps({
+      readFleet: vi.fn(() => Promise.reject(new FleetUnavailableError(new Error('down')))),
+    });
+    const interaction = fakeCommand();
+
+    await expect(
+      routeGatewayCommand(fakeClient({ commands: IMMEDIATE }), interaction, fakeLogger(), router),
+    ).resolves.toBeUndefined();
+
+    expect(interaction.reply).toHaveBeenCalledWith({
+      content: "The bot's control channel is unavailable right now. Try again shortly.",
+      flags: MessageFlags.Ephemeral,
+    });
+    expect(interaction.editReply).not.toHaveBeenCalled();
+  });
+
+  it('tolerates 40060 on a failure reply after the hand-over (the bot answered first)', async () => {
+    const router = deps({
+      claimAndHandOver: vi.fn(() => Promise.reject(new Error('redis down'))),
+    });
+    const interaction = fakeCommand();
+    interaction.reply.mockRejectedValueOnce(Object.assign(new Error('acked'), { code: 40060 }));
+    const logger = fakeLogger();
+
+    await expect(
+      routeGatewayCommand(fakeClient({ commands: IMMEDIATE }), interaction, logger, router),
+    ).resolves.toBeUndefined();
+
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ discordCode: 40060 }),
+      expect.stringContaining('Someone else answered'),
+    );
+  });
+
+  it('says nobody answered with the initial reply, and logs rather than throws on 40060', async () => {
+    const router = OWNED();
+    const interaction = fakeCommand();
+    interaction.reply.mockRejectedValueOnce(Object.assign(new Error('late'), { code: 40060 }));
+    const logger = fakeLogger();
+
+    await routeGatewayCommand(
+      fakeClient({ commands: IMMEDIATE, redis: fakeRedis(null) }),
+      interaction,
+      logger,
+      router,
+    );
+
+    expect(interaction.reply).toHaveBeenCalledWith({
+      content: '**player-2** did not respond. Try again in a moment.',
+      flags: MessageFlags.Ephemeral,
+    });
+    expect(interaction.editReply).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ discordCode: 40060 }),
+      expect.any(String),
+    );
+    expect(logger.error).not.toHaveBeenCalledWith(
+      expect.objectContaining({ interactionId: 'int-1' }),
+      'Could not reply to the command',
+    );
+  });
+
+  it('logs an unexpected reply failure as an error and still does not throw', async () => {
+    const router = OWNED();
+    const interaction = fakeCommand();
+    interaction.reply.mockRejectedValueOnce(new Error('boom'));
+    const logger = fakeLogger();
+
+    await expect(
+      routeGatewayCommand(
+        fakeClient({ commands: IMMEDIATE, redis: fakeRedis(null) }),
+        interaction,
+        logger,
+        router,
+      ),
+    ).resolves.toBeUndefined();
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ interactionId: 'int-1' }),
+      'Could not reply to the command',
+    );
+  });
+
+  it('takes the deferred path for an interaction already older than IMMEDIATE_MAX_AGE_MS', async () => {
+    const router = OWNED();
+    const interaction = fakeCommand({ createdTimestamp: NOW - IMMEDIATE_MAX_AGE_MS });
+
+    await routeGatewayCommand(
+      fakeClient({ commands: IMMEDIATE }),
+      interaction,
+      fakeLogger(),
+      router,
+    );
+
+    expect(interaction.deferReply).toHaveBeenCalledTimes(1);
+    const { envelope } = envelopeHandedTo(router, 'handOver');
+    expect(envelope?.respondBy).toBeUndefined();
+    expect(envelope?.ackPending).toBe(true);
+  });
+
+  it('leaves a command that did not opt in exactly as it was', async () => {
+    const router = OWNED();
+    const interaction = fakeCommand();
+    const logger = fakeLogger();
+
+    await routeGatewayCommand(
+      fakeClient({ commands: { play: { deferral: 'ephemeral' } } }),
+      interaction,
+      logger,
+      router,
+    );
+
+    expect(interaction.deferReply).toHaveBeenCalledTimes(1);
+    const { envelope } = envelopeHandedTo(router, 'handOver');
+    expect(envelope?.respondBy).toBeUndefined();
+    expect(logger.info).toHaveBeenCalledWith(
+      expect.objectContaining({ respond: 'deferred' }),
+      'Command routed',
+    );
+  });
+
+  it('still runs an opted-in command locally, deferred, when it cannot be routed', async () => {
+    const interaction = fakeCommand();
+    const client = fakeClient({ commands: IMMEDIATE, redis: undefined });
+    await routeGatewayCommand(client, interaction, fakeLogger(), deps());
+    expect(dispatchChatInputCommand).toHaveBeenCalledTimes(1);
+    expect(interaction.reply).not.toHaveBeenCalled();
+  });
+
+  it('bounds the pickup checks so "did not respond" lands by the response deadline', async () => {
+    let clock = NOW;
+    const sleeps: number[] = [];
+    const router = deps({
+      readFleet: vi.fn(() => Promise.resolve(snapshot(OWNED_FLEET, 'player-2'))),
+      now: () => clock,
+      sleep: vi.fn((ms: number) => {
+        sleeps.push(ms);
+        clock += ms;
+        return Promise.resolve();
+      }),
+    });
+    // Created 700 ms ago: the deadline is 1300 ms away.
+    const interaction = fakeCommand({ createdTimestamp: NOW - 700 });
+
+    await routeGatewayCommand(
+      fakeClient({ commands: IMMEDIATE, redis: fakeRedis(null) }),
+      interaction,
+      fakeLogger(),
+      router,
+    );
+
+    expect(sleeps).toEqual([400, 900]);
+    expect(clock).toBeLessThanOrEqual(NOW - 700 + IMMEDIATE_RESPONSE_DEADLINE_MS);
+    expect(interaction.reply).toHaveBeenCalledTimes(1);
+  });
+
+  it('shortens the remaining sleep, and stops checking, once the deadline is reached', async () => {
+    let clock = NOW;
+    const sleeps: number[] = [];
+    const router = deps({
+      readFleet: vi.fn(() => Promise.resolve(snapshot(OWNED_FLEET, 'player-2'))),
+      now: () => clock,
+      sleep: vi.fn((ms: number) => {
+        sleeps.push(ms);
+        clock += ms;
+        return Promise.resolve();
+      }),
+    });
+    // 790 ms old (still immediate): 1210 ms left, so the 900 ms wait is cut.
+    const interaction = fakeCommand({ createdTimestamp: NOW - 790 });
+    const redis = fakeRedis(null);
+
+    await routeGatewayCommand(
+      fakeClient({ commands: IMMEDIATE, redis }),
+      interaction,
+      fakeLogger(),
+      router,
+    );
+
+    expect(sleeps).toEqual([400, 810]);
+    expect(clock).toBe(NOW - 790 + IMMEDIATE_RESPONSE_DEADLINE_MS);
+    expect(interaction.reply).toHaveBeenCalledTimes(1);
+  });
+
+  it('never waits less than the minimum for a pickup check, even with the deadline close', async () => {
+    let clock = NOW;
+    const sleeps: number[] = [];
+    const router = deps({
+      readFleet: vi.fn(() => {
+        clock += 1_150; // a slow fleet read: only ~50 ms of the window is left
+        return Promise.resolve(snapshot(OWNED_FLEET, 'player-2'));
+      }),
+      now: () => clock,
+      sleep: vi.fn((ms: number) => {
+        sleeps.push(ms);
+        clock += ms;
+        return Promise.resolve();
+      }),
+    });
+    const interaction = fakeCommand({ createdTimestamp: NOW - 799 });
+
+    await routeGatewayCommand(
+      fakeClient({ commands: IMMEDIATE, redis: fakeRedis(null) }),
+      interaction,
+      fakeLogger(),
+      router,
+    );
+
+    expect(sleeps).toEqual([PICKUP_CHECK_MIN_WAIT_MS]);
+    expect(interaction.reply).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the deferred-mode pickup checks unbounded, exactly as before', async () => {
+    const sleeps: number[] = [];
+    const router = deps({
+      readFleet: vi.fn(() => Promise.resolve(snapshot(OWNED_FLEET, 'player-2'))),
+      sleep: vi.fn((ms: number) => {
+        sleeps.push(ms);
+        return Promise.resolve();
+      }),
+    });
+    await routeGatewayCommand(
+      fakeClient({ redis: fakeRedis(null) }),
+      fakeCommand({ createdTimestamp: NOW - 5_000 }),
+      fakeLogger(),
+      router,
+    );
+    expect(sleeps).toEqual([400, 900]);
   });
 });

@@ -10,6 +10,7 @@ export default defineCommand({
     .setName('nowplaying')
     .setDescription('Show what is currently playing.'),
   category: 'music',
+  respond: 'immediate',
   guildOnly: true,
   cooldownSeconds: 3,
 

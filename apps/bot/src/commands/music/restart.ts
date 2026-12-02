@@ -14,6 +14,7 @@ export default defineCommand({
     .setName('restart')
     .setDescription('Restart the current track from the beginning.'),
   category: 'music',
+  respond: 'immediate',
   guildOnly: true,
   cooldownSeconds: 2,
   djOnly: true,

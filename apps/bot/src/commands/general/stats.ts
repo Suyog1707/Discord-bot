@@ -19,6 +19,7 @@ export default defineCommand({
     .setName('stats')
     .setDescription("View the bot's uptime, server count and resource usage."),
   category: 'general',
+  respond: 'immediate',
   cooldownSeconds: 10,
 
   async execute({ interaction }) {

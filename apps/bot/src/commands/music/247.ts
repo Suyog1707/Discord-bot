@@ -13,6 +13,7 @@ export default defineCommand({
       option.setName('enabled').setDescription('On or off (omit to toggle)').setRequired(false),
     ),
   category: 'music',
+  respond: 'immediate',
   guildOnly: true,
   cooldownSeconds: 3,
   userPermissions: [PermissionFlagsBits.ManageGuild],

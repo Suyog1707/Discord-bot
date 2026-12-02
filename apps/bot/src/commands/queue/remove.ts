@@ -22,6 +22,7 @@ export default defineCommand({
         .setRequired(true),
     ),
   category: 'queue',
+  respond: 'immediate',
   guildOnly: true,
   cooldownSeconds: 2,
   djOnly: true,

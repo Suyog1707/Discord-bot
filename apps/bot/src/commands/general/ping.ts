@@ -13,12 +13,15 @@ export default defineCommand({
     .setName('ping')
     .setDescription('Check whether the bot is responsive and view its latency.'),
   category: 'general',
+  respond: 'immediate',
   cooldownSeconds: 5,
 
   async execute({ interaction }) {
-    // The interaction is already acknowledged by the time execute runs, so the
-    // round trip is measured against the first message we actually put on the
-    // channel — which now includes the deferral the user really waited for.
+    // The first `editReply` is the first message we actually put on the
+    // channel. When routed it is converted into the initial interaction
+    // callback and still resolves to the created Message; when deferred it
+    // edits the placeholder. Either way the round trip is measured against it,
+    // from the interaction's creation.
     const sent = await interaction.editReply({ content: 'Pinging…' });
 
     const roundTripMs = sent.createdTimestamp - interaction.createdTimestamp;

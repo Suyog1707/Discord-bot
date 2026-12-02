@@ -21,6 +21,7 @@ import type { Logger } from '../lib/logger.js';
 import type { BotClient } from './bot-client.js';
 import { resolveDeferral, subcommandOf } from './command.js';
 import { runGuards } from './guards.js';
+import { immediateGateOf, trackFirstResponse } from './immediate-response.js';
 import {
   acknowledge,
   claimInteraction,
@@ -48,9 +49,30 @@ export async function dispatchChatInputCommand(
       'Duplicate dispatch for the same interaction id — dropping. ' +
         'This means duplicate listeners or a second bot process sharing the token.',
     );
+    immediateGateOf(interaction)?.dispose();
     return;
   }
 
+  // Installed first, outermost, so it sees the calls exactly as the command
+  // made them in both modes.
+  const gate = immediateGateOf(interaction);
+  const firstResponseMs = trackFirstResponse(interaction);
+  try {
+    await runClaimedCommand(client, interaction, logger, gate, firstResponseMs);
+  } finally {
+    // An immediate command that never answered must not leave a deadline timer
+    // behind to defer an interaction nobody is working on.
+    gate?.dispose();
+  }
+}
+
+async function runClaimedCommand(
+  client: BotClient,
+  interaction: ChatInputCommandInteraction,
+  logger: Logger,
+  gate: ReturnType<typeof immediateGateOf>,
+  firstResponseMs: () => number | undefined,
+): Promise<void> {
   const command = client.commands.get(interaction.commandName);
 
   const commandLogger = logger.child({
@@ -86,12 +108,23 @@ export async function dispatchChatInputCommand(
   // the routed path can share this code rather than branch around it.
   const deferral = resolveDeferral(command.deferral, subcommandOf(interaction));
 
-  const alive = await acknowledge(interaction, deferral, commandLogger);
-  if (!alive) return;
-  commandLogger.debug(
-    { ackMs: Date.now() - startedAt, receivedAgeMs, deferral },
-    'Interaction acknowledged',
-  );
+  // An immediate command is not acknowledged up front: its first response is
+  // the initial callback, and the gate defers on its behalf at the deadline.
+  if (gate === undefined) {
+    const alive = await acknowledge(interaction, deferral, commandLogger);
+    if (!alive) return;
+    commandLogger.debug(
+      { ackMs: Date.now() - startedAt, receivedAgeMs, deferral },
+      'Interaction acknowledged',
+    );
+  }
+
+  /** Fields shared by the outcome lines, read when the line is written. */
+  const responseFields = (): Record<string, unknown> => ({
+    respond: gate === undefined ? 'deferred' : 'immediate',
+    initialResponse: gate === undefined ? 'defer' : gate.initialResponse(),
+    firstResponseMs: firstResponseMs(),
+  });
 
   // Guards cover guild-only, permissions, cooldowns and the DJ role.
   const guardStartedAt = Date.now();
@@ -121,7 +154,7 @@ export async function dispatchChatInputCommand(
   try {
     await command.execute({ interaction, logger: commandLogger });
     commandLogger.info(
-      { durationMs: Date.now() - startedAt, guardMs, receivedAgeMs },
+      { durationMs: Date.now() - startedAt, guardMs, receivedAgeMs, ...responseFields() },
       'Command executed',
     );
   } catch (error) {
@@ -136,6 +169,7 @@ export async function dispatchChatInputCommand(
         guardMs,
         receivedAgeMs,
         acknowledged: interaction.deferred || interaction.replied,
+        ...responseFields(),
       },
       'Command failed',
     );

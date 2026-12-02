@@ -13,6 +13,7 @@ export default defineCommand({
     .setName('previous')
     .setDescription('Play the previous track again.'),
   category: 'music',
+  respond: 'immediate',
   guildOnly: true,
   cooldownSeconds: 2,
   djOnly: true,

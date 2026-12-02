@@ -35,6 +35,7 @@ export default defineCommand({
         .setMaxLength(10),
     ),
   category: 'music',
+  respond: 'immediate',
   guildOnly: true,
   cooldownSeconds: 2,
   djOnly: true,

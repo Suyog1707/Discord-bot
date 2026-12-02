@@ -13,6 +13,7 @@ export default defineCommand({
     .setName('clear')
     .setDescription('Clear all upcoming tracks (the current track keeps playing).'),
   category: 'queue',
+  respond: 'immediate',
   guildOnly: true,
   cooldownSeconds: 3,
   djOnly: true,

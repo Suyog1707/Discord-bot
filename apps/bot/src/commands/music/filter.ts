@@ -65,6 +65,7 @@ export default defineCommand({
       subcommand.setName('status').setDescription('Show the active filter.'),
     ),
   category: 'music',
+  respond: 'immediate',
   guildOnly: true,
   cooldownSeconds: 3,
   djOnly: true,

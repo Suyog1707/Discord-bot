@@ -12,6 +12,7 @@ import {
 export default defineCommand({
   data: new SlashCommandBuilder().setName('pause').setDescription('Pause the current track.'),
   category: 'music',
+  respond: 'immediate',
   guildOnly: true,
   cooldownSeconds: 2,
   djOnly: true,

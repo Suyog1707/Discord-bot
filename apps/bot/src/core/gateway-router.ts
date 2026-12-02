@@ -30,6 +30,7 @@ import {
   discordAckKey,
   type DiscordAckOutcome,
   encodeInteractionEnvelope,
+  IMMEDIATE_RESPONSE_DEADLINE_MS,
   interactionAckKey,
   routeInteraction,
   type BotPresence,
@@ -37,7 +38,11 @@ import {
   type RoutingDecision,
 } from '@discord-music/shared';
 import { claimAndHandOver, handOver, readBotIds, type Redis } from '@discord-music/shared/redis';
-import type { ChatInputCommandInteraction, MessageComponentInteraction } from 'discord.js';
+import {
+  MessageFlags,
+  type ChatInputCommandInteraction,
+  type MessageComponentInteraction,
+} from 'discord.js';
 
 import { getEnv } from '../config/env.js';
 import type { Logger } from '../lib/logger.js';
@@ -72,6 +77,24 @@ export const PICKUP_CHECKS_MS = [400, 900] as const;
  * running late waits for a confirmed acknowledgement, as before.
  */
 export const OVERLAP_MAX_AGE_MS = 2_000;
+
+/**
+ * The oldest an interaction may be and still be answered "immediately".
+ *
+ * An immediate command is not acknowledged by main: the owning bot has until
+ * `createdTimestamp + IMMEDIATE_RESPONSE_DEADLINE_MS` to answer, else it
+ * defers. Production delivery age is ~0.3–0.5 s, so anything already older
+ * than this is too close to that deadline to be worth the gamble and takes
+ * today's path — defer first, answer later.
+ */
+/**
+ * The least an immediate-mode pickup check waits, however little of the
+ * deadline is left: a late hand-over must not make main's check near-instant,
+ * before the bot has had any chance to write its acknowledgement.
+ */
+export const PICKUP_CHECK_MIN_WAIT_MS = 150;
+
+export const IMMEDIATE_MAX_AGE_MS = 800;
 
 /** Everything with a side effect, so a test can drive the router without any. */
 export interface GatewayRouterDeps {
@@ -180,24 +203,36 @@ export async function routeGatewayCommand(
    */
   const router = deps ?? gatewayRouterDeps(client);
   const deferral = resolveDeferral(command.deferral, subcommandOf(interaction));
+  // Immediate: main sends nothing and the owning bot's first response is the
+  // initial callback. Only for a command that opted in and a fresh interaction.
+  const immediate =
+    command.respond === 'immediate' &&
+    router.now() - interaction.createdTimestamp < IMMEDIATE_MAX_AGE_MS;
   let ackMs: number | undefined;
   // `dead` stops everything. `unknown` (the request threw, so the
   // acknowledgement may have landed) carries on: a reply that then fails is
   // logged, which beats leaving the caller with no answer at all.
-  const acking: Promise<DiscordAckOutcome> = acknowledge(interaction, deferral, logger).then(
-    (alive) => {
-      ackMs = router.now() - interaction.createdTimestamp;
-      return alive ? DISCORD_ACK_OUTCOME.ok : DISCORD_ACK_OUTCOME.dead;
-    },
-    (error: unknown) => {
-      logger.error({ err: error, commandName: interaction.commandName }, 'Acknowledgement failed');
-      return DISCORD_ACK_OUTCOME.unknown;
-    },
-  );
+  const acking: Promise<DiscordAckOutcome> = immediate
+    ? Promise.resolve(DISCORD_ACK_OUTCOME.ok)
+    : acknowledge(interaction, deferral, logger).then(
+        (alive) => {
+          ackMs = router.now() - interaction.createdTimestamp;
+          return alive ? DISCORD_ACK_OUTCOME.ok : DISCORD_ACK_OUTCOME.dead;
+        },
+        (error: unknown) => {
+          logger.error(
+            { err: error, commandName: interaction.commandName },
+            'Acknowledgement failed',
+          );
+          return DISCORD_ACK_OUTCOME.unknown;
+        },
+      );
 
-  const overlap = router.now() - interaction.createdTimestamp < OVERLAP_MAX_AGE_MS;
+  const overlap = !immediate && router.now() - interaction.createdTimestamp < OVERLAP_MAX_AGE_MS;
   // Only a bot that was handed the command early reads the outcome.
-  if (overlap) {
+  if (immediate) {
+    // Nothing to record: the bot owns the initial response (`respondBy`).
+  } else if (overlap) {
     void acking.then((outcome) =>
       redis
         .set(discordAckKey(interaction.id), outcome, 'EX', DISCORD_ACK_TTL_SECONDS)
@@ -209,8 +244,16 @@ export async function routeGatewayCommand(
     return;
   }
 
-  /** Edit the placeholder — only once it exists (or may well exist). */
+  /**
+   * Answer the caller from main. Deferred: edit the placeholder, once it exists
+   * (or may well exist). Immediate: nothing was sent, so this is the initial
+   * callback — and the bot may be answering too, so a 40060 is expected.
+   */
   const replyOnceAcked = async (content: string): Promise<void> => {
+    if (immediate) {
+      await replyInitially(interaction, content, deferral, logger);
+      return;
+    }
     if ((await acking) !== DISCORD_ACK_OUTCOME.dead) await reply(interaction, content, logger);
   };
 
@@ -253,6 +296,9 @@ export async function routeGatewayCommand(
       voiceChannelId: decision.voiceChannelId,
       routedAt: router.now(),
       ...(overlap ? { ackPending: true } : {}),
+      ...(immediate
+        ? { respondBy: interaction.createdTimestamp + IMMEDIATE_RESPONSE_DEADLINE_MS }
+        : {}),
     });
 
     // Reserve the bot and hand over in one round trip when the decision
@@ -295,6 +341,7 @@ export async function routeGatewayCommand(
         ackMs,
         handOverMs,
         ackOverlapped: overlap,
+        respond: immediate ? 'immediate' : 'deferred',
       },
       'Command routed',
     );
@@ -306,7 +353,14 @@ export async function routeGatewayCommand(
       return;
     }
 
-    await confirmPickup(redis, interaction, botId, router, logger);
+    await confirmPickup(
+      redis,
+      interaction,
+      botId,
+      router,
+      logger,
+      immediate ? deferral : undefined,
+    );
   } catch (error) {
     const unavailable = error instanceof FleetUnavailableError;
     logger.error({ err: error, commandName, unavailable }, 'Routing failed');
@@ -322,7 +376,9 @@ export async function routeGatewayCommand(
  * Make sure somebody actually took the work.
  *
  * The placeholder is already on screen, so a bot that never picks up leaves a
- * spinner nothing will finish. Same two reads as the web router.
+ * spinner nothing will finish. Same two reads as the web router. In immediate
+ * mode there is no placeholder, but nobody answering is just as bad, and the
+ * apology is the initial callback (`immediateVisibility` is set).
  */
 async function confirmPickup(
   redis: Redis,
@@ -330,16 +386,58 @@ async function confirmPickup(
   botId: string,
   router: GatewayRouterDeps,
   logger: Logger,
+  immediateVisibility?: 'public' | 'ephemeral',
 ): Promise<void> {
   const key = interactionAckKey(interaction.id);
+  // With no placeholder behind it, main's answer is only possible inside
+  // Discord's window, so the checks are squeezed to finish by the deadline.
+  const deadline = interaction.createdTimestamp + IMMEDIATE_RESPONSE_DEADLINE_MS;
   for (const delayMs of PICKUP_CHECKS_MS) {
-    await router.sleep(delayMs);
+    const wait =
+      immediateVisibility === undefined
+        ? delayMs
+        : Math.max(PICKUP_CHECK_MIN_WAIT_MS, Math.min(delayMs, deadline - router.now()));
+    await router.sleep(wait);
     const picked = await redis.get(key).catch(() => 'unknown');
     if (picked !== null) return;
+    if (immediateVisibility !== undefined && router.now() >= deadline) break;
   }
 
   logger.error({ botId, interactionId: interaction.id }, 'Nobody picked that up');
-  await reply(interaction, `**${botId}** did not respond. Try again in a moment.`, logger);
+  const message = `**${botId}** did not respond. Try again in a moment.`;
+  if (immediateVisibility === undefined) await reply(interaction, message, logger);
+  else await replyInitially(interaction, message, immediateVisibility, logger);
+}
+
+/**
+ * Answer an immediate command from main: the INITIAL callback. Never throws.
+ *
+ * Main and the owning bot can both end up answering (a late pickup racing the
+ * "did not respond" check, or a failure after the hand-over). Exactly one
+ * initial response wins at Discord; the loser gets 40060 and only logs.
+ * Visibility is what the deferral mode would have given.
+ */
+async function replyInitially(
+  interaction: ChatInputCommandInteraction,
+  content: string,
+  visibility: 'public' | 'ephemeral',
+  logger: Logger,
+): Promise<void> {
+  try {
+    await interaction.reply({
+      content,
+      flags: visibility === 'ephemeral' ? MessageFlags.Ephemeral : undefined,
+    });
+  } catch (error) {
+    if (isDeadInteraction(error)) {
+      logger.warn(
+        { interactionId: interaction.id, discordCode: (error as { code?: unknown }).code },
+        'Someone else answered, or the interaction expired; main reply dropped',
+      );
+      return;
+    }
+    logger.error({ err: error, interactionId: interaction.id }, 'Could not reply to the command');
+  }
 }
 
 /**

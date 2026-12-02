@@ -88,6 +88,7 @@ export default defineCommand({
         ),
     ),
   category: 'settings',
+  respond: 'immediate',
   guildOnly: true,
   cooldownSeconds: 3,
   userPermissions: [PermissionFlagsBits.ManageGuild],

@@ -17,6 +17,7 @@ export default defineCommand({
     .setName('help')
     .setDescription('List every available command, grouped by category.'),
   category: 'general',
+  respond: 'immediate',
   cooldownSeconds: 5,
 
   async execute({ interaction }) {

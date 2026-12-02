@@ -74,6 +74,17 @@ export type DiscordAckOutcome = (typeof DISCORD_ACK_OUTCOME)[keyof typeof DISCOR
 export const DISCORD_ACK_TTL_SECONDS = 60;
 
 /**
+ * How long after an interaction's creation the bot that owns an immediate
+ * response must have put *something* on Discord's initial callback.
+ *
+ * Discord's window is 3 s from creation. A `deferReply` from this VPS takes
+ * ~0.4 s typically (spikes up to ~2.5 s have been observed, which break the
+ * old path too), so 2.0 s leaves about a second for the defer to land. See
+ * `InteractionEnvelope.respondBy`.
+ */
+export const IMMEDIATE_RESPONSE_DEADLINE_MS = 2_000;
+
+/**
  * How long queued work stays worth doing.
  *
  * An interaction token is valid for fifteen minutes, but nobody wants an answer
@@ -156,6 +167,19 @@ export const interactionEnvelopeSchema = z.object({
    * router, and older routers) means it had already landed.
    */
   ackPending: z.boolean().optional(),
+  /**
+   * The receiving bot owns the INITIAL response to Discord: the router sent
+   * nothing, not even "thinking…". The value is a wall-clock ms deadline
+   * (`createdTimestamp + IMMEDIATE_RESPONSE_DEADLINE_MS`); a bot that has not
+   * answered by then must `deferReply` with this envelope's `deferral`
+   * visibility, so a command that turns out slow degrades to today's
+   * behaviour instead of expiring. Absent (the web router, older routers, any
+   * command not opted in) means the router already deferred, as always.
+   *
+   * Mutually exclusive with `ackPending` in practice; if both are ever set the
+   * bot takes the safe, deferred path.
+   */
+  respondBy: z.number().int().positive().optional(),
 });
 
 export type InteractionEnvelope = z.infer<typeof interactionEnvelopeSchema>;

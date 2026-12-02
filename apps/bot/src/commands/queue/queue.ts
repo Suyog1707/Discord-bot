@@ -16,6 +16,7 @@ export default defineCommand({
       option.setName('page').setDescription('Page number').setMinValue(1),
     ),
   category: 'queue',
+  respond: 'immediate',
   guildOnly: true,
   cooldownSeconds: 3,
 

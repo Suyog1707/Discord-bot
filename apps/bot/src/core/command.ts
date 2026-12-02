@@ -100,6 +100,27 @@ export interface CommandDefinition {
    * `editReply`/`followUp`.
    */
   readonly deferral?: DeferralSpec;
+  /**
+   * How the command is first answered. Defaults to `'deferred'`: the router
+   * says "thinking…" at once and the command later edits that reply.
+   *
+   * `'immediate'` skips the placeholder: the router sends nothing, and the
+   * command's first response IS the initial interaction callback (type 4), so
+   * Discord is answered once instead of twice (~0.4 s per call from the VPS).
+   * Visibility still comes from {@link CommandDefinition.deferral}: an
+   * ephemeral mode makes the reply ephemeral.
+   *
+   * THE RULE: opt in only commands whose work is local and fast (in-memory
+   * queue/player state, the local Lavalink node, a single local Postgres or
+   * Redis query). Anything with external network calls that can exceed ~1 s
+   * (YouTube, Spotify, LRCLIB, AI, search, voice joins, playlist imports)
+   * stays deferred. A slow immediate command is still safe — if nothing was
+   * sent 2 s after the interaction was created the bot defers on the
+   * command's behalf — but it looks worse than a plain deferred one.
+   *
+   * Only the routed (Redis) path honours this; the local fallback defers.
+   */
+  readonly respond?: 'immediate' | 'deferred';
   execute(context: CommandContext): Promise<void>;
   autocomplete?(context: AutocompleteContext): Promise<void>;
 }

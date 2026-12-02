@@ -13,6 +13,7 @@ export default defineCommand({
     .setName('history')
     .setDescription('Show recently played tracks in this server.'),
   category: 'music',
+  respond: 'immediate',
   guildOnly: true,
   cooldownSeconds: 5,
 

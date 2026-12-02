@@ -234,6 +234,10 @@ export class InteractionSubscriber {
 
     // Started now, so it is usually settled by the time the command has
     // anything to say; only the command's responses wait on it.
+    // An envelope that says the bot owns the initial response (`respondBy`)
+    // has no router acknowledgement to wait for. If both are somehow set, the
+    // safe deferred behaviour wins.
+    const immediate = envelope.respondBy !== undefined && envelope.ackPending !== true;
     const acknowledged =
       envelope.ackPending === true
         ? waitForDiscordAck(
@@ -271,6 +275,14 @@ export class InteractionSubscriber {
       envelope.payload as unknown as APIChatInputApplicationCommandInteraction,
       envelope.deferral,
       acknowledged,
+      immediate && envelope.respondBy !== undefined
+        ? {
+            respondBy: envelope.respondBy,
+            logger: routedLogger.child({
+              interactionId: envelope.payload.id,
+            }),
+          }
+        : undefined,
     );
     markRouted(interaction, {
       routedAt: envelope.routedAt,
