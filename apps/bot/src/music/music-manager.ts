@@ -24,6 +24,7 @@ import {
   Connectors,
   Constants,
   LoadType,
+  Player,
   Shoukaku,
   type LavalinkResponse,
   type Node,
@@ -138,6 +139,18 @@ const VOICE_JOIN_ATTEMPTS = 2;
 const VOICE_RESET_SETTLE_MS = 500;
 /** Pause between tearing a dead voice session down and rebuilding it. */
 const VOICE_RECONNECT_DELAY_MS = 1_000;
+/**
+ * After a Lavalink restart, how many rooms are moved onto the new session at
+ * once. Each rebuild is a voice leave and join; every room at once would be a
+ * burst of voice gateway traffic and a flood of Lavalink player creations.
+ */
+const SESSION_REBUILD_CONCURRENCY = 3;
+/**
+ * A room whose session was rebuilt this recently is not rebuilt again for an
+ * error: if the fresh session also says "Session not found" another rebuild
+ * will not help, and retrying per track would walk the whole queue into it.
+ */
+const SESSION_REBUILD_COOLDOWN_MS = 60_000;
 /** Reconnects allowed per guild inside {@link VOICE_RECONNECT_WINDOW_MS}. */
 const VOICE_RECONNECT_MAX_ATTEMPTS = 3;
 /**
@@ -458,6 +471,18 @@ export class MusicManager {
 
   /** Guilds currently rebuilding a voice connection, and their recent attempts. */
   readonly #voiceReconnects = new Map<string, ReconnectBudget>();
+  /**
+   * The Lavalink session each room's player was last bound to, and when. One
+   * rebuild per room per session is what keeps two `ready` events, or a ready
+   * racing a failing /play, from rebuilding a room twice.
+   */
+  readonly #roomSessions = new Map<string, { readonly sessionId: string; readonly at: number }>();
+  /** Rebuilds in flight, so concurrent triggers share one instead of racing. */
+  readonly #sessionRebuilds = new Map<string, Promise<boolean>>();
+  /** Rooms whose rebuild may leave voice; see {@link isRebuildingSession}. */
+  readonly #rebuildingSessions = new Set<string>();
+  /** Serialises the post-restart sweeps: a second ready waits for the first. */
+  #sessionSweep: Promise<void> = Promise.resolve();
 
   /**
    * Session hosts and their DJ grants.
@@ -546,6 +571,11 @@ export class MusicManager {
     this.shoukaku.on('ready', (name, lavalinkResume) => {
       this.#ensureGiveUpWatched();
       logger.info({ node: name, resumed: lavalinkResume }, 'Lavalink node ready');
+      // A resumed session still has its players. A fresh one (Lavalink was
+      // recreated, or its resume window lapsed) has none, while every existing
+      // room keeps a Shoukaku player bound to the dead session: each later
+      // request fails with "Session not found" until somebody /disconnects.
+      if (!lavalinkResume) this.#queueSessionSweep();
     });
     this.shoukaku.on('error', (name, error) => {
       this.#ensureGiveUpWatched();
@@ -1065,6 +1095,7 @@ export class MusicManager {
       options.voiceChannelId,
       options.shardId,
     );
+    this.#noteRoomSession(options.guildId);
 
     const guildPlayer = new GuildPlayer({
       guildId: options.guildId,
@@ -1089,6 +1120,7 @@ export class MusicManager {
         if (decideVoiceClose(code) === 'ignore') return;
         void this.#reconnectVoice(guildId, code, reason);
       },
+      onSessionLost: (guildId, { replay }) => this.#rebuildSession(guildId, 'error', replay),
       onAutoplayRequest: (guildId, count) => this.pickAutoplayTracks(guildId, count),
       // The session ledger follows the queue's owner: whose library and
       // dislikes the planner reads is decided here, not by whoever's request
@@ -2696,6 +2728,187 @@ export class MusicManager {
     return claim.decision;
   }
 
+  /** Remember which Lavalink session this room's player was just bound to. */
+  #noteRoomSession(guildId: string): void {
+    const sessionId = this.shoukaku.nodes.get(this.#node.name)?.sessionId;
+    if (sessionId === undefined || sessionId === null) return;
+    this.#roomSessions.set(guildId, { sessionId, at: Date.now() });
+  }
+
+  /**
+   * Move every room onto the node's current session, a few at a time.
+   *
+   * Queued behind any sweep already running, and each room is skipped when it
+   * is already on the current session, so a duplicate ready does no work.
+   */
+  #queueSessionSweep(): void {
+    this.#sessionSweep = this.#sessionSweep
+      .then(async () => {
+        const guildIds = [...this.#players.keys()];
+        for (let at = 0; at < guildIds.length; at += SESSION_REBUILD_CONCURRENCY) {
+          await Promise.all(
+            guildIds
+              .slice(at, at + SESSION_REBUILD_CONCURRENCY)
+              .map((guildId) => this.#rebuildSession(guildId, 'ready', true)),
+          );
+        }
+      })
+      .catch((error: unknown) => {
+        logger.error({ err: error }, 'Moving rooms onto the new Lavalink session failed');
+      });
+  }
+
+  /**
+   * Bind a room's player to the node's CURRENT Lavalink session.
+   *
+   * Lavalink forgot the room when it restarted, and Shoukaku never replays it:
+   * the player keeps the old session (or a replaced node object whose session
+   * is null), so every request answers "Session not found". The room's own
+   * `GuildPlayer` survives — only its Shoukaku player is replaced, via a fresh
+   * voice join — so queue, history and settings are untouched. Not
+   * `#reconnectVoice`: that destroys the room and rebuilds it as a NEW play
+   * (new announcement, new history row), which is wrong for a session swap.
+   *
+   * Concurrent callers share one rebuild. Resolves false when nothing was
+   * rebuilt or the rebuild failed; the caller then fails as it always did.
+   */
+  #rebuildSession(guildId: string, source: 'ready' | 'error', replay: boolean): Promise<boolean> {
+    const running = this.#sessionRebuilds.get(guildId);
+    if (running !== undefined) return running;
+    const run = this.#runSessionRebuild(guildId, source, replay).finally(() => {
+      this.#sessionRebuilds.delete(guildId);
+    });
+    this.#sessionRebuilds.set(guildId, run);
+    return run;
+  }
+
+  async #runSessionRebuild(
+    guildId: string,
+    source: 'ready' | 'error',
+    replay: boolean,
+  ): Promise<boolean> {
+    if (this.#shuttingDown) return false;
+    const player = this.#players.get(guildId);
+    const node = this.shoukaku.nodes.get(this.#node.name);
+    const sessionId = node?.sessionId;
+    if (
+      player === undefined ||
+      node === undefined ||
+      sessionId === null ||
+      sessionId === undefined
+    ) {
+      return false;
+    }
+    if (node.state !== Constants.State.CONNECTED) return false;
+
+    const bound = this.#roomSessions.get(guildId);
+    if (bound?.sessionId === sessionId) {
+      // A ready that finds the room already moved has nothing to do. An error
+      // on a session the room was just moved onto means the rebuild did not
+      // help; a second one would not either.
+      if (source === 'ready') return true;
+      if (Date.now() - bound.at < SESSION_REBUILD_COOLDOWN_MS) return false;
+    }
+
+    logger.warn(
+      { guildId, source, sessionId, previous: bound?.sessionId },
+      'Lavalink session changed under a room; rejoining on the new session',
+    );
+    this.#rebuildingSessions.add(guildId);
+    try {
+      // Discord's voice connection is fine; only Lavalink lost its player. So
+      // first try to keep the connection and just create the player on the new
+      // session. Leaving voice would make Discord send the bot a
+      // "channel null" voice state, which the voice-state handler reads as a
+      // kick and answers by destroying the room.
+      const fresh =
+        (await this.#reattachPlayer(guildId, node)) ?? (await this.#rejoinVoice(guildId, player));
+      // Stamped before the replay: an error the replay hits must find the
+      // cooldown already running.
+      this.#noteRoomSession(guildId);
+      if (this.#players.get(guildId) !== player) {
+        // The room was torn down while the rebuild was in flight. Its
+        // teardown left voice BEFORE this rebuild registered the fresh player
+        // (or joined), so that player would be orphaned and keep voice. Leave
+        // again, unless a new room for the guild has since taken over.
+        if (!this.#players.has(guildId)) {
+          await this.shoukaku.leaveVoiceChannel(guildId).catch(() => undefined);
+        }
+        return false;
+      }
+      await player.rebind(fresh, { replay });
+      logger.info(
+        { guildId, source, replayed: replay },
+        'Room moved onto the new Lavalink session',
+      );
+      return true;
+    } catch (error) {
+      logger.error(
+        { err: error, guildId, source },
+        'Could not rebuild the room on the new session',
+      );
+      // Not stamped: a failed join leaves the room unbound, so the next ready
+      // or error may try again.
+      return false;
+    } finally {
+      this.#rebuildingSessions.delete(guildId);
+    }
+  }
+
+  /**
+   * Whether a room is being moved onto a new Lavalink session. The voice-state
+   * handler consults it: while the fallback leaves and rejoins voice, the
+   * bot's own "left the channel" event is part of the rebuild, not a kick.
+   */
+  isRebuildingSession(guildId: string): boolean {
+    return this.#rebuildingSessions.has(guildId);
+  }
+
+  /**
+   * Create the room's player on the node's current session without touching
+   * Discord: a fresh Shoukaku player is given the existing voice connection's
+   * server update, which is how Lavalink learns where to send audio. Mirrors
+   * what `Shoukaku.joinVoiceChannel` wires up. Null when there is no usable
+   * connection, and the caller falls back to a full rejoin.
+   */
+  async #reattachPlayer(guildId: string, node: Node): Promise<LavalinkPlayer | null> {
+    const connection = this.shoukaku.connections.get(guildId);
+    if (connection?.serverUpdate == null || connection.state !== Constants.State.CONNECTED) {
+      return null;
+    }
+    try {
+      const fresh = new Player(guildId, node);
+      await fresh.sendServerUpdate(connection);
+      // The listener `joinVoiceChannel` registered closes over the OLD player;
+      // left in place it would keep sending updates to the dead session.
+      connection.removeAllListeners('connectionUpdate');
+      connection.on('connectionUpdate', (state) => {
+        if (state !== Constants.VoiceState.SESSION_READY) return;
+        fresh.sendServerUpdate(connection).catch((error: unknown) => {
+          logger.warn({ err: error, guildId }, 'Voice server update to Lavalink failed');
+        });
+      });
+      this.shoukaku.players.get(guildId)?.removeAllListeners();
+      this.shoukaku.players.set(guildId, fresh);
+      return fresh;
+    } catch (error) {
+      logger.warn({ err: error, guildId }, 'Could not reuse the voice connection; rejoining');
+      return null;
+    }
+  }
+
+  /** Fallback: release the dead connection and join the channel again. */
+  async #rejoinVoice(guildId: string, player: GuildPlayer): Promise<LavalinkPlayer> {
+    // Releases the old connection and its dead player; the join is then a
+    // real transition to Discord, not a no-op on a state it holds.
+    await this.shoukaku.leaveVoiceChannel(guildId);
+    return this.#joinVoiceChannel(
+      guildId,
+      player.voiceChannelId,
+      this.#client.guilds.cache.get(guildId)?.shardId ?? 0,
+    );
+  }
+
   /**
    * Rebuild a voice connection Discord closed under us.
    *
@@ -2828,6 +3041,7 @@ export class MusicManager {
     this.#autoplay?.clear(roomIdOf(guildId, player.voiceChannelId));
 
     this.#players.delete(guildId);
+    this.#roomSessions.delete(guildId);
     // Left on purpose, so no restart should bring the room back. A no-op
     // during shutdown, when the record must survive the teardown.
     void this.#resume?.tracker.forget(guildId, player.voiceChannelId);

@@ -211,6 +211,19 @@ export interface GuildPlayerOptions {
    * object, which only the manager can do. Must return immediately.
    */
   readonly onVoiceClosed?: (guildId: string, code: number, reason: string) => void;
+  /**
+   * Called when Lavalink says the player's session is gone ("Session not
+   * found"): a restarted Lavalink, or a node object replaced under us. This
+   * object cannot rebuild its own connection, so the manager joins the voice
+   * channel again and hands the fresh Shoukaku player back through
+   * {@link GuildPlayer.rebind} (`replay` says whether that should also restart
+   * the playing track). Resolves true when the player is bound to a live
+   * session, false when it could not be (or a rebuild was already spent).
+   */
+  readonly onSessionLost?: (
+    guildId: string,
+    options: { readonly replay: boolean },
+  ) => Promise<boolean>;
   /** Fire-and-forget realtime event sink (Redis → dashboard SSE). */
   readonly onEvent?: (type: PlayerEventType, state: PlayerSnapshot | null) => void;
 }
@@ -221,7 +234,12 @@ export class GuildPlayer {
 
   #voiceChannelId: string;
   readonly #textChannelId: string;
-  readonly #player: Player;
+  /**
+   * Not readonly: a restarted Lavalink forgets every player, and the Shoukaku
+   * `Player` bound to the old session is unusable. {@link rebind} swaps it so
+   * the queue, history cursor and listeners of this room survive.
+   */
+  #player: Player;
   readonly #client: Client;
   readonly #store: QueueStore;
   readonly #logger: Logger;
@@ -426,6 +444,22 @@ export class GuildPlayer {
    */
   #stopSnapshot: { readonly track: QueuedTrack; readonly playSeq: number } | null = null;
   readonly #onVoiceClosed: ((guildId: string, code: number, reason: string) => void) | undefined;
+  readonly #onSessionLost:
+    ((guildId: string, options: { readonly replay: boolean }) => Promise<boolean>) | undefined;
+  /**
+   * True while {@link rebind} is restarting the track on the new session. A
+   * session error in that window must fail as before: asking the manager for
+   * another rebuild would wait on the very rebuild that is running.
+   */
+  #rebinding = false;
+  /** Set while pause() runs, so a rebuild it triggers restarts the track paused. */
+  #pauseOnRebind = false;
+  /**
+   * The play that restarted itself after a session rebuild. It continues a
+   * play the room already announced, so its `start` must not post "Now
+   * playing" again.
+   */
+  #quietPlaySeq = 0;
   readonly #onEvent: ((type: PlayerEventType, state: PlayerSnapshot | null) => void) | undefined;
 
   constructor(options: GuildPlayerOptions) {
@@ -454,6 +488,7 @@ export class GuildPlayer {
     this.#onAutoplayRequest = options.onAutoplayRequest;
     this.#onTrackStarted = options.onTrackStarted;
     this.#onVoiceClosed = options.onVoiceClosed;
+    this.#onSessionLost = options.onSessionLost;
     this.#onTrackFinished = options.onTrackFinished;
     this.#onFindAlternative = options.onFindAlternative;
     this.#onResolveLinks = options.onResolveLinks;
@@ -771,7 +806,7 @@ export class GuildPlayer {
     this.#advanceIntent = 'skip';
     this.#skipPlaySeq = this.#playSeq;
     // stopTrack fires the 'end' event (reason: stopped); advancement happens there.
-    await this.#player.stopTrack();
+    await this.#stopViaSession(this.#playing);
     return this.queue.current;
   }
 
@@ -817,7 +852,7 @@ export class GuildPlayer {
     if (track === null) return null;
     if (this.isPlaying) {
       const playSeq = this.#playSeq;
-      await this.#player.seekTo(0);
+      await this.#viaSession((player) => player.seekTo(0));
       // A new play begun during the request owns a stale position.
       if (playSeq === this.#playSeq) this.#positionTrusted = true;
     } else {
@@ -850,11 +885,11 @@ export class GuildPlayer {
     filters: FilterOptions,
   ): Promise<void> {
     if (name === null) {
-      await this.#player.clearFilters();
+      await this.#viaSession((player) => player.clearFilters());
     } else {
       // clearFilters first so presets replace instead of stack.
-      await this.#player.clearFilters();
-      await this.#player.setFilters(filters);
+      await this.#viaSession((player) => player.clearFilters());
+      await this.#viaSession((player) => player.setFilters(filters));
     }
     this.#activeFilter = name;
     this.#emit('FILTER_CHANGE');
@@ -864,7 +899,12 @@ export class GuildPlayer {
     // An explicit pause takes ownership of the paused state: the empty-room
     // resume must not later "undo" a pause somebody asked for.
     this.#pausedForEmptyRoom = false;
-    await this.#player.setPaused(true);
+    this.#pauseOnRebind = true;
+    try {
+      await this.#viaSession((player) => player.setPaused(true));
+    } finally {
+      this.#pauseOnRebind = false;
+    }
     this.#persist();
     // A pause is nothing playing. Forgotten, it would hold the bot forever.
     this.#syncIdleTimer();
@@ -873,7 +913,7 @@ export class GuildPlayer {
 
   async resume(): Promise<void> {
     this.#pausedForEmptyRoom = false;
-    await this.#player.setPaused(false);
+    await this.#viaSession((player) => player.setPaused(false));
     this.#persist();
     this.#syncIdleTimer();
     this.#emit('TRACK_RESUME');
@@ -881,14 +921,14 @@ export class GuildPlayer {
 
   async setVolume(volume: number): Promise<void> {
     this.#volume = volume;
-    await this.#player.setGlobalVolume(volume);
+    await this.#viaSession((player) => player.setGlobalVolume(volume));
     this.#persist();
     this.#emit('VOLUME_CHANGE');
   }
 
   async seekTo(positionMs: number): Promise<void> {
     const playSeq = this.#playSeq;
-    await this.#player.seekTo(positionMs);
+    await this.#viaSession((player) => player.seekTo(positionMs));
     // A new play begun during the request owns a stale position.
     if (playSeq === this.#playSeq) this.#positionTrusted = true;
     this.#emit('SEEK');
@@ -966,7 +1006,7 @@ export class GuildPlayer {
     // consumes this flag. Set it on an idle player and it would linger to
     // silently cancel autoplay at the next natural drain.
     this.#stopRequested = this.isPlaying;
-    await this.#player.stopTrack();
+    await this.#stopViaSession(this.#stopRequested);
     this.#persist();
     // A stop on a playing track is finished by its end event, which clears
     // `#playing` and syncs again; this covers a stop with nothing playing.
@@ -1256,13 +1296,16 @@ export class GuildPlayer {
       // than in front of it, so a slow third party never delays the embed.
       this.#currentLinks = NO_PLATFORM_LINKS;
       void this.#refreshLinks(track);
-      if (this.#announce) void this.#announceNowPlaying(track);
+      if (this.#announce && this.#quietPlaySeq !== this.#playSeq) {
+        void this.#announceNowPlaying(track);
+      }
 
       // Start choosing what comes after this while it is still playing.
       // Generating a recommendation takes a candidate sweep and a search, so
       // doing it only once the queue drains is heard as a gap of silence.
       // Fire-and-forget by construction — nothing here is awaited.
-      this.#onTrackStarted?.(this.guildId, track);
+      // A play restarted by a session rebuild continues one already counted.
+      if (this.#quietPlaySeq !== this.#playSeq) this.#onTrackStarted?.(this.guildId, track);
 
       // Keep the queue topped up while this track plays. This is the
       // low-water refill: autoplay adds music while there is still music,
@@ -2113,7 +2156,133 @@ export class GuildPlayer {
     this.#onTrackFinished?.(this.guildId, play.track, { skipped: false, playedMs });
   }
 
-  async #playTrack(track: QueuedTrack, startPositionMs = 0): Promise<void> {
+  /**
+   * Whether Lavalink refused a request because it no longer knows this player's
+   * session — what every request says after Lavalink restarted (a new session
+   * that never had this player) or after the node object the player belongs to
+   * was replaced (the request goes to `/sessions/null/...`). Both are 404s.
+   */
+  static isSessionLost(error: unknown): boolean {
+    if (!(error instanceof Error)) return false;
+    const status = (error as { readonly status?: unknown }).status;
+    return (
+      (status === undefined || status === 404) &&
+      /session not found|player not found/iu.test(error.message)
+    );
+  }
+
+  /**
+   * Ask the manager for a live session, unless `used` was already replaced by
+   * a rebuild that finished while the failing request was in flight.
+   */
+  async #recoverSession(used: Player, replay: boolean): Promise<boolean> {
+    if (this.#player !== used) return true;
+    if (this.#onSessionLost === undefined || this.#rebinding || this.#destroyed) return false;
+    return this.#onSessionLost(this.guildId, { replay });
+  }
+
+  /**
+   * Run a player request; if Lavalink has lost the session, rebuild it once
+   * and repeat the request on the fresh player. Without this every control
+   * (skip, seek, pause, volume) failed until somebody used /disconnect.
+   */
+  async #viaSession<T>(call: (player: Player) => Promise<T>): Promise<T> {
+    const used = this.#player;
+    try {
+      return await call(used);
+    } catch (error) {
+      // The rebuild restarts the playing track, so the repeated request lands
+      // on a room that is playing again, as the caller expected.
+      if (!GuildPlayer.isSessionLost(error) || !(await this.#recoverSession(used, true))) {
+        throw error;
+      }
+      return call(this.#player);
+    }
+  }
+
+  /**
+   * Stop the node's current track for a skip or /stop.
+   *
+   * After a session loss the rebuilt player has nothing playing, so no `end`
+   * will ever arrive: the rebuild does NOT restart the track (that would be an
+   * audible blip, and the retried stop would then end a NEW play that the
+   * skip intent no longer matches). The end Lavalink would have sent is
+   * processed here instead, through the same path, so the intent, history and
+   * advancement behave exactly as for a normal stop.
+   */
+  async #stopViaSession(wasLive: boolean): Promise<void> {
+    const used = this.#player;
+    const play = this.#currentPlay;
+    try {
+      await used.stopTrack();
+      return;
+    } catch (error) {
+      if (!GuildPlayer.isSessionLost(error) || !(await this.#recoverSession(used, false))) {
+        throw error;
+      }
+    }
+    if (play !== null && play.playSeq === this.#playSeq) {
+      if (wasLive) await this.#handleTrackEnd('stopped', play.track.identifier, play.playSeq);
+      return;
+    }
+    // A rebuild shared with another trigger already restarted the room under a
+    // new play; re-arm the skip for it and stop that one.
+    this.#skipPlaySeq = this.#playSeq;
+    await this.#player.stopTrack();
+  }
+
+  /**
+   * Move this room onto a freshly joined Shoukaku player — the session behind
+   * the old one is gone — keeping the queue, the cursor and the history.
+   *
+   * With `replay`, a track that was playing restarts at its position (paused
+   * stays paused) as a CONTINUATION, not a new play: the old play is marked
+   * ended so it is not written to history as replaced, and the restart is not
+   * announced again. An idle room is only rebound, so the next /play works.
+   */
+  async rebind(player: Player, options: { readonly replay: boolean }): Promise<void> {
+    const old = this.#player;
+    const current = this.queue.current;
+    const playSeq = this.#playSeq;
+    const resumeAt =
+      options.replay && this.#playing && current !== null && !this.#destroyed
+        ? {
+            track: current,
+            positionMs: Math.max(0, Math.round(this.positionMs)),
+            // A pause that is what failed must come back paused, not blip.
+            paused: old.paused || this.#pauseOnRebind,
+            // Only a play that already began was announced; one that had not
+            // (a /play that joined this rebuild) still needs its announcement.
+            started: this.#trackStartedAt > 0,
+          }
+        : null;
+
+    old.removeAllListeners();
+    this.#player = player;
+    this.#attachPlayerEvents();
+    // Fresh players start at Lavalink's default volume.
+    await player.setGlobalVolume(this.#volume);
+    // A request that started a new play while the volume call was in flight
+    // owns the room now; replaying the old one would clobber it.
+    if (resumeAt === null || this.#playSeq !== playSeq) return;
+
+    this.#endedPlaySeq = this.#playSeq;
+    this.#rebinding = true;
+    try {
+      await this.#playTrack(resumeAt.track, resumeAt.positionMs, {
+        ...(resumeAt.started && { announce: false }),
+        paused: resumeAt.paused,
+      });
+    } finally {
+      this.#rebinding = false;
+    }
+  }
+
+  async #playTrack(
+    track: QueuedTrack,
+    startPositionMs = 0,
+    options: { readonly announce?: boolean; readonly paused?: boolean } = {},
+  ): Promise<void> {
     // Whatever the queue was when it was restored, it is being played now
     // because somebody asked — the paths that start music on their own are
     // gated above.
@@ -2125,6 +2294,8 @@ export class GuildPlayer {
     // has to be processed.
     this.#playSeq += 1;
     this.#currentPlay = { track, playSeq: this.#playSeq };
+    if (options.announce === false) this.#quietPlaySeq = this.#playSeq;
+    const playSeq = this.#playSeq;
     // The previous play's start time must not leak into this one: a play that
     // never produces audio (a double /jump) would otherwise be measured from
     // the earlier track's start. The `start` event sets it again.
@@ -2145,16 +2316,34 @@ export class GuildPlayer {
         },
         'Handing the next track to Lavalink',
       );
-      await this.#player.playTrack({
+      const request = {
         // `userData` rides along with the track and comes back on every event
         // Lavalink sends about it, which is what makes the end of THIS play
         // distinguishable from the end of an earlier play of the same song.
-        track: { encoded: track.encoded, userData: { playSeq: this.#playSeq } },
+        track: { encoded: track.encoded, userData: { playSeq } },
         volume: this.#volume,
         // Only a restart restore asks for a start point; everything else
         // plays from the top, so the key is absent rather than zero.
         ...(startPositionMs > 0 && { position: Math.round(startPositionMs) }),
-      });
+        // A rebuild of a paused room must not blip audio before pausing.
+        ...(options.paused === true && { paused: true }),
+      };
+      const used = this.#player;
+      try {
+        await used.playTrack(request);
+      } catch (error) {
+        // "Session not found" is the node's state, not this track's fault:
+        // skipping would walk the whole queue into the same wall. Rebuild the
+        // session once and play the SAME track. A second failure is thrown to
+        // the handler below, exactly as before.
+        if (!GuildPlayer.isSessionLost(error) || !(await this.#recoverSession(used, false))) {
+          throw error;
+        }
+        // A rebuild that replayed the room (another request's recovery, or a
+        // ready sweep) already restarted this play under a new playSeq.
+        if (this.#playSeq !== playSeq) return;
+        await this.#player.playTrack(request);
+      }
     } catch (error) {
       this.#playing = false;
       this.#logger.error({ err: error, track: track.identifier }, 'playTrack failed');

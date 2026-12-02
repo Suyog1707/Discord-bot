@@ -24,6 +24,9 @@ export default defineEvent({
     // The bot's own state changed.
     if (newState.id === botId) {
       if (newState.channelId === null) {
+        // A rebuild onto a new Lavalink session may leave and rejoin voice; the
+        // leave is its own doing, and destroying the room here would lose it.
+        if (music.isRebuildingSession(guildId)) return;
         logger.info({ guildId }, 'Bot was disconnected from voice; destroying player');
         await music.destroyPlayer(guildId);
         return;
