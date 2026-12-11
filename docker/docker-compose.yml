@@ -582,10 +582,13 @@ services:
   # it is not even created until you opt in (COMPOSE_PROFILES=players,scaler).
   #
   # It mounts the Docker socket, which is root-equivalent on the host. Its code
-  # refuses every container that is not dmp-bot-player-N and listed in
-  # SCALER_MANAGED_BOTS, and does nothing but inspect, start and stop. It gets
-  # no .env (no bot tokens, no database), publishes no port, and runs as the
-  # unprivileged `node` user with only the host's docker group added.
+  # touches a container only if (1) it is named dmp-bot-player-N, (2) that name
+  # is listed in SCALER_MANAGED_BOTS, and (3) Docker's own labels say this
+  # compose project (discord-music) created it as that very player service.
+  # It then only inspects, starts or stops it, by id — never deletes, creates,
+  # execs or reads anything else. It gets no .env (no bot tokens, no database),
+  # publishes no port, and runs as the unprivileged `node` user with only the
+  # host's docker group added.
   scaler:
     profiles: ['scaler']
     build:
@@ -607,6 +610,13 @@ services:
     # `stat -c %g /var/run/docker.sock`. Put it in .env as DOCKER_GID.
     group_add:
       - '${DOCKER_GID:-0}'
+    # Locked down beyond the defaults: no Linux capabilities, no privilege
+    # escalation, and a read-only filesystem (it writes nothing but logs).
+    read_only: true
+    cap_drop: ['ALL']
+    security_opt: ['no-new-privileges:true']
+    tmpfs:
+      - /tmp
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
 

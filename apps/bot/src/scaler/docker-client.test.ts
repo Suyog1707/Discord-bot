@@ -5,41 +5,80 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { ContainerNotAllowedError, createDockerClient } from './docker-client.js';
+import {
+  ContainerNotAllowedError,
+  ContainerNotOwnedError,
+  createDockerClient,
+} from './docker-client.js';
 
 /** A fake Docker Engine on a Unix socket, recording what it was asked. */
+interface FakeContainer {
+  readonly id: string;
+  running: boolean;
+  readonly labels: Record<string, string>;
+}
+
 let server: Server;
 let dir: string;
 let socketPath: string;
 let calls: string[];
-let states: Record<string, boolean>;
+let containers: Record<string, FakeContainer>;
+
+function ours(id: string, service: string, running: boolean): FakeContainer {
+  return {
+    id,
+    running,
+    labels: {
+      'com.docker.compose.project': 'discord-music',
+      'com.docker.compose.service': service,
+    },
+  };
+}
+
+/** Running state by name, for assertions. */
+function states(): Record<string, boolean> {
+  return Object.fromEntries(
+    Object.entries(containers).map(([name, container]) => [name, container.running]),
+  );
+}
 
 beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), 'docker-fake-'));
   socketPath = join(dir, 'docker.sock');
   calls = [];
-  states = { 'dmp-bot-player-4': false, 'dmp-bot-player-5': true };
+  containers = {
+    'dmp-bot-player-4': ours('aaaaaaaaaaaa4444', 'bot-player-4', false),
+    'dmp-bot-player-5': ours('aaaaaaaaaaaa5555', 'bot-player-5', true),
+  };
   server = createServer((req, res) => {
     calls.push(`${req.method ?? ''} ${req.url ?? ''}`);
     const match = /^\/containers\/([^/]+)\/(json|start|stop)/.exec(req.url ?? '');
-    const name = decodeURIComponent(match?.[1] ?? '');
-    if (match === null || !(name in states)) {
+    const key = decodeURIComponent(match?.[1] ?? '');
+    // Docker accepts a name or an id.
+    const entry = Object.values(containers).find(
+      (container) => container.id === key || containers[key] === container,
+    );
+    if (match === null || entry === undefined) {
       res.writeHead(404).end('{"message":"No such container"}');
       return;
     }
     const action = match[2];
     if (action === 'json') {
-      res
-        .writeHead(200, { 'content-type': 'application/json' })
-        .end(JSON.stringify({ State: { Running: states[name] } }));
+      res.writeHead(200, { 'content-type': 'application/json' }).end(
+        JSON.stringify({
+          Id: entry.id,
+          State: { Running: entry.running },
+          Config: { Labels: entry.labels },
+        }),
+      );
       return;
     }
     const want = action === 'start';
-    if (states[name] === want) {
+    if (entry.running === want) {
       res.writeHead(304).end();
       return;
     }
-    states[name] = want;
+    entry.running = want;
     res.writeHead(204).end();
   });
   await new Promise<void>((resolve) => server.listen(socketPath, resolve));
@@ -73,8 +112,9 @@ describe('createDockerClient', () => {
     await docker.stop('dmp-bot-player-5');
     await docker.stop('dmp-bot-player-5');
 
-    expect(states).toEqual({ 'dmp-bot-player-4': true, 'dmp-bot-player-5': false });
-    expect(calls).toContain('POST /containers/dmp-bot-player-5/stop?t=20');
+    expect(states()).toEqual({ 'dmp-bot-player-4': true, 'dmp-bot-player-5': false });
+    // Acted on by the id it checked, not by name.
+    expect(calls).toContain('POST /containers/aaaaaaaaaaaa5555/stop?t=20');
   });
 
   it('refuses any container that is not on its allow-list, without calling Docker', async () => {
@@ -93,8 +133,35 @@ describe('createDockerClient', () => {
     expect(() => client(['../containers/x'])).toThrow(ContainerNotAllowedError);
   });
 
-  it('surfaces an error Docker reports', async () => {
-    const docker = client(['dmp-bot-player-6']);
-    await expect(docker.start('dmp-bot-player-6')).rejects.toThrow(/HTTP 404/);
+  it('refuses a container with the right name that another project created', async () => {
+    containers['dmp-bot-player-6'] = {
+      id: 'bbbbbbbbbbbb6666',
+      running: true,
+      labels: {
+        'com.docker.compose.project': 'company-app',
+        'com.docker.compose.service': 'bot-player-6',
+      },
+    };
+    const docker = client();
+
+    await expect(docker.stop('dmp-bot-player-6')).rejects.toBeInstanceOf(ContainerNotOwnedError);
+    await expect(docker.status('dmp-bot-player-6')).rejects.toBeInstanceOf(ContainerNotOwnedError);
+    expect(containers['dmp-bot-player-6'].running).toBe(true);
+    expect(calls.every((call) => call.startsWith('GET '))).toBe(true);
+  });
+
+  it('refuses a container of ours that is a different service under that name', async () => {
+    containers['dmp-bot-player-6'] = ours('cccccccccccc6666', 'lavalink', false);
+    await expect(client().start('dmp-bot-player-6')).rejects.toBeInstanceOf(ContainerNotOwnedError);
+    expect(containers['dmp-bot-player-6'].running).toBe(false);
+  });
+
+  it('refuses a container with no labels at all', async () => {
+    containers['dmp-bot-player-6'] = { id: 'dddddddddddd6666', running: false, labels: {} };
+    await expect(client().start('dmp-bot-player-6')).rejects.toBeInstanceOf(ContainerNotOwnedError);
+  });
+
+  it('cannot start a container that does not exist', async () => {
+    await expect(client().start('dmp-bot-player-6')).rejects.toThrow(/no container named/);
   });
 });

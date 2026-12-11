@@ -31,7 +31,11 @@ import {
   type Redis,
 } from '@discord-music/shared/redis';
 
-import { createDockerClient, type DockerClient } from './scaler/docker-client.js';
+import {
+  ContainerNotOwnedError,
+  createDockerClient,
+  type DockerClient,
+} from './scaler/docker-client.js';
 import { reconcile } from './scaler/reconcile.js';
 
 const env = loadScalerEnv();
@@ -61,11 +65,58 @@ async function readBusy(redis: Redis): Promise<ReadonlySet<string>> {
   return busy;
 }
 
-async function tick(redis: Redis, docker: DockerClient): Promise<void> {
+/**
+ * Say a problem once, and again only after it has cleared and come back, so a
+ * standing condition does not fill the log every few seconds.
+ */
+const reported = new Set<string>();
+function reportOnce(key: string, report: () => void): void {
+  if (reported.has(key)) return;
+  reported.add(key);
+  report();
+}
+function cleared(key: string): void {
+  reported.delete(key);
+}
+
+/**
+ * What Docker says about each managed player, checked one by one so that one
+ * odd container never holds up the rest.
+ *
+ * A container with a player's name that our compose project did not create is
+ * someone else's: it is reported as `missing` (ours does not exist) and never
+ * acted on. A container Docker could not answer for is left out of the map,
+ * which means "unknown": nothing is started or stopped on a guess.
+ */
+async function readStatuses(docker: DockerClient): Promise<Map<string, ContainerStatus>> {
   const statuses = new Map<string, ContainerStatus>();
   for (const botId of managed) {
-    statuses.set(botId, await docker.status(containerNameFor(botId)));
+    const container = containerNameFor(botId);
+    try {
+      statuses.set(botId, await docker.status(container));
+      cleared(`foreign:${botId}`);
+      cleared(`unknown:${botId}`);
+    } catch (error) {
+      if (error instanceof ContainerNotOwnedError) {
+        statuses.set(botId, 'missing');
+        reportOnce(`foreign:${botId}`, () => {
+          logger.error(
+            { botId, container },
+            'A container with this player name belongs to something else; leaving it alone',
+          );
+        });
+      } else {
+        reportOnce(`unknown:${botId}`, () => {
+          logger.warn({ err: error, container }, 'Could not read player container state');
+        });
+      }
+    }
   }
+  return statuses;
+}
+
+async function tick(redis: Redis, docker: DockerClient): Promise<void> {
+  const statuses = await readStatuses(docker);
   await redis.set(
     fleetScaleStateKey(),
     JSON.stringify({ containers: Object.fromEntries(statuses), at: Date.now() }),
@@ -85,11 +136,16 @@ async function tick(redis: Redis, docker: DockerClient): Promise<void> {
     now: Date.now(),
   });
 
+  for (const botId of managed) {
+    if (!actions.missing.includes(botId)) cleared(`missing:${botId}`);
+  }
   for (const botId of actions.missing) {
-    logger.warn(
-      { botId, container: containerNameFor(botId) },
-      'Wanted player has no container; create it with `docker compose --profile players create`',
-    );
+    reportOnce(`missing:${botId}`, () => {
+      logger.warn(
+        { botId, container: containerNameFor(botId) },
+        'Wanted player has no container of ours; create it with `docker compose --profile players create`',
+      );
+    });
   }
 
   if (actions.start !== undefined) {
