@@ -195,3 +195,34 @@ export class FleetScaler {
 function isDown(status: string | undefined): boolean {
   return status === 'stopped' || status === 'missing';
 }
+
+/**
+ * Whether a player that this server has invited is being started for it.
+ *
+ * True when the published order wants a managed bot running that has not
+ * checked in yet, and the server has invited that bot. The command router uses
+ * it to tell "every player is busy" from "the next player is a few seconds
+ * away", and waits in the second case instead of refusing.
+ */
+export function isSpareOnTheWay(input: {
+  readonly desired: ScaleDesired | undefined;
+  readonly presence: readonly BotPresence[];
+  readonly roster: readonly RosterEntry[];
+  /** Application ids this server has invited. */
+  readonly invited: ReadonlySet<string>;
+  readonly now: number;
+}): boolean {
+  if (input.desired === undefined) return false;
+  const live = new Set(
+    input.presence
+      .filter(
+        (entry) => entry.sentAt === undefined || input.now - entry.sentAt <= PLAYER_BOT_STALE_MS,
+      )
+      .map((entry) => entry.botId),
+  );
+  const clientIds = new Map(input.roster.map((entry) => [entry.botId, entry.clientId]));
+  return input.desired.running.some((botId) => {
+    const clientId = clientIds.get(botId);
+    return !live.has(botId) && clientId !== undefined && input.invited.has(clientId);
+  });
+}

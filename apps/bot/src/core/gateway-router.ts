@@ -29,6 +29,8 @@ import {
   DISCORD_ACK_TTL_SECONDS,
   discordAckKey,
   type DiscordAckOutcome,
+  fleetScaleDesiredKey,
+  parseScaleDesired,
   encodeInteractionEnvelope,
   IMMEDIATE_RESPONSE_DEADLINE_MS,
   interactionAckKey,
@@ -37,7 +39,13 @@ import {
   type FleetView,
   type RoutingDecision,
 } from '@discord-music/shared';
-import { claimAndHandOver, handOver, readBotIds, type Redis } from '@discord-music/shared/redis';
+import {
+  claimAndHandOver,
+  handOver,
+  readBotIds,
+  readLiveBots,
+  type Redis,
+} from '@discord-music/shared/redis';
 import {
   MessageFlags,
   type ChatInputCommandInteraction,
@@ -50,6 +58,7 @@ import type { Logger } from '../lib/logger.js';
 import type { BotClient } from './bot-client.js';
 import { resolveDeferral, subcommandOf } from './command.js';
 import { dispatchChatInputCommand } from './dispatch-command.js';
+import { isSpareOnTheWay } from './fleet-scaler.js';
 import {
   FleetUnavailableError,
   fleetFromRoster,
@@ -96,6 +105,14 @@ export const PICKUP_CHECK_MIN_WAIT_MS = 150;
 
 export const IMMEDIATE_MAX_AGE_MS = 800;
 
+/**
+ * How long `/play` may wait for a player that is still booting (player
+ * scaling), and how often it looks. A player boots in seconds; this is the
+ * ceiling, after which the caller gets the usual "every player is busy".
+ */
+export const SPARE_WAIT_MS = 30_000;
+export const SPARE_POLL_MS = 1_500;
+
 /** Everything with a side effect, so a test can drive the router without any. */
 export interface GatewayRouterDeps {
   readonly readFleet: (
@@ -113,6 +130,10 @@ export interface GatewayRouterDeps {
   readonly reclaimGraceMs: number;
   readonly sleep: (ms: number) => Promise<void>;
   readonly now: () => number;
+  /** Re-decide which players should run, now. A no-op unless scaling is on. */
+  readonly nudgeScaling: () => Promise<void>;
+  /** Whether a player this server has invited is booting to serve it. */
+  readonly spareOnTheWay: (redis: Redis, guildId: string) => Promise<boolean>;
 }
 
 export function gatewayRouterDeps(client: BotClient): GatewayRouterDeps {
@@ -130,6 +151,18 @@ export function gatewayRouterDeps(client: BotClient): GatewayRouterDeps {
         setTimeout(resolve, ms);
       }),
     now: Date.now,
+    nudgeScaling: () => client.nudgeScaling(),
+    spareOnTheWay: async (redis, guildId) => {
+      if (!getEnv().SCALER_ENABLED) return false;
+      const desired = parseScaleDesired(await redis.get(fleetScaleDesiredKey()));
+      if (desired === undefined || desired.running.length === 0) return false;
+      const [presence, bots, invited] = await Promise.all([
+        readLiveBots(redis),
+        roster.listBots(),
+        roster.botsInGuild(guildId),
+      ]);
+      return isSpareOnTheWay({ desired, presence, roster: bots, invited, now: Date.now() });
+    },
   };
 }
 
@@ -284,6 +317,16 @@ export async function routeGatewayCommand(
       if (fuller.kind === 'reply') decision = fuller;
     }
 
+    /**
+     * Every bot here is busy, but player scaling is booting one for this
+     * server: wait for it rather than refuse. Happens when two `/play`s use
+     * up the ready spare within seconds of each other. Only for a deferred
+     * reply — an immediate one has no placeholder to hold the caller on.
+     */
+    if (decision.kind === 'reply' && voiceChannelId !== null && !immediate) {
+      decision = await waitForSpare(router, redis, guildId, voiceChannelId, decision, logger);
+    }
+
     if (decision.kind === 'reply') {
       logger.info({ commandName, guildId, reason: 'refused' }, 'Command answered by the router');
       await replyOnceAcked(decision.message);
@@ -306,6 +349,9 @@ export async function routeGatewayCommand(
     // won is the right answer for this channel too.
     let botId = decision.botId;
     if (decision.claims && decision.voiceChannelId !== null) {
+      // A bot is being promised a room: start the next spare now, not at the
+      // next scaling tick.
+      void router.nudgeScaling().catch(() => undefined);
       const claim = await router.claimAndHandOver(redis, {
         botId,
         guildId,
@@ -380,6 +426,49 @@ export async function routeGatewayCommand(
  * mode there is no placeholder, but nobody answering is just as bad, and the
  * apology is the initial callback (`immediateVisibility` is set).
  */
+/**
+ * Poll the fleet until a booting player can take the room, or give up.
+ *
+ * Returns the first decision that dispatches, or the original refusal when no
+ * spare is on its way or it did not arrive within {@link SPARE_WAIT_MS}.
+ */
+async function waitForSpare(
+  router: GatewayRouterDeps,
+  redis: Redis,
+  guildId: string,
+  voiceChannelId: string,
+  refusal: RoutingDecision,
+  logger: Logger,
+): Promise<RoutingDecision> {
+  // Let the scaling decision catch up with the claim that used the last spare.
+  await router.nudgeScaling().catch(() => undefined);
+  const startedAt = router.now();
+  let decision = refusal;
+
+  while (decision.kind === 'reply' && router.now() - startedAt < SPARE_WAIT_MS) {
+    const coming = await router.spareOnTheWay(redis, guildId).catch(() => false);
+    if (!coming) break;
+    await router.sleep(SPARE_POLL_MS);
+    const snapshot = await router.readFleet(redis, guildId, voiceChannelId);
+    decision = routeInteraction({
+      guildId,
+      voiceChannelId,
+      ownerBotId: snapshot.ownerBotId,
+      fleet: snapshot.fleet,
+      now: router.now(),
+      reclaimGraceMs: router.reclaimGraceMs,
+    });
+  }
+
+  if (router.now() > startedAt) {
+    logger.info(
+      { guildId, waitedMs: router.now() - startedAt, found: decision.kind === 'dispatch' },
+      'Waited for a player to start',
+    );
+  }
+  return decision;
+}
+
 async function confirmPickup(
   redis: Redis,
   interaction: ChatInputCommandInteraction,

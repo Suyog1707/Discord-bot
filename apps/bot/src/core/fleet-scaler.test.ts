@@ -2,7 +2,12 @@ import type { BotPresence, ScaleDesired, ScaleState } from '@discord-music/share
 import type { Logger } from '@discord-music/shared/logger';
 import { describe, expect, it, vi } from 'vitest';
 
-import { BOOT_TIMEOUT_MS, FleetScaler, type FleetScalerDeps } from './fleet-scaler.js';
+import {
+  BOOT_TIMEOUT_MS,
+  FleetScaler,
+  isSpareOnTheWay,
+  type FleetScalerDeps,
+} from './fleet-scaler.js';
 
 const BOTS = ['main', 'player-2', 'player-3', 'player-4', 'player-5'];
 const ROSTER = BOTS.map((botId) => ({ botId, clientId: `app-${botId}` }));
@@ -156,5 +161,37 @@ describe('FleetScaler', () => {
     const h = harness({ presence: BUSY, listBots: () => Promise.reject(new Error('db down')) });
     await expect(h.scaler.tick()).resolves.toBeUndefined();
     expect(h.writeDesired).not.toHaveBeenCalled();
+  });
+});
+
+describe('isSpareOnTheWay', () => {
+  const base = { roster: ROSTER, invited: EVERYONE, now: 1_000_000 };
+
+  it('is true while a wanted player has not checked in', () => {
+    expect(
+      isSpareOnTheWay({ ...base, desired: { running: ['player-4'], at: 0 }, presence: BUSY }),
+    ).toBe(true);
+  });
+
+  it('is false once it has, or when nothing is wanted', () => {
+    expect(
+      isSpareOnTheWay({
+        ...base,
+        desired: { running: ['player-4'], at: 0 },
+        presence: [...BUSY, bot('player-4')],
+      }),
+    ).toBe(false);
+    expect(isSpareOnTheWay({ ...base, desired: undefined, presence: BUSY })).toBe(false);
+  });
+
+  it('is false when this server has not invited the player being started', () => {
+    expect(
+      isSpareOnTheWay({
+        ...base,
+        invited: new Set(['app-main']),
+        desired: { running: ['player-4'], at: 0 },
+        presence: BUSY,
+      }),
+    ).toBe(false);
   });
 });

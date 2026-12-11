@@ -503,8 +503,8 @@ export class BotClient extends Client {
    * tick. Called when a room is promised, so the next spare starts booting the
    * moment the current one is taken. Does nothing unless scaling is on.
    */
-  nudgeScaling(): void {
-    void this.#fleetScaler?.tick();
+  async nudgeScaling(): Promise<void> {
+    await this.#fleetScaler?.tick();
   }
 
   /**

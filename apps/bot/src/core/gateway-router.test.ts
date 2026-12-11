@@ -51,6 +51,8 @@ import {
   PICKUP_CHECKS_MS,
   routeGatewayCommand,
   routeGatewayComponent,
+  SPARE_POLL_MS,
+  SPARE_WAIT_MS,
   type GatewayRouterDeps,
 } from './gateway-router.js';
 import { RawInteractionCache } from './raw-interactions.js';
@@ -192,6 +194,8 @@ function deps(overrides: Partial<GatewayRouterDeps> = {}): GatewayRouterDeps {
     reclaimGraceMs: 60_000,
     sleep: vi.fn(() => Promise.resolve()),
     now: () => NOW,
+    nudgeScaling: vi.fn(() => Promise.resolve()),
+    spareOnTheWay: vi.fn(() => Promise.resolve(false)),
     ...overrides,
   };
 }
@@ -461,6 +465,71 @@ describe('routeGatewayCommand', () => {
     );
     expect(router.handOver).not.toHaveBeenCalled();
     expect(router.claimAndHandOver).not.toHaveBeenCalled();
+  });
+
+  describe('player scaling', () => {
+    it('waits for a player that is booting for this server, then routes to it', async () => {
+      const readFleet = vi
+        .fn<GatewayRouterDeps['readFleet']>()
+        .mockResolvedValueOnce(snapshot(FULL_FLEET))
+        .mockResolvedValue(snapshot(IDLE_FLEET));
+      let now = NOW;
+      const router = deps({
+        readFleet,
+        spareOnTheWay: vi.fn(() => Promise.resolve(true)),
+        sleep: vi.fn((ms: number) => {
+          now += ms;
+          return Promise.resolve();
+        }),
+        now: () => now,
+      });
+      const interaction = fakeCommand();
+
+      await routeGatewayCommand(fakeClient(), interaction, fakeLogger(), router);
+
+      expect(router.sleep).toHaveBeenCalledWith(SPARE_POLL_MS);
+      expect(router.claimAndHandOver).toHaveBeenCalled();
+      expect(interaction.editReply).not.toHaveBeenCalledWith(
+        expect.objectContaining({ content: expect.stringContaining('busy') }),
+      );
+    });
+
+    it('refuses as before when no player is on its way', async () => {
+      const router = deps({ readFleet: vi.fn(() => Promise.resolve(snapshot(FULL_FLEET))) });
+
+      await routeGatewayCommand(fakeClient(), fakeCommand(), fakeLogger(), router);
+
+      expect(router.spareOnTheWay).toHaveBeenCalled();
+      expect(router.sleep).not.toHaveBeenCalledWith(SPARE_POLL_MS);
+      expect(router.claimAndHandOver).not.toHaveBeenCalled();
+    });
+
+    it('gives up after the wait ceiling', async () => {
+      let now = NOW;
+      const router = deps({
+        readFleet: vi.fn(() => Promise.resolve(snapshot(FULL_FLEET))),
+        spareOnTheWay: vi.fn(() => Promise.resolve(true)),
+        sleep: vi.fn((ms: number) => {
+          now += ms;
+          return Promise.resolve();
+        }),
+        now: () => now,
+      });
+      const interaction = fakeCommand();
+
+      await routeGatewayCommand(fakeClient(), interaction, fakeLogger(), router);
+
+      expect(now - NOW).toBeGreaterThanOrEqual(SPARE_WAIT_MS);
+      expect(now - NOW).toBeLessThan(SPARE_WAIT_MS + 2 * SPARE_POLL_MS);
+      expect(router.claimAndHandOver).not.toHaveBeenCalled();
+      expect(interaction.editReply).toHaveBeenCalled();
+    });
+
+    it('starts the next spare as soon as a room is promised', async () => {
+      const router = deps();
+      await routeGatewayCommand(fakeClient(), fakeCommand(), fakeLogger(), router);
+      expect(router.nudgeScaling).toHaveBeenCalled();
+    });
   });
 
   it('takes the wording of the second look, which can name a stopped player to invite', async () => {
