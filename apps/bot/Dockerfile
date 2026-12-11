@@ -54,6 +54,10 @@ FROM node:22-alpine AS runner
 WORKDIR /app
 
 ENV NODE_ENV=production
+# A smaller V8 young generation (8 MB semi-spaces instead of up to 32 MB): an
+# idle bot then reserves less memory. Only the young generation is limited, not
+# the old-generation heap, so a busy bot can still grow as far as it needs.
+ENV NODE_OPTIONS=--max-semi-space-size=8
 
 # Run unprivileged; `node` (uid 1000) is created by the base image.
 COPY --from=builder --chown=node:node /output ./
