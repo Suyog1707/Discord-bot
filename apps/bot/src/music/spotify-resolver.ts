@@ -717,6 +717,16 @@ const searchCache = new Map<
   }
 >();
 
+/**
+ * Drop this process's Spotify search answers; returns how many. Settled answers
+ * also live in the shared tier. In-flight requests are left alone.
+ */
+export function clearLocalSpotifySearchCache(): number {
+  const size = searchCache.size;
+  searchCache.clear();
+  return size;
+}
+
 /** Identical concurrent queries in one process share one Spotify request. */
 const searchInFlight = new Map<string, Promise<SearchOutcome>>();
 

@@ -71,6 +71,7 @@ import { assessAudioHealth, type LavalinkStatsLike } from './audio-health.js';
 import { ControllerMessage } from './controller.js';
 import { GuildPlayer } from './guild-player.js';
 import {
+  clearLocalSpotifySearchCache,
   isSpotifyUrl,
   isSpotifyWebUrl,
   resolveSpotifyUrl,
@@ -91,7 +92,11 @@ import {
   type PlaybackProvider,
 } from './candidate-matcher.js';
 import { AUTOPLAY_WEIGHTS } from './match-config.js';
-import { identifyCanonicalTrackSettled, setSharedMetadataCache } from './metadata-providers.js';
+import {
+  clearLocalMetadataCache,
+  identifyCanonicalTrackSettled,
+  setSharedMetadataCache,
+} from './metadata-providers.js';
 import { QueryAliasCache, type QueryAlias } from './query-alias.js';
 import {
   resolvePlayback,
@@ -116,7 +121,11 @@ import {
   type ResumeStore,
   type ResumeTracker,
 } from './room-resume.js';
-import { resolvePlatformLinks, type PlatformLinks } from './platform-links.js';
+import {
+  clearLocalPlatformLinksCache,
+  resolvePlatformLinks,
+  type PlatformLinks,
+} from './platform-links.js';
 import {
   buildSearchQuery,
   fromLavalinkTrack,
@@ -972,6 +981,28 @@ export class MusicManager {
 
   get activePlayerCount(): number {
     return this.#players.size;
+  }
+
+  /**
+   * Drop the in-process lookup caches; returns how many entries went.
+   *
+   * For a bot that has had no room for a while: nobody is waiting on a lookup,
+   * and every one of these is a cache, so the next request simply refills it —
+   * from Redis where a shared tier exists, otherwise from the original source.
+   */
+  releaseIdleMemory(): number {
+    const searches = this.#searchCache.size;
+    const resolutions = this.#resolutionCache.size;
+    this.#searchCache.clear();
+    this.#resolutionCache.clear();
+    return (
+      searches +
+      resolutions +
+      this.#queryAliases.clear() +
+      clearLocalMetadataCache() +
+      clearLocalPlatformLinksCache() +
+      clearLocalSpotifySearchCache()
+    );
   }
 
   /**

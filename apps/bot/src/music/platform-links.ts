@@ -63,6 +63,13 @@ interface CacheEntry {
 
 const cache = new Map<string, CacheEntry>();
 
+/** Drop this process's cached platform links; returns how many. */
+export function clearLocalPlatformLinksCache(): number {
+  const size = cache.size;
+  cache.clear();
+  return size;
+}
+
 /**
  * The SoundCloud flag is part of the key: the result differs by it, so a result
  * computed with SoundCloud off must never be served once it is on (or the other

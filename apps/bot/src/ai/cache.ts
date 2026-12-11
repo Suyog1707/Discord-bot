@@ -59,6 +59,16 @@ export class CacheService {
     this.#redis = redis;
   }
 
+  /**
+   * Drop the in-memory tier; returns how many entries it held. Redis keeps its
+   * copies, so a later read costs one round trip rather than the original work.
+   */
+  clearMemory(): number {
+    const size = this.#memory.size;
+    this.#memory.clear();
+    return size;
+  }
+
   get stats(): CacheStats {
     return {
       hits: this.#hits,

@@ -47,6 +47,7 @@ import { CommandRegistry } from './command-registry.js';
 import { type AiStack, createAiStack } from '../ai/index.js';
 import { CooldownManager } from './cooldown.js';
 import { EventRegistry } from './event-registry.js';
+import { IDLE_TRIM_AFTER_MS, IdleTrimmer } from './idle-trim.js';
 import { RawInteractionCache } from './raw-interactions.js';
 
 const moduleDirectory = dirname(fileURLToPath(import.meta.url));
@@ -167,6 +168,17 @@ export class BotClient extends Client {
   #heartbeat: NodeJS.Timeout | undefined;
   /** Primary bot only: warms Lavalink's YouTube cipher after node restarts. */
   #cipherWarmup: CipherWarmup | undefined;
+  /** Drops lookup caches after a spell with no rooms; ticked by the heartbeat. */
+  readonly #idleTrim = new IdleTrimmer({
+    idleAfterMs: IDLE_TRIM_AFTER_MS,
+    trim: () => (this.music?.releaseIdleMemory() ?? 0) + this.ai.cache.clearMemory(),
+    onTrim: (released) => {
+      this.logger.info(
+        { released, player: this.identity.label },
+        'Idle: released in-process lookup caches',
+      );
+    },
+  });
   #shuttingDown = false;
 
   constructor(identity?: BotIdentity) {
@@ -484,11 +496,15 @@ export class BotClient extends Client {
    * The entry expires on its own, so a container that is killed leaves the
    * fleet without anybody's cooperation — the only kind of cleanup that
    * survives a crash. `unref` so the timer never holds up a shutdown.
+   *
+   * The same tick checks whether the bot has been idle long enough to release
+   * its caches, so idleness costs no timer of its own.
    */
   #startPresenceHeartbeat(): void {
     this.#announceSelf();
     this.#heartbeat = setInterval(() => {
       this.#announceSelf();
+      this.#idleTrim.tick(this.music?.rooms.length ?? 0);
     }, getEnv().BOT_HEARTBEAT_MS);
     this.#heartbeat.unref();
   }

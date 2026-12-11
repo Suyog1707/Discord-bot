@@ -50,6 +50,13 @@ interface CacheEntry {
 
 const cache = new Map<string, CacheEntry>();
 
+/** Drop this process's metadata entries (Redis keeps its copies); returns how many. */
+export function clearLocalMetadataCache(): number {
+  const size = cache.size;
+  cache.clear();
+  return size;
+}
+
 function cacheGet(
   key: string,
 ): { readonly hit: true; readonly value: CanonicalTrack | null } | null {

@@ -62,6 +62,13 @@ export class QueryAliasCache {
     this.#tier = tier;
   }
 
+  /** Drop every in-memory alias (the shared tier keeps its own); returns how many. */
+  clear(): number {
+    const size = this.#entries.size;
+    this.#entries.clear();
+    return size;
+  }
+
   /** Whether a Redis tier sits behind memory, i.e. whether a miss here is worth awaiting. */
   get hasSharedTier(): boolean {
     return this.#tier !== undefined;
