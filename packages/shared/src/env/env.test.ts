@@ -51,19 +51,19 @@ describe('botEnvSchema', () => {
     const env = parseEnv(botEnvSchema, validBotEnv, 'apps/bot');
     expect(env.LAVALINK_WARMUP_ENABLED).toBe(true);
     expect(env.LAVALINK_WARMUP_TRACK).toBe('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
-    expect(env.LAVALINK_WARMUP_INTERVAL_MINUTES).toBe(180);
+    expect(env.LAVALINK_WARMUP_INTERVAL_MINUTES).toBe(0);
 
     const off = parseEnv(
       botEnvSchema,
       {
         ...validBotEnv,
         LAVALINK_WARMUP_ENABLED: 'false',
-        LAVALINK_WARMUP_INTERVAL_MINUTES: '0',
+        LAVALINK_WARMUP_INTERVAL_MINUTES: '720',
       },
       'apps/bot',
     );
     expect(off.LAVALINK_WARMUP_ENABLED).toBe(false);
-    expect(off.LAVALINK_WARMUP_INTERVAL_MINUTES).toBe(0);
+    expect(off.LAVALINK_WARMUP_INTERVAL_MINUTES).toBe(720);
   });
 
   it('keeps SoundCloud search off unless SOUNDCLOUD_ENABLED opts in', () => {
