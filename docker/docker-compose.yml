@@ -437,6 +437,10 @@ services:
       context: ..
       dockerfile: apps/bot/Dockerfile
     container_name: dmp-bot-player-4
+    # A small init as PID 1 passes Docker's stop signal on to Node. Without it
+    # a player the scaler stops during its first second of boot, before Node
+    # has a SIGTERM handler, ignores the signal and is killed 20 s later.
+    init: true
     # unless-stopped, not always: with player scaling on (see the scaler
     # service), a player the scaler stopped must stay stopped through a Docker
     # or host restart instead of every one coming back at once.
@@ -472,6 +476,8 @@ services:
       context: ..
       dockerfile: apps/bot/Dockerfile
     container_name: dmp-bot-player-5
+    # See bot-player-4.
+    init: true
     # unless-stopped, not always: with player scaling on (see the scaler
     # service), a player the scaler stopped must stay stopped through a Docker
     # or host restart instead of every one coming back at once.
@@ -507,6 +513,8 @@ services:
       context: ..
       dockerfile: apps/bot/Dockerfile
     container_name: dmp-bot-player-6
+    # See bot-player-4.
+    init: true
     # unless-stopped, not always: with player scaling on (see the scaler
     # service), a player the scaler stopped must stay stopped through a Docker
     # or host restart instead of every one coming back at once.
@@ -542,6 +550,8 @@ services:
       context: ..
       dockerfile: apps/bot/Dockerfile
     container_name: dmp-bot-player-7
+    # See bot-player-4.
+    init: true
     # unless-stopped, not always: with player scaling on (see the scaler
     # service), a player the scaler stopped must stay stopped through a Docker
     # or host restart instead of every one coming back at once.
