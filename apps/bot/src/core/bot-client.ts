@@ -64,20 +64,13 @@ function isInvalidTokenError(error: unknown): boolean {
  * Gateway intents.
  *
  * `GuildVoiceStates` is required to know which voice channel a user is in.
- * `MessageContent` is deliberately omitted — it is a privileged intent this
- * project does not need, since all interaction is via slash commands.
+ * `GuildMessages` is deliberately omitted: nothing handles message events, and
+ * it would stream every message of every server through this process. The
+ * player GUI asks Discord for a channel's newest message when it needs to
+ * know. `MessageContent` is likewise omitted — all interaction is via slash
+ * commands. The primary and the players need the same minimum.
  */
-const INTENTS = [
-  GatewayIntentBits.Guilds,
-  GatewayIntentBits.GuildVoiceStates,
-  GatewayIntentBits.GuildMessages,
-] as const;
-
-/**
- * A player announces nothing and reads no messages — it exists to hold a voice
- * connection — so it asks for the minimum Discord will let it have.
- */
-const PLAYER_INTENTS = [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates] as const;
+const INTENTS = [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates] as const;
 
 /**
  * Which Discord application this client logs in as.
@@ -185,7 +178,7 @@ export class BotClient extends Client {
     };
 
     super({
-      intents: resolved.role === 'player' ? [...PLAYER_INTENTS] : [...INTENTS],
+      intents: [...INTENTS],
       partials: [Partials.Channel, Partials.GuildMember],
       // Cache only what the bot reads. Message/reaction caches would grow unbounded.
       makeCache: Options.cacheWithLimits({

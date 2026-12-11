@@ -30,7 +30,10 @@ interface FakeChannel {
   lastMessageId: string | null;
   isSendable: () => boolean;
   send: ReturnType<typeof vi.fn>;
-  messages: FakeMessage[];
+  /** What this fake has sent, in order. */
+  sent: FakeMessage[];
+  /** Discord's view of the newest message: `lastMessageId` stands in for it. */
+  messages: { fetch: ReturnType<typeof vi.fn> };
 }
 
 let messageCounter = 0;
@@ -40,9 +43,15 @@ function fakeChannel(id: string, guildId = 'guild-1'): FakeChannel {
     id,
     lastMessageId: null,
     isSendable: () => true,
-    messages: [],
+    sent: [],
+    messages: { fetch: vi.fn() },
     send: vi.fn(),
   };
+  channel.messages.fetch.mockImplementation(() =>
+    Promise.resolve({
+      first: () => (channel.lastMessageId === null ? undefined : { id: channel.lastMessageId }),
+    }),
+  );
   channel.send.mockImplementation(() => {
     messageCounter += 1;
     const message: FakeMessage = {
@@ -54,7 +63,7 @@ function fakeChannel(id: string, guildId = 'guild-1'): FakeChannel {
       delete: vi.fn().mockResolvedValue(undefined),
     };
     channel.lastMessageId = message.id;
-    channel.messages.push(message);
+    channel.sent.push(message);
     return Promise.resolve(message);
   });
   return channel;
@@ -122,7 +131,7 @@ describe('ControllerMessage', () => {
     await settle();
 
     expect(channel.send).toHaveBeenCalledTimes(1);
-    expect(channel.messages[0]?.edit.mock.calls.length).toBeGreaterThan(0);
+    expect(channel.sent[0]?.edit.mock.calls.length).toBeGreaterThan(0);
     await controller.destroy();
   });
 
@@ -132,7 +141,7 @@ describe('ControllerMessage', () => {
 
     controller.onEvent('TRACK_START', snapshot('Song A'));
     await settle();
-    const gui = channel.messages[0];
+    const gui = channel.sent[0];
     expect(gui).toBeDefined();
     const editsBefore = gui?.edit.mock.calls.length ?? 0;
 
@@ -146,6 +155,26 @@ describe('ControllerMessage', () => {
     expect(gui?.edit.mock.calls.length).toBe(editsBefore);
     expect(gui?.delete).toHaveBeenCalled();
     expect(channel.send).toHaveBeenCalledTimes(2);
+    await controller.destroy();
+  });
+
+  it('falls back to the gateway view when Discord will not list the channel', async () => {
+    const channel = fakeChannel('chan-1');
+    const controller = new ControllerMessage(fakeClient(channel), 'guild-1', 'chan-1');
+
+    controller.onEvent('TRACK_START', snapshot('Song A'));
+    await settle();
+    const gui = channel.sent[0];
+
+    // No Read Message History: the lookup fails, and the cached id still
+    // names the GUI, so it is edited in place rather than reposted.
+    channel.messages.fetch.mockRejectedValue(new Error('Missing Access'));
+    controller.onEvent('TRACK_START', snapshot('Song B'));
+    await settle();
+
+    expect(channel.send).toHaveBeenCalledTimes(1);
+    expect(gui?.delete).not.toHaveBeenCalled();
+    expect(gui?.edit).toHaveBeenCalled();
     await controller.destroy();
   });
 
@@ -172,7 +201,7 @@ describe('ControllerMessage', () => {
 
     controller.onEvent('TRACK_START', snapshot('Song A'));
     await settle();
-    const gui = channel.messages[0];
+    const gui = channel.sent[0];
     gui?.edit.mockRejectedValue(
       Object.assign(new Error('Unknown Message'), {
         code: RESTJSONErrorCodes.UnknownMessage,
@@ -220,7 +249,7 @@ describe('ControllerMessage', () => {
 
     const payloads = [
       ...channel.send.mock.calls.map(([payload]) => payload as ComponentPayload),
-      ...channel.messages.flatMap((message) =>
+      ...channel.sent.flatMap((message) =>
         message.edit.mock.calls.map(([payload]) => payload as ComponentPayload),
       ),
     ];
@@ -242,7 +271,7 @@ describe('ControllerMessage', () => {
 
     controller.onEvent('TRACK_START', snapshot('Song A'));
     await settle();
-    const gui = channel.messages[0];
+    const gui = channel.sent[0];
     // A rejected payload or a missing permission fails the same way on a new
     // message, so reposting would only duplicate the GUI.
     gui?.edit.mockRejectedValue(
@@ -280,7 +309,7 @@ describe('ControllerMessage', () => {
 
     controller.onEvent('TRACK_START', snapshot('Song A'));
     await settle();
-    const gui = channel.messages[0];
+    const gui = channel.sent[0];
     expect(gui).toBeDefined();
     if (gui !== undefined) {
       // Simulate a reference gone stale across channels.

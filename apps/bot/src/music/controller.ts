@@ -334,18 +334,30 @@ export class ControllerMessage {
    * Whether the tracked GUI message is still the channel's most recent message
    * — the only case where editing it in place reads as "the player updated"
    * rather than "an old message quietly changed".
+   *
+   * Asked of Discord directly, once per new song, rather than read from
+   * `channel.lastMessageId`. Keeping that field current needs the
+   * GuildMessages intent, which streams every message of every server to the
+   * bot around the clock just so this check can run a few times an hour.
    */
-  #isStillLatest(message: Message): boolean {
+  async #isStillLatest(message: Message): Promise<boolean> {
     const channel = message.channel;
     // Belongs to another channel or guild (music channel reconfigured, message
     // reference gone stale) — never edit across that boundary.
     if (channel.id !== this.#channelId) return false;
     if (message.inGuild() && message.guildId !== this.#guildId) return false;
 
-    // `lastMessageId` is maintained by the gateway (GuildMessages intent).
-    // Unknown means no evidence anyone has spoken since — keep the GUI.
-    const lastId = channel.lastMessageId;
-    return lastId === null || lastId === message.id;
+    try {
+      const latest = await channel.messages.fetch({ limit: 1, cache: false });
+      const lastId = latest.first()?.id;
+      // An empty answer means no evidence anyone has spoken since — keep the GUI.
+      return lastId === undefined || lastId === message.id;
+    } catch {
+      // No Read Message History, or Discord unreachable: fall back to what the
+      // gateway last told us. Unknown means keep the GUI.
+      const lastId = channel.lastMessageId;
+      return lastId === null || lastId === message.id;
+    }
   }
 
   async #applyEdit(state: PlayerSnapshot | null): Promise<void> {
@@ -353,7 +365,11 @@ export class ControllerMessage {
 
     // A new song landing after other messages: abandon the old GUI (delete it,
     // best-effort — never edit it) and send a fresh, complete one below.
-    if (this.#message !== null && this.#reanchorPending && !this.#isStillLatest(this.#message)) {
+    if (
+      this.#message !== null &&
+      this.#reanchorPending &&
+      !(await this.#isStillLatest(this.#message))
+    ) {
       const stale = this.#message;
       this.#message = null;
       void stale.delete().catch(() => undefined);
