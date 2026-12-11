@@ -539,6 +539,61 @@ describe('ResumeTracker', () => {
     expect(await store.loadAll()).toEqual([]);
   });
 
+  it('deletes an idle room record once, not on every checkpoint', async () => {
+    const fleet = fakeFleet();
+    const store = fleet.storeFor('main');
+    const tracker = new ResumeTracker(store, () => NOW);
+    const idle = view({ isPlaying: false, currentIdentifier: null });
+
+    await tracker.checkpoint([idle]);
+    await tracker.checkpoint([idle]);
+    await tracker.checkpoint([idle]);
+    expect(store.remove).toHaveBeenCalledTimes(1);
+
+    // Playing again writes the record; stopping deletes it again, once.
+    await tracker.sync(view());
+    await tracker.sync(idle);
+    await tracker.sync(idle);
+    expect(store.remove).toHaveBeenCalledTimes(2);
+    expect(await store.loadAll()).toEqual([]);
+  });
+
+  it('retries a delete that failed', async () => {
+    const fleet = fakeFleet();
+    const store = fleet.storeFor('main');
+    const tracker = new ResumeTracker(store, () => NOW);
+    const idle = view({ paused: true });
+    vi.mocked(store.remove).mockRejectedValueOnce(new Error('redis down'));
+
+    await tracker.sync(idle);
+    await tracker.sync(idle);
+    await tracker.sync(idle);
+
+    expect(store.remove).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not mark a room absent when a save overtook a slow delete', async () => {
+    const fleet = fakeFleet();
+    const store = fleet.storeFor('main');
+    const tracker = new ResumeTracker(store, () => NOW);
+    let finishRemove: () => void = () => undefined;
+    vi.mocked(store.remove).mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finishRemove = resolve;
+        }),
+    );
+
+    const slowDelete = tracker.sync(view({ paused: true }));
+    await tracker.sync(view());
+    finishRemove();
+    await slowDelete;
+
+    // The save is the newer write, so the next stop must really delete.
+    await tracker.sync(view({ paused: true }));
+    expect(store.remove).toHaveBeenCalledTimes(2);
+  });
+
   it('checkpoints every room it is given', async () => {
     const fleet = fakeFleet();
     const store = fleet.storeFor('main');

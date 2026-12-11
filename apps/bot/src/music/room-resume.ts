@@ -355,6 +355,10 @@ export function decideStayConnectedRestore(facts: {
 
 /* ------------------------------------------------------------------ tracker */
 
+function roomKey(guildId: string, voiceChannelId: string): string {
+  return `${guildId}:${voiceChannelId}`;
+}
+
 /**
  * Keeps a bot's records equal to "the rooms I am playing in right now".
  *
@@ -367,6 +371,15 @@ export class ResumeTracker {
   readonly #store: ResumeStore;
   readonly #now: () => number;
   #shuttingDown = false;
+  /**
+   * Rooms whose record is known to be gone. The checkpoint syncs every room
+   * every 15 s, so a bot sitting in a channel with nothing playing would
+   * otherwise delete the same absent record four times a minute, forever.
+   */
+  readonly #absent = new Set<string>();
+  /** Latest write started per room, so a slow delete cannot mark a newer save absent. */
+  readonly #lastWrite = new Map<string, number>();
+  #writes = 0;
 
   constructor(store: ResumeStore, now: () => number = Date.now) {
     this.#store = store;
@@ -379,8 +392,15 @@ export class ResumeTracker {
 
   async sync(view: PlayingRoomView): Promise<void> {
     if (this.#shuttingDown) return;
+    const key = roomKey(view.guildId, view.voiceChannelId);
+    const playing = view.isPlaying && !view.paused && view.currentIdentifier !== null;
+    if (!playing && this.#absent.has(key)) return;
+
+    const write = ++this.#writes;
+    this.#lastWrite.set(key, write);
+    this.#absent.delete(key);
     try {
-      if (view.isPlaying && !view.paused && view.currentIdentifier !== null) {
+      if (playing) {
         // Field order is the JSON order; keep it stable.
         await this.#store.save({
           guildId: view.guildId,
@@ -393,6 +413,7 @@ export class ResumeTracker {
         });
       } else {
         await this.#store.remove(view.guildId, view.voiceChannelId);
+        if (this.#lastWrite.get(key) === write) this.#absent.add(key);
       }
     } catch (error) {
       logger.debug({ err: error, guildId: view.guildId }, 'Could not sync a resume record');
@@ -401,6 +422,11 @@ export class ResumeTracker {
 
   async forget(guildId: string, voiceChannelId: string): Promise<void> {
     if (this.#shuttingDown) return;
+    // The room is over; stop tracking it so these maps do not grow with every
+    // channel the bot has ever been in. A later sync just deletes once more.
+    const key = roomKey(guildId, voiceChannelId);
+    this.#absent.delete(key);
+    this.#lastWrite.delete(key);
     try {
       await this.#store.remove(guildId, voiceChannelId);
     } catch (error) {
