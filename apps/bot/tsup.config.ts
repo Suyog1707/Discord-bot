@@ -3,6 +3,7 @@ import { defineConfig } from 'tsup';
 export default defineConfig({
   entry: [
     'src/index.ts',
+    'src/scaler.ts',
     'src/scripts/deploy-commands.ts',
     'src/commands/**/*.ts',
     'src/events/**/*.ts',
