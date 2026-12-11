@@ -3,8 +3,10 @@ import type { Logger } from '@discord-music/shared/logger';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  BACKGROUND_LOOKUPS_PER_TICK,
   BOOT_TIMEOUT_MS,
   FleetScaler,
+  INVITE_RECHECK_MS,
   isSpareOnTheWay,
   type FleetScalerDeps,
 } from './fleet-scaler.js';
@@ -40,6 +42,9 @@ function harness(initial: {
   presence: BotPresence[];
   state?: ScaleState;
   listBots?: FleetScalerDeps['listBots'];
+  botsInGuild?: FleetScalerDeps['botsInGuild'];
+  isMember?: FleetScalerDeps['isMember'];
+  recordInvited?: FleetScalerDeps['recordInvited'];
 }) {
   let now = 1_000_000;
   let presence = initial.presence;
@@ -58,7 +63,9 @@ function harness(initial: {
     liveBots: () => Promise.resolve(presence),
     claimedRooms: () => Promise.resolve(new Map()),
     guildIds: () => ['A'],
-    botsInGuild: () => Promise.resolve(EVERYONE),
+    botsInGuild: initial.botsInGuild ?? (() => Promise.resolve(EVERYONE)),
+    ...(initial.isMember === undefined ? {} : { isMember: initial.isMember }),
+    ...(initial.recordInvited === undefined ? {} : { recordInvited: initial.recordInvited }),
     readState: () => Promise.resolve(state),
     writeDesired,
     logger,
@@ -161,6 +168,130 @@ describe('FleetScaler', () => {
     const h = harness({ presence: BUSY, listBots: () => Promise.reject(new Error('db down')) });
     await expect(h.scaler.tick()).resolves.toBeUndefined();
     expect(h.writeDesired).not.toHaveBeenCalled();
+  });
+});
+
+describe('FleetScaler finding players added while stopped', () => {
+  // The server has recorded only the three always-on bots, and all three are
+  // busy in it. player-4 and player-5 are stopped, so neither could record
+  // being added.
+  const RECORDED = new Set(['app-main', 'app-player-2', 'app-player-3']);
+  const STOPPED = containers({ 'player-4': 'stopped', 'player-5': 'stopped' });
+
+  function discovery(member: (clientId: string) => boolean | undefined) {
+    const isMember = vi.fn((_guildId: string, clientId: string) =>
+      Promise.resolve(member(clientId)),
+    );
+    const recordInvited = vi.fn((_guildId: string, _clientId: string) => Promise.resolve());
+    const h = harness({
+      presence: BUSY,
+      state: STOPPED,
+      botsInGuild: () => Promise.resolve(RECORDED),
+      isMember,
+      recordInvited,
+    });
+    return { ...h, isMember, recordInvited };
+  }
+
+  it('starts a stopped player that Discord says is in the full server', async () => {
+    const h = discovery((clientId) => clientId === 'app-player-4');
+    await h.scaler.tick();
+
+    expect(h.written.at(-1)?.running).toEqual(['player-4']);
+    expect(h.recordInvited).toHaveBeenCalledWith('A', 'app-player-4');
+    expect(h.recordInvited).toHaveBeenCalledTimes(1);
+  });
+
+  it('starts nothing when no stopped player is in the server', async () => {
+    const h = discovery(() => false);
+    await h.scaler.tick();
+
+    expect(h.written.at(-1)?.running).toEqual([]);
+    expect(h.recordInvited).not.toHaveBeenCalled();
+  });
+
+  it('trusts a "not a member" answer for a while, then asks again', async () => {
+    const h = discovery(() => false);
+    await h.scaler.tick();
+    expect(h.isMember).toHaveBeenCalledTimes(2);
+
+    h.advance(INVITE_RECHECK_MS - 1);
+    await h.scaler.tick();
+    expect(h.isMember).toHaveBeenCalledTimes(2);
+
+    h.advance(1);
+    await h.scaler.tick();
+    expect(h.isMember).toHaveBeenCalledTimes(4);
+  });
+
+  it('asks again next time when Discord could not answer', async () => {
+    const h = discovery(() => undefined);
+    await h.scaler.tick();
+    await h.scaler.tick();
+
+    expect(h.isMember).toHaveBeenCalledTimes(4);
+    expect(h.written.at(-1)?.running).toEqual([]);
+  });
+
+  it('records a player in a server that still has a free bot, a few per tick', async () => {
+    const h = discovery((clientId) => clientId === 'app-player-5');
+    h.set({ presence: [bot('main', '1'), bot('player-2', '2'), bot('player-3')] });
+    await h.scaler.tick();
+
+    expect(h.isMember).toHaveBeenCalledTimes(BACKGROUND_LOOKUPS_PER_TICK);
+    expect(h.recordInvited).toHaveBeenCalledWith('A', 'app-player-5');
+    // Recorded, but player-3 is still free here, so nothing needs to start.
+    expect(h.written.at(-1)?.running).toEqual([]);
+  });
+
+  it('spreads background lookups over ticks', async () => {
+    // Three servers, each missing both stopped players: six lookups in all.
+    const isMember = vi.fn(() => Promise.resolve(false));
+    const idle = [bot('main', '1'), bot('player-2'), bot('player-3')];
+    const scaler = new FleetScaler({
+      managed: new Set(['player-4', 'player-5']),
+      idleStopAfterMs: 5 * 60_000,
+      listBots: () => Promise.resolve(ROSTER),
+      liveBots: () => Promise.resolve(idle),
+      claimedRooms: () => Promise.resolve(new Map()),
+      guildIds: () => ['A', 'B', 'C'],
+      botsInGuild: () => Promise.resolve(RECORDED),
+      isMember,
+      readState: () => Promise.resolve(STOPPED),
+      writeDesired: () => Promise.resolve(),
+      logger: { info: vi.fn(), warn: vi.fn() } as unknown as Logger,
+      now: () => 0,
+    });
+    await scaler.tick();
+    expect(isMember).toHaveBeenCalledTimes(BACKGROUND_LOOKUPS_PER_TICK);
+    await scaler.tick();
+    await scaler.tick();
+    expect(isMember).toHaveBeenCalledTimes(6);
+    await scaler.tick();
+    expect(isMember).toHaveBeenCalledTimes(6);
+  });
+
+  it('does not ask about players the server already recorded', async () => {
+    const isMember = vi.fn(() => Promise.resolve(true));
+    const h = harness({ presence: BUSY, state: STOPPED, isMember });
+    await h.scaler.tick();
+
+    expect(isMember).not.toHaveBeenCalled();
+    expect(h.written.at(-1)?.running).toEqual(['player-4']);
+  });
+
+  it('treats a failed lookup as no answer', async () => {
+    const isMember = vi.fn(() => Promise.reject(new Error('Discord is down')));
+    const h = harness({
+      presence: BUSY,
+      state: STOPPED,
+      botsInGuild: () => Promise.resolve(RECORDED),
+      isMember,
+    });
+    await h.scaler.tick();
+
+    expect(h.written.at(-1)?.running).toEqual([]);
+    expect(h.warn).not.toHaveBeenCalled();
   });
 });
 

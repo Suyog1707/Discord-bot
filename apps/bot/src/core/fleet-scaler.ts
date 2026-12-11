@@ -32,6 +32,23 @@ export const BOOT_TIMEOUT_MS = 2 * 60_000;
 /** How often the primary re-decides, between the nudges that room changes give. */
 export const FLEET_SCALER_TICK_MS = 10_000;
 
+/**
+ * How long a "this stopped player is not in that server" answer is trusted
+ * before Discord is asked again. Someone may add the player at any moment,
+ * but asking on every tick would be one API call per player per server every
+ * ten seconds for an answer that rarely changes.
+ */
+export const INVITE_RECHECK_MS = 10 * 60_000;
+
+/**
+ * Lookups per tick for servers that still have a free bot.
+ *
+ * Those servers do not need the answer to plan, but the dashboard does: it
+ * shows a stopped player as "not added" until something records it. A small
+ * budget keeps the record right without a burst of API calls at startup.
+ */
+export const BACKGROUND_LOOKUPS_PER_TICK = 2;
+
 export interface FleetScalerDeps {
   readonly managed: ReadonlySet<string>;
   readonly idleStopAfterMs: number;
@@ -42,6 +59,15 @@ export interface FleetScalerDeps {
   readonly guildIds: () => readonly string[];
   /** Application ids a server has invited. */
   readonly botsInGuild: (guildId: string) => Promise<ReadonlySet<string>>;
+  /**
+   * Ask Discord whether a bot is a member of a server: true or false, or
+   * undefined when Discord could not say. Needed for stopped players, which
+   * record the servers they are in only while running, so a player added to
+   * a server while stopped is otherwise never known to be there.
+   */
+  readonly isMember?: (guildId: string, clientId: string) => Promise<boolean | undefined>;
+  /** Remember that a server has a player, so allocation offers it there too. */
+  readonly recordInvited?: (guildId: string, clientId: string) => Promise<void>;
   readonly readState: () => Promise<ScaleState | undefined>;
   readonly writeDesired: (desired: ScaleDesired, ttlSeconds: number) => Promise<void>;
   readonly logger: Logger;
@@ -56,6 +82,8 @@ export class FleetScaler {
   readonly #bootingSince = new Map<string, number>();
   /** Containers already reported as stuck booting, so the warning is said once. */
   readonly #warnedStuck = new Set<string>();
+  /** When Discord last said a stopped player is not in a server, by `guild:client`. */
+  readonly #notMemberAt = new Map<string, number>();
   #seeded = false;
   #lastSummary = '';
   #inFlight: Promise<ScalingPlan | undefined> | undefined;
@@ -128,6 +156,7 @@ export class FleetScaler {
         guilds.set(guildId, await deps.botsInGuild(guildId));
       }),
     );
+    await this.#discoverInvited({ roster, live, booting, claimed, guilds, now });
 
     const plan = planScaling({
       roster,
@@ -173,6 +202,88 @@ export class FleetScaler {
     // A container that went down starts its next life as never having played.
     for (const botId of [...this.#lastBusyAt.keys()]) {
       if (isDown(containers[botId])) this.#lastBusyAt.delete(botId);
+    }
+  }
+
+  /**
+   * Find stopped players that were added to a server while they were down.
+   *
+   * A server that has run out of free bots is checked at once, because a
+   * found player changes the plan there. Every other server is checked a few
+   * lookups per tick, so the dashboard learns about the player too. Only
+   * managed players not already known to be in the server are asked about. A
+   * "no" is trusted for {@link INVITE_RECHECK_MS}; a "yes" is recorded and so
+   * never asked again. Found players join `guilds` for this decision.
+   */
+  async #discoverInvited(input: {
+    readonly roster: readonly RosterEntry[];
+    readonly live: readonly BotPresence[];
+    readonly booting: ReadonlySet<string>;
+    readonly claimed: ReadonlySet<string>;
+    readonly guilds: Map<string, ReadonlySet<string>>;
+    readonly now: number;
+  }): Promise<void> {
+    const deps = this.#deps;
+    const isMember = deps.isMember;
+    if (isMember === undefined) return;
+    const { roster, live, booting, claimed, guilds, now } = input;
+    const clientIdOf = new Map(roster.map((entry) => [entry.botId, entry.clientId]));
+    const up = new Set([...live.map((entry) => entry.botId), ...booting]);
+
+    for (const [key, at] of this.#notMemberAt) {
+      if (now - at >= INVITE_RECHECK_MS) this.#notMemberAt.delete(key);
+    }
+
+    const hasFree = (guildId: string, invited: ReadonlySet<string>): boolean => {
+      const busyHere = new Set(
+        live
+          .filter((entry) => entry.rooms.some((room) => room.guildId === guildId))
+          .map((entry) => entry.botId),
+      );
+      return roster.some(
+        (entry) =>
+          invited.has(entry.clientId) &&
+          up.has(entry.botId) &&
+          !busyHere.has(entry.botId) &&
+          !claimed.has(entry.botId),
+      );
+    };
+
+    // Full servers first and without a budget; the rest share a small one.
+    const order = [...guilds].map(([guildId, invited]) => ({
+      guildId,
+      invited,
+      urgent: !hasFree(guildId, invited),
+    }));
+    order.sort((a, b) => Number(b.urgent) - Number(a.urgent));
+    let budget = BACKGROUND_LOOKUPS_PER_TICK;
+
+    for (const { guildId, invited, urgent } of order) {
+      const found = new Set(invited);
+      for (const botId of deps.managed) {
+        const clientId = clientIdOf.get(botId);
+        if (clientId === undefined || invited.has(clientId)) continue;
+        const key = `${guildId}:${clientId}`;
+        if (this.#notMemberAt.has(key)) continue;
+        if (!urgent) {
+          if (budget <= 0) return;
+          budget -= 1;
+        }
+
+        const member = await isMember(guildId, clientId).catch(() => undefined);
+        // An unanswered lookup waits as long as a "no" in the background, so
+        // an outage costs one call per player and server, not one per tick.
+        if (member === false || (member === undefined && !urgent)) {
+          this.#notMemberAt.set(key, now);
+        }
+        if (member !== true) continue;
+        found.add(clientId);
+        deps.logger.info({ guildId, botId }, 'Found a stopped player added to a server');
+        await deps.recordInvited?.(guildId, clientId).catch((error: unknown) => {
+          deps.logger.warn({ err: error, guildId, botId }, 'Could not record a found player');
+        });
+      }
+      if (found.size > invited.size) guilds.set(guildId, found);
     }
   }
 

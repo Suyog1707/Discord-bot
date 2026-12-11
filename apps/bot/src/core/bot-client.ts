@@ -29,7 +29,15 @@ import {
 } from '@discord-music/shared/redis';
 import { randomUUID } from 'node:crypto';
 
-import { Client, Events, GatewayIntentBits, Options, Partials } from 'discord.js';
+import {
+  Client,
+  DiscordAPIError,
+  Events,
+  GatewayIntentBits,
+  Options,
+  Partials,
+  RESTJSONErrorCodes,
+} from 'discord.js';
 
 import { getEnv, getLavalinkNode, isDevelopment, isProduction } from '../config/env.js';
 import { getLogger, logger, type Logger } from '../lib/logger.js';
@@ -533,6 +541,8 @@ export class BotClient extends Client {
       claimedRooms: () => peers.claimedRooms(),
       guildIds: () => [...this.guilds.cache.keys()],
       botsInGuild: (guildId) => guilds.botsInGuild(guildId),
+      isMember: (guildId, clientId) => this.#isMember(guildId, clientId),
+      recordInvited: (guildId, clientId) => guilds.setBotPresence(guildId, clientId, true),
       readState: async () => parseScaleState(await redis.get(fleetScaleStateKey())),
       writeDesired: async (desired, ttlSeconds) => {
         await redis.set(fleetScaleDesiredKey(), JSON.stringify(desired), 'EX', ttlSeconds);
@@ -546,6 +556,27 @@ export class BotClient extends Client {
       void this.#fleetScaler?.tick();
     }, FLEET_SCALER_TICK_MS);
     this.#fleetScalerTimer.unref();
+  }
+
+  /**
+   * Ask Discord whether a bot is in a server this bot is in.
+   *
+   * A single-member fetch needs no privileged intent. "Unknown member" is a
+   * no; any other failure is "cannot say", so a passing outage is not taken
+   * for an answer.
+   */
+  async #isMember(guildId: string, userId: string): Promise<boolean | undefined> {
+    const guild = this.guilds.cache.get(guildId);
+    if (guild === undefined) return undefined;
+    try {
+      await guild.members.fetch({ user: userId, cache: false, force: true });
+      return true;
+    } catch (error) {
+      if (error instanceof DiscordAPIError && error.code === RESTJSONErrorCodes.UnknownMember) {
+        return false;
+      }
+      return undefined;
+    }
   }
 
   /**
