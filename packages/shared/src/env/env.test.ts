@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { ConfigurationError } from '../errors/index.js';
-import { botEnvSchema, parseEnv, webEnvSchema } from './index.js';
+import { botEnvSchema, parseEnv, scalerEnvSchema, webEnvSchema } from './index.js';
 
 const validBotEnv = {
   NODE_ENV: 'test',
@@ -174,6 +174,44 @@ describe('botEnvSchema', () => {
   it('returns a frozen object', () => {
     const env = parseEnv(botEnvSchema, validBotEnv);
     expect(Object.isFrozen(env)).toBe(true);
+  });
+});
+
+describe('player scaling', () => {
+  it('is off by default and manages player-4 to player-7', () => {
+    const env = parseEnv(botEnvSchema, validBotEnv, 'apps/bot');
+    expect(env.SCALER_ENABLED).toBe(false);
+    expect(env.SCALER_MANAGED_BOTS).toEqual(['player-4', 'player-5', 'player-6', 'player-7']);
+    expect(env.SCALER_IDLE_STOP_MS).toBe(300_000);
+  });
+
+  it('parses a custom managed list, ignoring blanks and spaces', () => {
+    const env = parseEnv(
+      botEnvSchema,
+      { ...validBotEnv, SCALER_ENABLED: 'true', SCALER_MANAGED_BOTS: ' player-5 , player-6,' },
+      'apps/bot',
+    );
+    expect(env.SCALER_ENABLED).toBe(true);
+    expect(env.SCALER_MANAGED_BOTS).toEqual(['player-5', 'player-6']);
+  });
+
+  it('refuses to manage the primary or anything that is not a player', () => {
+    expect(() =>
+      parseEnv(botEnvSchema, { ...validBotEnv, SCALER_MANAGED_BOTS: 'main,player-4' }, 'apps/bot'),
+    ).toThrow(ConfigurationError);
+  });
+
+  it('needs only Redis for the scaler container', () => {
+    const env = parseEnv(
+      scalerEnvSchema,
+      { NODE_ENV: 'production', REDIS_URL: 'redis://redis:6379' },
+      'scaler',
+    );
+    expect(env.DOCKER_SOCKET).toBe('/var/run/docker.sock');
+    expect(env.SCALER_TICK_MS).toBe(5_000);
+    expect(() => parseEnv(scalerEnvSchema, { NODE_ENV: 'production' }, 'scaler')).toThrow(
+      ConfigurationError,
+    );
   });
 });
 

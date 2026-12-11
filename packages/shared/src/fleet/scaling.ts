@@ -21,6 +21,8 @@
  * Pure, like `allocateBot`: a table in a test rather than a scenario to
  * reproduce on a server.
  */
+import { REDIS_NAMESPACE, redisKey } from '../constants/index.js';
+
 import type { BotPresence, RosterEntry } from './index.js';
 
 export interface ScalingInput {
@@ -118,4 +120,79 @@ export function planScaling(input: ScalingInput): ScalingPlan {
   }
 
   return { running, start, stop, reasons };
+}
+
+/* ------------------------------------------------------------- the wire */
+
+/**
+ * The primary decides and the scaler acts; they meet in two Redis keys.
+ *
+ * `desired` is written by the primary with a short expiry. If the primary
+ * stops writing it, the key lapses and the scaler does nothing at all — it
+ * never stops a bot on stale orders. `state` is the scaler's report of what
+ * Docker says, so the primary can tell a booting spare from a stopped one.
+ */
+export function fleetScaleDesiredKey(): string {
+  return redisKey(REDIS_NAMESPACE.PLAYER, 'scale', 'desired');
+}
+
+export function fleetScaleStateKey(): string {
+  return redisKey(REDIS_NAMESPACE.PLAYER, 'scale', 'state');
+}
+
+/** Several primary ticks, so one slow write does not make the scaler pause. */
+export const FLEET_SCALE_DESIRED_TTL_SECONDS = 60;
+export const FLEET_SCALE_STATE_TTL_SECONDS = 60;
+
+export interface ScaleDesired {
+  /** Managed bot ids that should be running. Every other managed bot should not. */
+  readonly running: readonly string[];
+  readonly at: number;
+}
+
+export type ContainerStatus = 'running' | 'stopped' | 'missing';
+
+export interface ScaleState {
+  readonly containers: Readonly<Record<string, ContainerStatus>>;
+  readonly at: number;
+}
+
+/** The container a bot label runs in, as named in docker-compose.yml. */
+export function containerNameFor(botId: string): string {
+  return `dmp-bot-${botId}`;
+}
+
+function parseJson(raw: string | null): Record<string, unknown> | undefined {
+  if (raw === null) return undefined;
+  try {
+    const value: unknown = JSON.parse(raw);
+    return typeof value === 'object' && value !== null
+      ? (value as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function parseScaleDesired(raw: string | null): ScaleDesired | undefined {
+  const value = parseJson(raw);
+  if (value === undefined || typeof value.at !== 'number' || !Array.isArray(value.running)) {
+    return undefined;
+  }
+  const running = value.running.filter((id): id is string => typeof id === 'string');
+  return { running, at: value.at };
+}
+
+export function parseScaleState(raw: string | null): ScaleState | undefined {
+  const value = parseJson(raw);
+  if (value === undefined || typeof value.at !== 'number') return undefined;
+  const containers: Record<string, ContainerStatus> = {};
+  if (typeof value.containers === 'object' && value.containers !== null) {
+    for (const [botId, status] of Object.entries(value.containers as Record<string, unknown>)) {
+      if (status === 'running' || status === 'stopped' || status === 'missing') {
+        containers[botId] = status;
+      }
+    }
+  }
+  return { containers, at: value.at };
 }

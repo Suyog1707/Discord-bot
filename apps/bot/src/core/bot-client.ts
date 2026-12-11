@@ -13,6 +13,9 @@ import {
   ConfigurationError,
   DEFERRAL_MANIFEST_KEY,
   DEFERRAL_MANIFEST_TTL_SECONDS,
+  fleetScaleDesiredKey,
+  fleetScaleStateKey,
+  parseScaleState,
   PLAYER_EVENT_CHANNEL,
   PLAYER_STATE_TTL_SECONDS,
   playerRoomIndexKey,
@@ -47,6 +50,7 @@ import { CommandRegistry } from './command-registry.js';
 import { type AiStack, createAiStack } from '../ai/index.js';
 import { CooldownManager } from './cooldown.js';
 import { EventRegistry } from './event-registry.js';
+import { FLEET_SCALER_TICK_MS, FleetScaler } from './fleet-scaler.js';
 import { IDLE_TRIM_AFTER_MS, IdleTrimmer } from './idle-trim.js';
 import { RawInteractionCache } from './raw-interactions.js';
 
@@ -168,6 +172,9 @@ export class BotClient extends Client {
   #heartbeat: NodeJS.Timeout | undefined;
   /** Primary bot only: warms Lavalink's YouTube cipher after node restarts. */
   #cipherWarmup: CipherWarmup | undefined;
+  /** Primary only, when SCALER_ENABLED: decides which player containers run. */
+  #fleetScaler: FleetScaler | undefined;
+  #fleetScalerTimer: NodeJS.Timeout | undefined;
   /** Drops lookup caches after a spell with no rooms; ticked by the heartbeat. */
   readonly #idleTrim = new IdleTrimmer({
     idleAfterMs: IDLE_TRIM_AFTER_MS,
@@ -439,6 +446,7 @@ export class BotClient extends Client {
     await this.#startInteractionSubscriber();
     this.#startPresenceHeartbeat();
     if (this.identity.role === 'primary') void this.#publishDeferralManifest();
+    this.#startFleetScaler();
 
     this.logger.info(
       { durationMs: Date.now() - startedAt, player: this.identity.label },
@@ -488,6 +496,56 @@ export class BotClient extends Client {
         rooms: this.music?.rooms ?? [],
       })
       .catch(() => undefined);
+  }
+
+  /**
+   * Re-decide which player containers should run, now rather than at the next
+   * tick. Called when a room is promised, so the next spare starts booting the
+   * moment the current one is taken. Does nothing unless scaling is on.
+   */
+  nudgeScaling(): void {
+    void this.#fleetScaler?.tick();
+  }
+
+  /**
+   * Start deciding which player containers should run (see `fleet-scaler.ts`).
+   *
+   * Primary only, because it is the one process that allocates rooms and so
+   * sees the whole fleet. Needs Redis, which is where the decision goes; the
+   * scaler container acts on it. Off unless SCALER_ENABLED is set.
+   */
+  #startFleetScaler(): void {
+    const env = getEnv();
+    const redis = this.#redis;
+    const peers = this.peers;
+    if (this.identity.role !== 'primary' || !env.SCALER_ENABLED) return;
+    if (redis === undefined || peers === undefined) {
+      this.logger.warn('SCALER_ENABLED is set, but Redis is unavailable; player scaling is off');
+      return;
+    }
+
+    const guilds = this.services.guilds;
+    this.#fleetScaler = new FleetScaler({
+      managed: new Set(env.SCALER_MANAGED_BOTS),
+      idleStopAfterMs: env.SCALER_IDLE_STOP_MS,
+      listBots: () => guilds.listBots(),
+      liveBots: () => peers.liveBots(),
+      claimedRooms: () => peers.claimedRooms(),
+      guildIds: () => [...this.guilds.cache.keys()],
+      botsInGuild: (guildId) => guilds.botsInGuild(guildId),
+      readState: async () => parseScaleState(await redis.get(fleetScaleStateKey())),
+      writeDesired: async (desired, ttlSeconds) => {
+        await redis.set(fleetScaleDesiredKey(), JSON.stringify(desired), 'EX', ttlSeconds);
+      },
+      logger: getLogger('fleet-scaler'),
+      now: Date.now,
+    });
+    this.logger.info({ managed: env.SCALER_MANAGED_BOTS }, 'Player scaling is on');
+    void this.#fleetScaler.tick();
+    this.#fleetScalerTimer = setInterval(() => {
+      void this.#fleetScaler?.tick();
+    }, FLEET_SCALER_TICK_MS);
+    this.#fleetScalerTimer.unref();
   }
 
   /**
@@ -715,6 +773,7 @@ export class BotClient extends Client {
     this.logger.info({ reason }, 'Shutting down');
 
     if (this.#heartbeat !== undefined) clearInterval(this.#heartbeat);
+    if (this.#fleetScalerTimer !== undefined) clearInterval(this.#fleetScalerTimer);
     try {
       this.#cipherWarmup?.stop();
     } catch {

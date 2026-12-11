@@ -130,6 +130,53 @@ export const redisEnvSchema = z.object({
   ),
 });
 
+/**
+ * On-demand player containers (see `packages/shared/src/fleet/scaling.ts`).
+ * Read by the primary bot, which decides, and by the scaler, which acts — one
+ * schema so the two can never disagree about which bots are managed.
+ */
+export const scalingEnvSchema = z.object({
+  /**
+   * Off by default: every player container then runs all the time, exactly as
+   * before. Turning it off again is the rollback.
+   */
+  SCALER_ENABLED: booleanish.default(false),
+  /**
+   * Bot labels that may be started and stopped, comma-separated. Everything
+   * else (main, player-2, player-3 by default) always runs.
+   */
+  SCALER_MANAGED_BOTS: z
+    .string()
+    .default('player-4,player-5,player-6,player-7')
+    .transform((value) =>
+      value
+        .split(',')
+        .map((label) => label.trim())
+        .filter((label) => label !== ''),
+    )
+    .pipe(
+      z.array(
+        z.string().regex(/^player-\d+$/, 'Managed bots must be player labels such as "player-4".'),
+      ),
+    ),
+  /** How long a player that has just left voice stays up before it may stop. */
+  SCALER_IDLE_STOP_MS: z.coerce.number().int().min(0).max(3_600_000).default(300_000),
+});
+
+/** The scaler container (`apps/bot/src/scaler.ts`): Redis and the Docker socket only. */
+export const scalerEnvSchema = requireInProduction(
+  baseEnvSchema
+    .extend(redisEnvSchema.shape)
+    .extend(scalingEnvSchema.shape)
+    .extend({
+      /** Where the Docker Engine API listens. */
+      DOCKER_SOCKET: z.string().min(1).default('/var/run/docker.sock'),
+      /** How often desired and actual state are compared. */
+      SCALER_TICK_MS: z.coerce.number().int().min(1_000).max(60_000).default(5_000),
+    }),
+  ['REDIS_URL'],
+);
+
 /** Dashboard (`apps/web`) — server side only. */
 export const webEnvSchema = requireInProduction(
   baseEnvSchema
@@ -203,6 +250,7 @@ export const botEnvSchema = requireInProduction(
   baseEnvSchema
     .extend(databaseEnvSchema.shape)
     .extend(redisEnvSchema.shape)
+    .extend(scalingEnvSchema.shape)
     .extend({
       BOT_TOKEN: z.string().min(1, 'BOT_TOKEN is required.'),
       BOT_CLIENT_ID: snowflake,
@@ -491,6 +539,7 @@ export type BaseEnv = z.output<typeof baseEnvSchema>;
 export type WebEnv = z.output<typeof webEnvSchema>;
 export type PublicEnv = z.output<typeof publicEnvSchema>;
 export type BotEnv = z.output<typeof botEnvSchema>;
+export type ScalerEnv = z.output<typeof scalerEnvSchema>;
 
 /* -------------------------------------------------------------------------- */
 /* Loader                                                                      */
@@ -542,6 +591,7 @@ function once<T>(load: () => T): () => T {
 
 export const loadWebEnv = once(() => parseEnv(webEnvSchema, process.env, 'apps/web'));
 export const loadBotEnv = once(() => parseEnv(botEnvSchema, process.env, 'apps/bot'));
+export const loadScalerEnv = once(() => parseEnv(scalerEnvSchema, process.env, 'scaler'));
 
 /**
  * Public env for the browser.
