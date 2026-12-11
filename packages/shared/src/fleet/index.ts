@@ -26,6 +26,7 @@ import type { RoomState } from './room-state.js';
 export * from './bot-allocation.js';
 export * from './describe-allocation.js';
 export * from './room-state.js';
+export * from './scaling.js';
 
 /** One container's own account of itself, as written to Redis. */
 export interface BotPresence {
