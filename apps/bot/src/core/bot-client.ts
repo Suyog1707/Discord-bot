@@ -180,13 +180,35 @@ export class BotClient extends Client {
     super({
       intents: [...INTENTS],
       partials: [Partials.Channel, Partials.GuildMember],
-      // Cache only what the bot reads. Message/reaction caches would grow unbounded.
+      // Cache only what the bot reads. Message/reaction caches would grow
+      // unbounded; emojis, stickers, scheduled events and stage instances
+      // arrive with every guild and are never read, in all seven processes.
+      // Threads stay cached: a music channel may be one.
       makeCache: Options.cacheWithLimits({
         ...Options.DefaultMakeCacheSettings,
         MessageManager: 0,
         ReactionManager: 0,
-        GuildMemberManager: 200,
+        BaseGuildEmojiManager: 0,
+        GuildEmojiManager: 0,
+        GuildStickerManager: 0,
+        GuildScheduledEventManager: 0,
+        StageInstanceManager: 0,
+        GuildMemberManager: {
+          maxSize: 200,
+          // `guild.members.me` reads this cache; never evict the bot itself.
+          keepOverLimit: (member) => member.id === member.client.user.id,
+        },
       }),
+      // Users are cached forever by default. Members keep their own reference
+      // to their user, and nothing reads `client.users`, so drop everyone but
+      // the bot itself once an hour.
+      sweepers: {
+        ...Options.DefaultSweeperSettings,
+        users: {
+          interval: 3_600,
+          filter: () => (user) => user.id !== user.client.user.id,
+        },
+      },
       allowedMentions: { parse: ['users'], repliedUser: false },
     });
 
