@@ -182,6 +182,48 @@ an outage of the web deployment takes down every slash command in every server.
 In gateway mode the same is true of the primary bot container instead. Pick the
 one whose outage you would rather have, and keep the switch in mind as the lever.
 
+## Player scaling (start players on demand)
+
+With `SCALER_ENABLED=true`, only `main`, `player-2` and `player-3` run all the
+time. `player-4`..`player-7` are started when they are about to be needed and
+stopped again afterwards:
+
+- Every server always has exactly one free player ready, so `/play` never waits
+  for a container to boot. A player busy in one server is still free in
+  another, so this is worked out per server.
+- When that free player takes a room, the next one is started straight away.
+- A spare that was never used stops as soon as another player is free. A
+  player that has just left voice stays up for `SCALER_IDLE_STOP_MS` (5
+  minutes), then stops if another player is free.
+- If two `/play`s use up the spare within seconds, the second waits (up to
+  30 s) for the next player to boot instead of being refused.
+
+How it works: the primary bot decides (it already allocates every room) and
+writes the players that should run to Redis. The `dmp-scaler` container
+carries that out through the Docker socket, one start and one stop per tick at
+most. If the primary stops writing, the order expires and the scaler does
+nothing. The scaler never stops a player that holds or is promised a room.
+
+**The scaler mounts `/var/run/docker.sock`, which is root-equivalent on the
+host.** Its code refuses every container that is not `dmp-bot-player-N` and
+listed in `SCALER_MANAGED_BOTS`, and only inspects, starts and stops. It gets
+no `.env` file, publishes no port, and runs as the unprivileged `node` user.
+
+Turning it on, on the VPS:
+
+1. `stat -c %g /var/run/docker.sock`, and put the number in `.env` as
+   `DOCKER_GID=`.
+2. In `.env`: `SCALER_ENABLED=true`, and add `scaler` to `COMPOSE_PROFILES`
+   (e.g. `players,funnel,scaler`).
+3. `pnpm run docker:build && pnpm run docker:up`. All players start as usual;
+   within a minute the scaler stops the ones nobody needs (after a restart of
+   main, idle players get the full grace period first).
+4. Watch it: `docker logs -f --tail=100 dmp-scaler`, and `Player scaling
+changed` lines in `docker logs --tail=200 dmp-bot-main`.
+
+Turning it off: set `SCALER_ENABLED=false` and run `pnpm run docker:up` (or
+`docker start` the stopped players). Every player then runs all the time again.
+
 ## Own Tailscale Funnel for the website (replaces the host Funnel)
 
 The website path is browser -> Vercel (middleware rewrite to
