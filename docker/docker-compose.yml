@@ -225,7 +225,13 @@ services:
       # here, which delay the 20 ms audio sender (freeze, then fast catch-up).
       # The image runs JDK 18, where ZGC is not generational; add
       # -XX:+ZGenerational once the image moves to JDK 21+ (it fails on 18).
-      _JAVA_OPTIONS: -Xmx2G -XX:+UseZGC
+      #
+      # Elastic heap: idle, Lavalink needs a fraction of the 2G ceiling, and
+      # non-generational ZGC otherwise keeps whatever it once grew to. -Xms256m
+      # lets it start small, SoftMaxHeapSize makes ZGC collect to stay under
+      # 768M while that is enough (it still grows to -Xmx under real load), and
+      # ZUncommitDelay hands memory unused for 60 s back to the host.
+      _JAVA_OPTIONS: -Xms256m -Xmx2G -XX:+UseZGC -XX:SoftMaxHeapSize=768m -XX:ZUncommitDelay=60
       SERVER_PORT: 2333
       LAVALINK_SERVER_PASSWORD: ${LAVALINK_PASSWORD:-youshallnotpass}
       # application.yml interpolates these into the LavaSrc Spotify block. They
@@ -262,7 +268,10 @@ services:
           'CMD-SHELL',
           'curl -fsS -o /dev/null -H "Authorization: $$LAVALINK_SERVER_PASSWORD" http://127.0.0.1:2333/version',
         ]
-      interval: 15s
+      # 30 s rather than 15 s: one fewer process spawn every 15 s on an idle
+      # host. The cost is that the bots, which wait for this to be healthy, can
+      # start up to 15 s later after a cold boot.
+      interval: 30s
       timeout: 5s
       retries: 5
       # Cold starts download plugins before the port opens.
