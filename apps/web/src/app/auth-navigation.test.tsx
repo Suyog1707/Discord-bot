@@ -7,7 +7,7 @@ const mocks = vi.hoisted(() => ({
     throw new Error(`redirect:${target}`);
   }),
 }));
-vi.mock('@/lib/auth/session', () => ({ getCurrentUser: mocks.user }));
+vi.mock('@/lib/auth/session', () => ({ getVisitor: mocks.user }));
 vi.mock('next-auth/react', () => ({ signIn: mocks.signIn }));
 vi.mock('next/navigation', () => ({ redirect: mocks.redirect }));
 import HomePage from './page';

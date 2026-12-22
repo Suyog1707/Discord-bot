@@ -1,8 +1,28 @@
 # Deployment
 
-Current public route: Vercel still handles web requests directly until the
-local Funnel proxy is explicitly enabled. The PC now has a private web backend,
-PostgreSQL, and Redis; the same stack can later move to a VPS.
+The website runs on Vercel and the data stays on our server:
+
+| Request                                                                | Answered by                 |
+| ---------------------------------------------------------------------- | --------------------------- |
+| Every page, image, script and server action                            | Vercel                      |
+| `/api/*` (sign-in, player, live updates, slash commands) and `/invite` | `web-backend` on the server |
+
+Pages read and change data with `data('name')` from `apps/web/src/lib/data`.
+On Vercel that calls the server's private `/api/data/*` endpoint through the
+Funnel; on the server it runs the service directly. A page must never import a
+service, the database or Redis, because Vercel has none of them.
+
+**What to deploy after a change**
+
+- Design, text or page layout: push to `main`. Vercel publishes it; the server
+  needs nothing.
+- Anything under `src/app/api` or `src/lib/services`, or a new operation in
+  `src/lib/data/operations.ts`: rebuild `web-backend` on the server **first**,
+  then let Vercel publish the page that uses it:
+  `docker compose --env-file .env -f docker/docker-compose.yml up -d --build web-backend`
+
+If the server is unreachable, the home and sign-in pages still open and the
+dashboard shows its error page.
 
 ## Domain-free PC-to-Vercel proxy (staged, opt-in)
 
@@ -29,8 +49,9 @@ required even while Tailscale is running.
    value in the PC's ignored `.env`, and `BACKEND_PROXY_ENABLED=true`. Do not
    add `WEB_BACKEND_LOCAL` to Vercel or prefix the secret with `NEXT_PUBLIC_`.
    Redeploy Production: environment changes do not modify existing deployments.
-4. The middleware forwards **all** routes to the local web backend only when
-   that flag is true on Vercel. Missing URL or secret returns 503. Test the
+4. With that flag on Vercel, the middleware forwards `/api/*` and `/invite` to
+   the web backend and Vercel renders everything else. Missing URL or secret
+   returns 503 on every path. Test the
    public Vercel website, OAuth, `/api/health`, and Discord interactions.
    A direct visit to the Funnel hostname without the secret must return 403.
    Keep `NEXTAUTH_URL`, `NEXT_PUBLIC_APP_URL`, Discord's Interactions Endpoint
@@ -226,7 +247,7 @@ Turning it off: set `SCALER_ENABLED=false` and run `pnpm run docker:up` (or
 
 ## Own Tailscale Funnel for the website (replaces the host Funnel)
 
-The website path is browser -> Vercel (middleware rewrite to
+The data path is browser -> Vercel (middleware rewrite or page data call to
 `BACKEND_PROXY_URL`) -> Tailscale Funnel -> `web-gateway`. The Funnel on the
 VPS host's tailscaled belongs to the company tailnet and is congested: TLS
 handshakes take 12-31 s or fail, so Vercel returns 502

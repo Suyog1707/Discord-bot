@@ -1,6 +1,9 @@
 /* eslint-disable no-restricted-syntax -- Edge middleware cannot import the Node-only env loader. */
 /**
- * Edge middleware guarding the dashboard and forwarding Vercel traffic.
+ * Edge middleware guarding the dashboard and forwarding data requests.
+ *
+ * On Vercel every page is rendered by Vercel; only the paths in
+ * `isBackendPath` go to the server that holds the database and the bots.
  *
  * Database sessions cannot be verified here — the edge runtime has no Prisma —
  * so this performs only a fast cookie-presence check to bounce obviously
@@ -14,46 +17,26 @@ import { NextResponse, type NextRequest } from 'next/server';
 import { SESSION_COOKIES } from '@/lib/auth/session-cookie';
 import { DATA_CALL_HEADER, resolveBackend, usesRemoteBackend } from '@/lib/backend';
 
-export function middleware(request: NextRequest): NextResponse {
-  const localBackend = process.env.WEB_BACKEND_LOCAL === 'true';
-  const proxyEnabled = usesRemoteBackend();
-  if (localBackend && proxyEnabled) {
-    return NextResponse.json({ error: 'Conflicting web backend modes.' }, { status: 503 });
+/** Routes that need the database or bot secrets: the API and the bot invite. */
+function isBackendPath(rawPathname: string): boolean {
+  let pathname = rawPathname;
+  try {
+    // Next matches routes on the decoded path, so `/%61pi` is the API as well.
+    pathname = decodeURIComponent(rawPathname);
+  } catch {
+    // Malformed escapes match no route; the page renderer answers them.
   }
+  return pathname === '/api' || pathname.startsWith('/api/') || pathname === '/invite';
+}
 
-  // Opt-in until the local Funnel hostname and gateway secret are configured
-  // in Vercel. A partially configured proxy fails closed instead of letting
-  // Vercel execute its old direct database-backed routes.
-  if (proxyEnabled) {
-    const backend = resolveBackend(request.nextUrl.host);
-    if ('error' in backend) return NextResponse.json(backend, { status: 503 });
-
-    const destination = new URL(request.nextUrl.pathname + request.nextUrl.search, backend.origin);
-    const headers = new Headers(request.headers);
-    headers.delete('x-origin-secret');
-    headers.delete('x-public-host');
-    headers.delete(DATA_CALL_HEADER);
-    headers.set('X-Origin-Secret', backend.secret);
-    headers.set('X-Public-Host', request.nextUrl.host);
-    const response = NextResponse.rewrite(destination, { request: { headers } });
-    response.headers.set('X-Music-Proxy-Mode', 'forward');
-    return response;
-  }
-
-  // Once cut over, Vercel must never fall back to its legacy direct database
-  // routes if an environment variable disappears or a deployment is mis-set.
-  if (!localBackend) {
-    return NextResponse.json({ error: 'Backend proxy is disabled.' }, { status: 503 });
-  }
-
-  // The matcher also covers non-dashboard paths so the optional Vercel proxy
-  // can route everything. Preserve the original local/dashboard behavior.
+/** Let this app answer, sending dashboard visitors without a cookie to sign in. */
+function servePage(request: NextRequest, mode: 'pages' | 'off'): NextResponse {
   if (
     request.nextUrl.pathname !== '/dashboard' &&
     !request.nextUrl.pathname.startsWith('/dashboard/')
   ) {
     const response = NextResponse.next();
-    response.headers.set('X-Music-Proxy-Mode', 'off');
+    response.headers.set('X-Music-Proxy-Mode', mode);
     return response;
   }
 
@@ -62,7 +45,8 @@ export function middleware(request: NextRequest): NextResponse {
   if (!hasSessionCookie) {
     // Docker's request URL can be 0.0.0.0:3000 even with a public Host.
     // Production redirects must use the configured website, not that address.
-    const configured = process.env.NEXTAUTH_URL;
+    // On Vercel the request URL already is the public one.
+    const configured = mode === 'pages' ? request.nextUrl.origin : process.env.NEXTAUTH_URL;
     if (!configured && process.env.NODE_ENV === 'production') {
       return NextResponse.json({ error: 'Public website URL is not configured.' }, { status: 503 });
     }
@@ -87,6 +71,43 @@ export function middleware(request: NextRequest): NextResponse {
   return NextResponse.next();
 }
 
+export function middleware(request: NextRequest): NextResponse {
+  const localBackend = process.env.WEB_BACKEND_LOCAL === 'true';
+  const proxyEnabled = usesRemoteBackend();
+  if (localBackend && proxyEnabled) {
+    return NextResponse.json({ error: 'Conflicting web backend modes.' }, { status: 503 });
+  }
+
+  // A partly configured website fails closed on every path, instead of
+  // rendering pages whose data requests cannot work.
+  if (proxyEnabled) {
+    const backend = resolveBackend(request.nextUrl.host);
+    if ('error' in backend) return NextResponse.json(backend, { status: 503 });
+
+    if (!isBackendPath(request.nextUrl.pathname)) return servePage(request, 'pages');
+
+    const destination = new URL(request.nextUrl.pathname + request.nextUrl.search, backend.origin);
+    const headers = new Headers(request.headers);
+    headers.delete('x-origin-secret');
+    headers.delete('x-public-host');
+    headers.delete(DATA_CALL_HEADER);
+    headers.set('X-Origin-Secret', backend.secret);
+    headers.set('X-Public-Host', request.nextUrl.host);
+    const response = NextResponse.rewrite(destination, { request: { headers } });
+    response.headers.set('X-Music-Proxy-Mode', 'forward');
+    return response;
+  }
+
+  // Once cut over, Vercel must never fall back to its legacy direct database
+  // routes if an environment variable disappears or a deployment is mis-set.
+  if (!localBackend) {
+    return NextResponse.json({ error: 'Backend proxy is disabled.' }, { status: 503 });
+  }
+
+  return servePage(request, 'off');
+}
+
 export const config = {
-  matcher: ['/:path*'],
+  // Built files are public and the same for everyone; Vercel's CDN serves them.
+  matcher: ['/((?!_next/static/|_next/image).*)'],
 };

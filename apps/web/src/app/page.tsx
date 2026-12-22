@@ -8,7 +8,7 @@ import { PlayerDemo } from '@/components/home/player-demo';
 import { Logo } from '@/components/logo';
 import { ThemeToggle } from '@/components/theme/theme-toggle';
 import { Button } from '@/components/ui/button';
-import { getCurrentUser } from '@/lib/auth/session';
+import { getVisitor } from '@/lib/auth/session';
 
 /** Everywhere the bot can take a link or a search from. */
 const SOURCES = ['Spotify', 'YouTube', 'SoundCloud', 'Deezer'] as const;
@@ -28,7 +28,7 @@ function AddToDiscord() {
  * Signed-out visitors can start Discord OAuth without an intermediate page.
  */
 export default async function HomePage() {
-  const user = await getCurrentUser();
+  const user = await getVisitor();
   return (
     <div className="mx-auto w-full max-w-7xl px-4 sm:px-8">
       <header className="flex h-20 items-center justify-between gap-3">

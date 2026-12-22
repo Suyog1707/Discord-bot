@@ -34,7 +34,7 @@ vi.mock('@/lib/services/account', async (original) => ({
 
 const { data } = await import('./index');
 const { decodeData, encodeData } = await import('./codec');
-const { getCurrentUser } = await import('@/lib/auth/session');
+const { getCurrentUser, getVisitor } = await import('@/lib/auth/session');
 const operationRoute = await import('@/app/api/data/[operation]/route');
 const sessionRoute = await import('@/app/api/data/session/route');
 
@@ -114,6 +114,8 @@ describe('page data on the website', () => {
   it('reports an unreachable or foreign answer as an upstream failure', async () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('fetch failed')));
     await expect(data('listPlaylists')).rejects.toMatchObject({ statusCode: 502 });
+    await expect(getCurrentUser()).rejects.toMatchObject({ statusCode: 502 });
+    await expect(getVisitor()).resolves.toBeNull();
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('Forbidden', { status: 403 })));
     await expect(data('listPlaylists')).rejects.toMatchObject({ statusCode: 502 });
   });

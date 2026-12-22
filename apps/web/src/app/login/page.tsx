@@ -4,7 +4,7 @@ import { redirect } from 'next/navigation';
 
 import { LogoMark } from '@/components/logo';
 import { DiscordSignInButton } from '@/components/discord-sign-in-button';
-import { getCurrentUser } from '@/lib/auth/session';
+import { getVisitor } from '@/lib/auth/session';
 import { safeCallbackUrl } from '@/lib/safe-redirect';
 import { Button } from '@/components/ui/button';
 
@@ -42,7 +42,7 @@ export default async function LoginPage({
   const reauth = params.reauth === '1';
 
   // Already signed in? Straight through — unless they are here to reconnect.
-  if (!reauth && (await getCurrentUser()) !== null) {
+  if (!reauth && (await getVisitor()) !== null) {
     redirect(callbackUrl);
   }
 

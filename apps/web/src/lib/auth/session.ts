@@ -9,7 +9,7 @@ import 'server-only';
  *   central error handler converts it into a 401 envelope.
  * - `requireUserOrRedirect`: for pages, redirecting to /login with a callback.
  */
-import { UnauthenticatedError } from '@discord-music/shared';
+import { isAppError, UnauthenticatedError } from '@discord-music/shared';
 import { cookies } from 'next/headers';
 import { redirect } from 'next/navigation';
 import { cache } from 'react';
@@ -57,6 +57,19 @@ export const getCurrentUser = cache(async (): Promise<SessionUser | null> => {
     image: session.user.image,
   };
 });
+
+/**
+ * For public pages: the signed-in user, or `null` when the backend cannot say.
+ * The home and sign-in pages must still open while the music server is down.
+ */
+export async function getVisitor(): Promise<SessionUser | null> {
+  try {
+    return await getCurrentUser();
+  } catch (error) {
+    if (isAppError(error) && error.code === 'UPSTREAM_UNAVAILABLE') return null;
+    throw error;
+  }
+}
 
 /** For API routes: throw so the route wrapper returns a structured 401. */
 export async function requireUser(): Promise<SessionUser> {

@@ -52,7 +52,7 @@ describe('Vercel backend proxy', () => {
     expect(middleware(new NextRequest('https://music.example.com/')).status).toBe(503);
   });
 
-  it('rewrites all paths with trusted gateway headers', () => {
+  it('forwards data requests with trusted gateway headers', () => {
     vi.stubEnv('BACKEND_PROXY_ENABLED', 'true');
     vi.stubEnv('WEB_BACKEND_LOCAL', '');
     vi.stubEnv('BACKEND_PROXY_URL', 'https://device.tailnet.ts.net/copied/path?unused=1#fragment');
@@ -60,7 +60,11 @@ describe('Vercel backend proxy', () => {
 
     const response = middleware(
       new NextRequest('https://music.example.com/api/health?probe=1', {
-        headers: { 'x-origin-secret': 'visitor-secret', 'x-public-host': 'attacker.example' },
+        headers: {
+          'x-origin-secret': 'visitor-secret',
+          'x-public-host': 'attacker.example',
+          'x-music-data-call': '1',
+        },
       }),
     );
     expect(response.headers.get('x-middleware-rewrite')).toBe(
@@ -70,5 +74,35 @@ describe('Vercel backend proxy', () => {
     expect(response.headers.get('x-middleware-request-x-origin-secret')).toBe('server-secret');
     expect(response.headers.get('x-middleware-request-x-public-host')).toBe('music.example.com');
     expect(response.headers.get('x-origin-secret')).toBeNull();
+    // Only our own page rendering may use the private data endpoint.
+    expect(response.headers.get('x-middleware-override-headers')).not.toContain('x-music-data');
+    expect(
+      middleware(new NextRequest('https://music.example.com/invite?guild=1')).headers.get(
+        'x-middleware-rewrite',
+      ),
+    ).toBe('https://device.tailnet.ts.net/invite?guild=1');
+    expect(
+      middleware(new NextRequest('https://music.example.com/%61pi/health')).headers.get(
+        'x-music-proxy-mode',
+      ),
+    ).toBe('forward');
+  });
+
+  it('serves every page from Vercel', () => {
+    vi.stubEnv('BACKEND_PROXY_ENABLED', 'true');
+    vi.stubEnv('WEB_BACKEND_LOCAL', '');
+    vi.stubEnv('NEXTAUTH_URL', '');
+    vi.stubEnv('BACKEND_PROXY_URL', 'https://device.tailnet.ts.net');
+    vi.stubEnv('ORIGIN_SECRET', 'server-secret');
+
+    for (const path of ['/', '/login', '/icon.svg', '/apiary']) {
+      const response = middleware(new NextRequest(`https://music.example.com${path}`));
+      expect(response.headers.get('x-middleware-next')).toBe('1');
+      expect(response.headers.get('x-middleware-rewrite')).toBeNull();
+      expect(response.headers.get('x-music-proxy-mode')).toBe('pages');
+    }
+    expect(
+      middleware(new NextRequest('https://music.example.com/dashboard')).headers.get('location'),
+    ).toBe('https://music.example.com/login?callbackUrl=%2Fdashboard');
   });
 });
