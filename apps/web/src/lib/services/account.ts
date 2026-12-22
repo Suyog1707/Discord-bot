@@ -87,3 +87,8 @@ export async function revokeOtherSessions(
   });
   return count;
 }
+
+/** Sign out: end the session this token belongs to. Already gone is fine. */
+export async function endSession(sessionToken: string): Promise<void> {
+  await getDb().session.deleteMany({ where: { sessionToken } });
+}

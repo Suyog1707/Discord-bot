@@ -1,21 +1,9 @@
 import type { Metadata } from 'next';
 import { revalidatePath } from 'next/cache';
-import { cookies } from 'next/headers';
 
 import { requireUserOrRedirect } from '@/lib/auth/session';
-import {
-  disconnectSpotify,
-  getSpotifyStatus,
-  setSpotifyAutoplayOptIn,
-} from '@/lib/services/spotify';
-import { isSpotifyConfigured } from '@/lib/spotify/client';
+import { data } from '@/lib/data';
 import { formString } from '@/lib/forms';
-import {
-  getProfile,
-  listSessions,
-  revokeOtherSessions,
-  revokeSession,
-} from '@/lib/services/account';
 import { SignOutButton } from '@/components/auth/sign-out-button';
 import { PageHeader } from '@/components/dashboard/page-header';
 import { PendingSubmitButton } from '@/components/dashboard/pending-submit-button';
@@ -29,55 +17,46 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 export const metadata: Metadata = { title: 'Settings' };
 export const dynamic = 'force-dynamic';
 
-async function sessionTokenFromCookies(): Promise<string | null> {
-  const store = await cookies();
-  return (
-    store.get('__Secure-authjs.session-token')?.value ??
-    store.get('authjs.session-token')?.value ??
-    null
-  );
-}
-
 export default async function AccountSettingsPage({
   searchParams,
 }: {
   searchParams: Promise<{ spotify?: string }>;
 }) {
-  const user = await requireUserOrRedirect('/dashboard/settings');
-  const [profile, sessions, spotify, params] = await Promise.all([
-    getProfile(user.id),
-    sessionTokenFromCookies().then((token) => listSessions(user.id, token)),
-    getSpotifyStatus(user.id),
+  await requireUserOrRedirect('/dashboard/settings');
+  const [profile, sessions, spotify, spotifyConfigured, params] = await Promise.all([
+    data('getProfile'),
+    data('listSessions'),
+    data('getSpotifyStatus'),
+    data('isSpotifyConfigured'),
     searchParams,
   ]);
-  const spotifyConfigured = isSpotifyConfigured();
   const spotifyOutcome = params.spotify;
 
   async function unlinkSpotify() {
     'use server';
-    const actor = await requireUserOrRedirect('/dashboard/settings');
-    await disconnectSpotify(actor.id);
+    await requireUserOrRedirect('/dashboard/settings');
+    await data('disconnectSpotify');
     revalidatePath('/dashboard/settings');
   }
 
   async function toggleAutoplayOptIn(formData: FormData) {
     'use server';
-    const actor = await requireUserOrRedirect('/dashboard/settings');
-    await setSpotifyAutoplayOptIn(actor.id, formData.get('optIn') === 'on');
+    await requireUserOrRedirect('/dashboard/settings');
+    await data('setSpotifyAutoplayOptIn', formData.get('optIn') === 'on');
     revalidatePath('/dashboard/settings');
   }
 
   async function revokeOne(formData: FormData) {
     'use server';
-    const actor = await requireUserOrRedirect('/dashboard/settings');
-    await revokeSession(actor.id, formString(formData, 'sessionId'));
+    await requireUserOrRedirect('/dashboard/settings');
+    await data('revokeSession', formString(formData, 'sessionId'));
     revalidatePath('/dashboard/settings');
   }
 
   async function revokeOthers() {
     'use server';
-    const actor = await requireUserOrRedirect('/dashboard/settings');
-    await revokeOtherSessions(actor.id, await sessionTokenFromCookies());
+    await requireUserOrRedirect('/dashboard/settings');
+    await data('revokeOtherSessions');
     revalidatePath('/dashboard/settings');
   }
 

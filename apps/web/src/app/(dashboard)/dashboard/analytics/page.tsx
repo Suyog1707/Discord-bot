@@ -4,8 +4,7 @@ import type { Metadata } from 'next';
 import { AppLink } from '@/components/navigation/app-link';
 
 import { requireUserOrRedirect, withDiscordLink } from '@/lib/auth/session';
-import { getGuildAnalytics } from '@/lib/services/analytics';
-import { listServers } from '@/lib/services/guilds';
+import { data } from '@/lib/data';
 import { Cover } from '@/components/cover';
 import { EmptyState, PageHeader } from '@/components/dashboard/page-header';
 import { TrackRow } from '@/components/dashboard/track-row';
@@ -20,18 +19,18 @@ export default async function AnalyticsPage({
 }: {
   searchParams: Promise<{ guild?: string }>;
 }) {
-  const user = await requireUserOrRedirect('/dashboard/analytics');
+  await requireUserOrRedirect('/dashboard/analytics');
   const { guild: selectedGuildId } = await searchParams;
 
-  const servers = (
-    await withDiscordLink('/dashboard/analytics', () => listServers(user.id))
-  ).filter((server) => server.botPresent);
+  const servers = (await withDiscordLink('/dashboard/analytics', () => data('listServers'))).filter(
+    (server) => server.botPresent,
+  );
   const selected = servers.find((server) => server.discordId === selectedGuildId) ?? servers[0];
 
   let analytics = null;
   if (selected !== undefined) {
     try {
-      analytics = await getGuildAnalytics(user.id, selected.discordId);
+      analytics = await data('getGuildAnalytics', selected.discordId);
     } catch (error) {
       // Guild became unmanageable between listing and querying: show empty state.
       if (!isAppError(error)) throw error;

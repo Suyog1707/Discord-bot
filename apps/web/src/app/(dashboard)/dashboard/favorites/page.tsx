@@ -3,7 +3,7 @@ import type { Metadata } from 'next';
 import { revalidatePath } from 'next/cache';
 
 import { requireUserOrRedirect } from '@/lib/auth/session';
-import { listFavorites, removeFavorite } from '@/lib/services/favorites';
+import { data } from '@/lib/data';
 import { formatDuration } from '@/lib/utils';
 import { Command, EmptyState, PageHeader } from '@/components/dashboard/page-header';
 import { RemoveButton } from '@/components/dashboard/remove-button';
@@ -14,15 +14,15 @@ export const metadata: Metadata = { title: 'Favorites' };
 export const dynamic = 'force-dynamic';
 
 export default async function FavoritesPage() {
-  const user = await requireUserOrRedirect('/dashboard/favorites');
-  const favorites = await listFavorites(user.id);
+  await requireUserOrRedirect('/dashboard/favorites');
+  const favorites = await data('listFavorites');
 
   async function remove(formData: FormData) {
     'use server';
-    const actor = await requireUserOrRedirect('/dashboard/favorites');
+    await requireUserOrRedirect('/dashboard/favorites');
     const favoriteId = formData.get('favoriteId');
     if (typeof favoriteId === 'string' && favoriteId !== '') {
-      await removeFavorite(actor.id, favoriteId);
+      await data('removeFavorite', favoriteId);
     }
     revalidatePath('/dashboard/favorites');
   }

@@ -1,12 +1,10 @@
-import { botInviteUrl } from '@discord-music/shared';
 import { Server } from 'lucide-react';
 import type { Metadata } from 'next';
 import { AppLink } from '@/components/navigation/app-link';
 
 import { requireUserOrRedirect, withDiscordLink } from '@/lib/auth/session';
+import { data } from '@/lib/data';
 import { guildIconUrl } from '@/lib/discord/cdn';
-import { getEnv } from '@/lib/env';
-import { listServers } from '@/lib/services/guilds';
 import { EmptyState, PageHeader } from '@/components/dashboard/page-header';
 import { ServerIcon } from '@/components/dashboard/server-icon';
 import { InviteBotButton } from '@/components/dashboard/invite-bot-button';
@@ -17,15 +15,13 @@ export const metadata: Metadata = { title: 'Servers' };
 export const dynamic = 'force-dynamic';
 
 function inviteUrl(guildId: string): string {
-  // Shared with the bot, which offers the same link in a voice channel when
-  // every player is busy: two copies of a permission integer is two chances
-  // to drift.
-  return botInviteUrl({ clientId: getEnv().DISCORD_CLIENT_ID, guildId });
+  // The backend builds the Discord link, so the website needs no client id.
+  return `/invite?guild=${guildId}`;
 }
 
 export default async function ServersPage() {
-  const user = await requireUserOrRedirect('/dashboard/servers');
-  const servers = await withDiscordLink('/dashboard/servers', () => listServers(user.id));
+  await requireUserOrRedirect('/dashboard/servers');
+  const servers = await withDiscordLink('/dashboard/servers', () => data('listServers'));
 
   return (
     <div className="flex flex-col gap-7">

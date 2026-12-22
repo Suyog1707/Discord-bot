@@ -8,9 +8,8 @@ import { AppLink } from '@/components/navigation/app-link';
 import { Button } from '@/components/ui/button';
 import { artworkFor } from '@/lib/artwork';
 import { requireUserOrRedirect, withDiscordLink } from '@/lib/auth/session';
-import { getProfile } from '@/lib/services/account';
-import { listServers } from '@/lib/services/guilds';
-import { listLiveRooms, type LiveRoom } from '@/lib/services/rooms';
+import { data } from '@/lib/data';
+import type { LiveRoom } from '@/lib/services/rooms';
 
 export const metadata: Metadata = { title: 'Overview' };
 export const dynamic = 'force-dynamic';
@@ -100,14 +99,14 @@ function Stat({ value, label, href }: { value: number; label: string; href: stri
 }
 
 export default async function DashboardOverviewPage() {
-  const user = await requireUserOrRedirect('/dashboard');
+  await requireUserOrRedirect('/dashboard');
 
   // A failed server list used to be swallowed into an empty array, which
   // rendered as a confident "0 active servers", indistinguishable from
   // genuinely having none, and the reason a dead Discord link looked like
   // missing data instead of an expired connection.
   const [profile, servers, rooms] = await withDiscordLink('/dashboard', () =>
-    Promise.all([getProfile(user.id), listServers(user.id), listLiveRooms(user.id)]),
+    Promise.all([data('getProfile'), data('listServers'), data('listLiveRooms')]),
   );
   const activeServers = servers.filter((server) => server.botPresent);
 

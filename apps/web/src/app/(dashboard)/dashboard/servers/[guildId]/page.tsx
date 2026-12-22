@@ -7,9 +7,10 @@ import { notFound, redirect } from 'next/navigation';
 import { revalidatePath } from 'next/cache';
 
 import { requireUserOrRedirect, withDiscordLink } from '@/lib/auth/session';
+import { data } from '@/lib/data';
+import type { ServerRoom } from '@/lib/services/guilds';
 import { formNumber, formString } from '@/lib/forms';
 import { guildIconUrl } from '@/lib/discord/cdn';
-import { getServerDetail, updateGuildSettings, type ServerRoom } from '@/lib/services/guilds';
 import { InviteBotButton } from '@/components/dashboard/invite-bot-button';
 import { Command, EmptyState } from '@/components/dashboard/page-header';
 import { PendingSubmitButton } from '@/components/dashboard/pending-submit-button';
@@ -33,12 +34,12 @@ export default async function ServerDetailPage({
   searchParams: Promise<{ room?: string; saved?: string }>;
 }) {
   const [{ guildId }, query] = await Promise.all([params, searchParams]);
-  const user = await requireUserOrRedirect(`/dashboard/servers/${guildId}`);
+  await requireUserOrRedirect(`/dashboard/servers/${guildId}`);
 
   let detail;
   try {
     detail = await withDiscordLink(`/dashboard/servers/${guildId}`, () =>
-      getServerDetail(user.id, guildId),
+      data('getServerDetail', guildId),
     );
   } catch (error) {
     // Not managed / bot absent → treat as a missing page rather than an error.
@@ -108,7 +109,7 @@ export default async function ServerDetailPage({
 
   async function saveSettings(formData: FormData) {
     'use server';
-    const actor = await requireUserOrRedirect(`/dashboard/servers/${guildId}`);
+    await requireUserOrRedirect(`/dashboard/servers/${guildId}`);
 
     const djRoleRaw = formString(formData, 'djRoleId').trim();
     // One textarea, one ID per line — `formString` reads a single value, so
@@ -117,7 +118,7 @@ export default async function ServerDetailPage({
       .split(/[\s,]+/u)
       .map((id) => id.trim())
       .filter((id) => id !== '');
-    await updateGuildSettings(actor.id, guildId, {
+    await data('updateGuildSettings', guildId, {
       defaultVolume: formNumber(formData, 'defaultVolume'),
       leaveOnEmptyAfter: formNumber(formData, 'leaveOnEmptyAfter'),
       announceNowPlaying: formData.get('announceNowPlaying') === 'on',

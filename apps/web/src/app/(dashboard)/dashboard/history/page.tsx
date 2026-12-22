@@ -3,12 +3,7 @@ import type { Metadata } from 'next';
 import { revalidatePath } from 'next/cache';
 
 import { requireUserOrRedirect } from '@/lib/auth/session';
-import {
-  clearHistory,
-  countHistory,
-  listHistory,
-  removeHistoryEntry,
-} from '@/lib/services/history';
+import { data } from '@/lib/data';
 import { formatDuration } from '@/lib/utils';
 import { ClearHistoryButton } from '@/components/dashboard/clear-history-button';
 import { Command, EmptyState, PageHeader } from '@/components/dashboard/page-header';
@@ -34,26 +29,26 @@ function formatPlayedAt(playedAt: Date): string {
 }
 
 export default async function HistoryPage() {
-  const user = await requireUserOrRedirect(PATH);
-  const [history, total] = await Promise.all([listHistory(user.id), countHistory(user.id)]);
+  await requireUserOrRedirect(PATH);
+  const [history, total] = await Promise.all([data('listHistory'), data('countHistory')]);
   // The list is capped, and a cap nobody is told about reads as "this is all of
   // it" — which would make the count above quietly wrong for a heavy listener.
   const truncated = total > history.length;
 
   async function removeOne(formData: FormData) {
     'use server';
-    const actor = await requireUserOrRedirect(PATH);
+    await requireUserOrRedirect(PATH);
     const historyId = formData.get('historyId');
     if (typeof historyId === 'string' && historyId !== '') {
-      await removeHistoryEntry(actor.id, historyId);
+      await data('removeHistoryEntry', historyId);
     }
     revalidatePath(PATH);
   }
 
   async function removeAll() {
     'use server';
-    const actor = await requireUserOrRedirect(PATH);
-    await clearHistory(actor.id);
+    await requireUserOrRedirect(PATH);
+    await data('clearHistory');
     revalidatePath(PATH);
   }
 

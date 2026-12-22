@@ -4,20 +4,8 @@ import { AppLink } from '@/components/navigation/app-link';
 import { revalidatePath } from 'next/cache';
 
 import { requireUserOrRedirect } from '@/lib/auth/session';
+import { data } from '@/lib/data';
 import { formString } from '@/lib/forms';
-import {
-  createPlaylist,
-  deletePlaylist,
-  duplicatePlaylist,
-  importPlaylist,
-  listPlaylists,
-} from '@/lib/services/playlists';
-import {
-  getSpotifyStatus,
-  importSpotifyItem,
-  listImportable,
-  syncSpotifyPlaylist,
-} from '@/lib/services/spotify';
 import { ConfirmDeleteButton, MoreMenu } from '@/components/dashboard/more-menu';
 import { Command, EmptyState, PageHeader } from '@/components/dashboard/page-header';
 import { PlaylistCover } from '@/components/dashboard/playlist-cover';
@@ -42,11 +30,11 @@ export default async function PlaylistsPage({
 }: {
   searchParams: Promise<{ q?: string; sort?: string }>;
 }) {
-  const user = await requireUserOrRedirect('/dashboard/playlists');
+  await requireUserOrRedirect('/dashboard/playlists');
   const [allPlaylists, params, spotify] = await Promise.all([
-    listPlaylists(user.id),
+    data('listPlaylists'),
     searchParams,
-    getSpotifyStatus(user.id),
+    data('getSpotifyStatus'),
   ]);
 
   // Search + sort are URL state, so results are shareable and back-button safe.
@@ -68,7 +56,7 @@ export default async function PlaylistsPage({
           : b.updatedAt.getTime() - a.updatedAt.getTime(),
     );
 
-  const importable = spotify.linked ? await listImportable(user.id).catch(() => null) : null;
+  const importable = spotify.linked ? await data('listImportable').catch(() => null) : null;
 
   // These two return a result instead of throwing: a thrown error inside a
   // plain form action never reaches the user. `useActionState` in
@@ -76,9 +64,9 @@ export default async function PlaylistsPage({
   // other action on this page, and are passed down as props.
   async function importSpotify(_previous: ActionResult, formData: FormData): Promise<ActionResult> {
     'use server';
-    const actor = await requireUserOrRedirect('/dashboard/playlists');
+    await requireUserOrRedirect('/dashboard/playlists');
     try {
-      const outcome = await importSpotifyItem(actor.id, formString(formData, 'spotifyId'));
+      const outcome = await data('importSpotifyItem', formString(formData, 'spotifyId'));
       revalidatePath('/dashboard/playlists');
       return importSuccessResult(outcome);
     } catch (error) {
@@ -88,9 +76,9 @@ export default async function PlaylistsPage({
 
   async function syncSpotify(_previous: ActionResult, formData: FormData): Promise<ActionResult> {
     'use server';
-    const actor = await requireUserOrRedirect('/dashboard/playlists');
+    await requireUserOrRedirect('/dashboard/playlists');
     try {
-      const outcome = await syncSpotifyPlaylist(actor.id, formString(formData, 'playlistId'));
+      const outcome = await data('syncSpotifyPlaylist', formString(formData, 'playlistId'));
       revalidatePath('/dashboard/playlists');
       return syncSuccessResult(outcome);
     } catch (error) {
@@ -105,8 +93,8 @@ export default async function PlaylistsPage({
 
   async function create(formData: FormData) {
     'use server';
-    const actor = await requireUserOrRedirect('/dashboard/playlists');
-    await createPlaylist(actor.id, {
+    await requireUserOrRedirect('/dashboard/playlists');
+    await data('createPlaylist', {
       name: formString(formData, 'name'),
       description: formString(formData, 'description') || undefined,
       folder: formString(formData, 'folder').trim() || undefined,
@@ -116,14 +104,14 @@ export default async function PlaylistsPage({
 
   async function duplicate(formData: FormData) {
     'use server';
-    const actor = await requireUserOrRedirect('/dashboard/playlists');
-    await duplicatePlaylist(actor.id, formString(formData, 'playlistId'));
+    await requireUserOrRedirect('/dashboard/playlists');
+    await data('duplicatePlaylist', formString(formData, 'playlistId'));
     revalidatePath('/dashboard/playlists');
   }
 
   async function importFromFile(formData: FormData) {
     'use server';
-    const actor = await requireUserOrRedirect('/dashboard/playlists');
+    await requireUserOrRedirect('/dashboard/playlists');
     const file = formData.get('file');
     if (!(file instanceof File) || file.size === 0 || file.size > 5_000_000) return;
     // importPlaylist validates the document; malformed JSON becomes a
@@ -134,14 +122,14 @@ export default async function PlaylistsPage({
     } catch {
       return;
     }
-    await importPlaylist(actor.id, document);
+    await data('importPlaylist', document);
     revalidatePath('/dashboard/playlists');
   }
 
   async function remove(formData: FormData) {
     'use server';
-    const actor = await requireUserOrRedirect('/dashboard/playlists');
-    await deletePlaylist(actor.id, formString(formData, 'playlistId'));
+    await requireUserOrRedirect('/dashboard/playlists');
+    await data('deletePlaylist', formString(formData, 'playlistId'));
     revalidatePath('/dashboard/playlists');
   }
 

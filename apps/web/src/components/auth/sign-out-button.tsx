@@ -1,6 +1,6 @@
 import { LogOut } from 'lucide-react';
 
-import { signOut } from '@/lib/auth';
+import { signOut } from '@/lib/auth/sign-out';
 import { Button } from '@/components/ui/button';
 
 /**
@@ -12,7 +12,7 @@ export function SignOutButton() {
     <form
       action={async () => {
         'use server';
-        await signOut({ redirectTo: '/' });
+        await signOut();
       }}
     >
       <Button type="submit" variant="ghost" size="sm">

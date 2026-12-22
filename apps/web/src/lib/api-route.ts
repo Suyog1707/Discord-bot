@@ -12,6 +12,7 @@ import type { NextRequest, NextResponse } from 'next/server';
 
 import { withErrorHandling } from '@/lib/api';
 import { requireUser, type SessionUser } from '@/lib/auth/session';
+import { readSessionCookie } from '@/lib/auth/session-cookie';
 import { enforceRateLimit, RATE_LIMITS } from '@/lib/rate-limit';
 
 export interface AuthedRouteArgs<TParams> {
@@ -50,9 +51,5 @@ export async function readJsonBody(request: NextRequest): Promise<unknown> {
 
 /** The Auth.js session cookie value on this request, for current-session marking. */
 export function currentSessionToken(request: NextRequest): string | null {
-  return (
-    request.cookies.get('__Secure-authjs.session-token')?.value ??
-    request.cookies.get('authjs.session-token')?.value ??
-    null
-  );
+  return readSessionCookie(request.cookies)?.value ?? null;
 }

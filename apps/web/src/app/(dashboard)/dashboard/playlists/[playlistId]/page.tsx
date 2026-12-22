@@ -6,8 +6,8 @@ import { notFound } from 'next/navigation';
 import { revalidatePath } from 'next/cache';
 
 import { requireUserOrRedirect } from '@/lib/auth/session';
+import { data } from '@/lib/data';
 import { formString } from '@/lib/forms';
-import { getPlaylist, removeTrackFromPlaylist, updatePlaylist } from '@/lib/services/playlists';
 import { formatDuration } from '@/lib/utils';
 import { Command, EmptyState } from '@/components/dashboard/page-header';
 import { PendingSubmitButton } from '@/components/dashboard/pending-submit-button';
@@ -29,12 +29,12 @@ export default async function PlaylistDetailPage({
   params: Promise<{ playlistId: string }>;
 }) {
   const { playlistId } = await params;
-  const user = await requireUserOrRedirect(`/dashboard/playlists/${playlistId}`);
+  await requireUserOrRedirect(`/dashboard/playlists/${playlistId}`);
 
   let playlist;
 
   try {
-    playlist = await getPlaylist(user.id, playlistId);
+    playlist = await data('getPlaylist', playlistId);
   } catch (error) {
     if (isAppError(error) && error.statusCode === 404) notFound();
     throw error;
@@ -44,15 +44,15 @@ export default async function PlaylistDetailPage({
 
   async function rename(formData: FormData) {
     'use server';
-    const actor = await requireUserOrRedirect(`/dashboard/playlists/${playlistId}`);
-    await updatePlaylist(actor.id, playlistId, { name: formString(formData, 'name') });
+    await requireUserOrRedirect(`/dashboard/playlists/${playlistId}`);
+    await data('updatePlaylist', playlistId, { name: formString(formData, 'name') });
     revalidatePath(`/dashboard/playlists/${playlistId}`);
   }
 
   async function removeTrack(formData: FormData) {
     'use server';
-    const actor = await requireUserOrRedirect(`/dashboard/playlists/${playlistId}`);
-    await removeTrackFromPlaylist(actor.id, playlistId, formString(formData, 'trackId'));
+    await requireUserOrRedirect(`/dashboard/playlists/${playlistId}`);
+    await data('removeTrackFromPlaylist', playlistId, formString(formData, 'trackId'));
     revalidatePath(`/dashboard/playlists/${playlistId}`);
   }
 

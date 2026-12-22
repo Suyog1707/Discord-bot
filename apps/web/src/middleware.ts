@@ -11,12 +11,12 @@
  */
 import { NextResponse, type NextRequest } from 'next/server';
 
-/** Auth.js session cookie names (secure prefix is used behind HTTPS). */
-const SESSION_COOKIES = ['authjs.session-token', '__Secure-authjs.session-token'];
+import { SESSION_COOKIES } from '@/lib/auth/session-cookie';
+import { DATA_CALL_HEADER, resolveBackend, usesRemoteBackend } from '@/lib/backend';
 
 export function middleware(request: NextRequest): NextResponse {
   const localBackend = process.env.WEB_BACKEND_LOCAL === 'true';
-  const proxyEnabled = process.env.BACKEND_PROXY_ENABLED === 'true';
+  const proxyEnabled = usesRemoteBackend();
   if (localBackend && proxyEnabled) {
     return NextResponse.json({ error: 'Conflicting web backend modes.' }, { status: 503 });
   }
@@ -25,41 +25,15 @@ export function middleware(request: NextRequest): NextResponse {
   // in Vercel. A partially configured proxy fails closed instead of letting
   // Vercel execute its old direct database-backed routes.
   if (proxyEnabled) {
-    const backendUrl = process.env.BACKEND_PROXY_URL;
-    const secret = process.env.ORIGIN_SECRET;
-    if (!backendUrl || !secret) {
-      return NextResponse.json({ error: 'Backend proxy is not configured.' }, { status: 503 });
-    }
+    const backend = resolveBackend(request.nextUrl.host);
+    if ('error' in backend) return NextResponse.json(backend, { status: 503 });
 
-    let backend: URL;
-    try {
-      backend = new URL(backendUrl);
-    } catch {
-      return NextResponse.json({ error: 'Backend proxy URL is invalid.' }, { status: 503 });
-    }
-    if (backend.protocol !== 'https:') {
-      return NextResponse.json({ error: 'Backend proxy URL must use HTTPS.' }, { status: 503 });
-    }
-    if (backend.username || backend.password) {
-      return NextResponse.json(
-        { error: 'Backend proxy URL cannot contain credentials.' },
-        { status: 503 },
-      );
-    }
-    if (backend.host === request.nextUrl.host) {
-      return NextResponse.json(
-        { error: 'Backend proxy URL must differ from the public website host.' },
-        { status: 503 },
-      );
-    }
-
-    // Use only the HTTPS origin. A pasted path/query/fragment is ignored rather
-    // than becoming a prefix for every public route or leaking into requests.
     const destination = new URL(request.nextUrl.pathname + request.nextUrl.search, backend.origin);
     const headers = new Headers(request.headers);
     headers.delete('x-origin-secret');
     headers.delete('x-public-host');
-    headers.set('X-Origin-Secret', secret);
+    headers.delete(DATA_CALL_HEADER);
+    headers.set('X-Origin-Secret', backend.secret);
     headers.set('X-Public-Host', request.nextUrl.host);
     const response = NextResponse.rewrite(destination, { request: { headers } });
     response.headers.set('X-Music-Proxy-Mode', 'forward');

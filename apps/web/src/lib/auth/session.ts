@@ -4,29 +4,19 @@ import 'server-only';
  * Session helpers for server components and route handlers.
  *
  * Two flavours per need:
- * - `getSession` / `getCurrentUser`: nullable, for UI that renders both states.
+ * - `getCurrentUser`: nullable, for UI that renders both states.
  * - `requireUser`: throws `UnauthenticatedError`, for API routes where the
  *   central error handler converts it into a 401 envelope.
  * - `requireUserOrRedirect`: for pages, redirecting to /login with a callback.
  */
 import { UnauthenticatedError } from '@discord-music/shared';
+import { cookies } from 'next/headers';
 import { redirect } from 'next/navigation';
 import { cache } from 'react';
-import type { Session } from 'next-auth';
+import { usesRemoteBackend } from '@/lib/backend';
+import { callBackend } from '@/lib/data/remote';
 
-import { auth } from './index';
-
-/**
- * Per-request memo of the Auth.js database session lookup.
- *
- * With `strategy: 'database'` every `auth()` call is a Postgres round trip
- * (session join user). A single navigation calls it from the dashboard layout
- * *and* the page — and again from any server action on that page — so an
- * uncached `auth()` multiplied the session query by the number of callers.
- * React's `cache` collapses them to one lookup per request; it is a request
- * scope, not a cross-request cache, so revocation stays immediate.
- */
-const cachedAuth = cache(async (): Promise<Session | null> => auth());
+import { readSessionCookie } from './session-cookie';
 
 export interface SessionUser {
   readonly id: string;
@@ -36,12 +26,27 @@ export interface SessionUser {
   readonly image: string | null | undefined;
 }
 
-export async function getSession(): Promise<Session | null> {
-  return cachedAuth();
-}
-
+/**
+ * The signed-in user, looked up once per request.
+ *
+ * With `strategy: 'database'` every `auth()` call is a Postgres round trip
+ * (session join user), and one navigation asks from the dashboard layout, the
+ * page and any server action on it. React's `cache` collapses them to one
+ * lookup per request; it is a request scope, not a cross-request cache, so
+ * revocation stays immediate.
+ */
 export const getCurrentUser = cache(async (): Promise<SessionUser | null> => {
-  const session = await cachedAuth();
+  // Read here as well as in the transport: a visitor without a session cookie
+  // is signed out for certain, so public pages answer without a network call.
+  const sessionCookie = readSessionCookie(await cookies());
+  if (sessionCookie === null) return null;
+  if (usesRemoteBackend()) {
+    return (await callBackend('GET', 'session')) as SessionUser | null;
+  }
+
+  // Loaded on demand: Auth.js needs the database, which the website lacks.
+  const { auth } = await import('./index');
+  const session = await auth();
   if (!session?.user.id) return null;
 
   return {
