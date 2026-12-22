@@ -280,20 +280,36 @@ export async function updateGuildSettings(
   });
 
   // Live players learn about 24/7 / autoplay changes immediately over the
-  // command channel; without Redis they pick them up on the next join.
+  // command channel; without Redis they pick them up on the next join. A command
+  // addresses one room, so every room with a bot in it gets its own.
   if (data.stayConnected !== undefined || data.autoplayEnabled !== undefined) {
     const redis = getRedis();
     if (redis !== undefined) {
-      const sync = playerCommandSchema.parse({
-        action: 'sync-settings',
-        guildId: discordGuildId,
-        // System-issued on behalf of the guild manager; the guild snowflake
-        // stands in because the authorizer is already recorded in the API log.
-        issuedBy: discordGuildId,
-        ...(data.stayConnected === undefined ? {} : { stayConnected: data.stayConnected }),
-        ...(data.autoplayEnabled === undefined ? {} : { autoplayEnabled: data.autoplayEnabled }),
+      const queues = await getDb().queue.findMany({
+        where: { guildId: guild.id },
+        select: { voiceChannelId: true },
       });
-      await redis.publish(PLAYER_COMMAND_CHANNEL, encodePlayerCommand(sync)).catch(() => 0);
+      const rooms = await liveRoomIds(
+        discordGuildId,
+        queues.map((queue) => queue.voiceChannelId),
+      );
+      await Promise.all(
+        [...rooms].map((voiceChannelId) => {
+          const sync = playerCommandSchema.parse({
+            action: 'sync-settings',
+            guildId: discordGuildId,
+            voiceChannelId,
+            // System-issued on behalf of the guild manager; the guild snowflake
+            // stands in because the authorizer is already recorded in the API log.
+            issuedBy: discordGuildId,
+            ...(data.stayConnected === undefined ? {} : { stayConnected: data.stayConnected }),
+            ...(data.autoplayEnabled === undefined
+              ? {}
+              : { autoplayEnabled: data.autoplayEnabled }),
+          });
+          return redis.publish(PLAYER_COMMAND_CHANNEL, encodePlayerCommand(sync)).catch(() => 0);
+        }),
+      );
     }
   }
 
