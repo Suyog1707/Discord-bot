@@ -34,11 +34,13 @@ test.describe('landing page', () => {
     expect(body.get('callbackUrl')).toBe('/dashboard');
     await expect(page).toHaveURL(/started=1/);
   });
-  test('renders the hero and feature cards', async ({ page }) => {
+  test('renders the hero, the player demo and one sign-in button', async ({ page }) => {
     await page.goto('/');
 
-    await expect(page.getByRole('heading', { name: 'Discord Music Platform' })).toBeVisible();
-    await expect(page.getByRole('region', { name: 'Features' })).toBeVisible();
+    await expect(
+      page.getByRole('heading', { name: 'Music for every voice channel' }),
+    ).toBeVisible();
+    await expect(page.getByRole('region', { name: 'Try the player' })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Continue with Discord' })).toBeVisible();
     await expect(page.getByRole('link', { name: 'Sign in with Discord' })).toHaveCount(0);
   });

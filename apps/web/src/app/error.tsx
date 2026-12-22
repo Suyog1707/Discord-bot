@@ -25,14 +25,16 @@ export default function ErrorBoundary({
 
   return (
     <main className="mx-auto flex min-h-dvh max-w-lg flex-col items-center justify-center gap-4 px-6 text-center">
-      <h1 className="text-2xl font-semibold tracking-tight">Something went wrong</h1>
+      <h1 className="text-3xl font-semibold tracking-tight">Something went wrong</h1>
       <p className="text-muted-foreground">
-        An unexpected error occurred. Please try again — if it keeps happening, contact support.
+        An unexpected error occurred. Please try again. If it keeps happening, contact support.
       </p>
       {error.digest !== undefined && (
         <p className="text-muted-foreground font-mono text-xs">Reference: {error.digest}</p>
       )}
-      <Button onClick={reset}>Try again</Button>
+      <Button size="lg" className="mt-2" onClick={reset}>
+        Try again
+      </Button>
     </main>
   );
 }

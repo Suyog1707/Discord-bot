@@ -1,10 +1,20 @@
-import { resolve } from 'node:path';
+import { basename, resolve } from 'node:path';
 
 import react from '@vitejs/plugin-react';
-import { defineConfig } from 'vitest/config';
+import { defineConfig, type Plugin } from 'vitest/config';
+
+/** Next turns an imported image into `{ src, width, height }`; do the same here. */
+const staticImages: Plugin = {
+  name: 'static-images',
+  enforce: 'pre',
+  load: (id) =>
+    id.endsWith('.jpg')
+      ? `export default ${JSON.stringify({ src: `/${basename(id)}`, width: 480, height: 480 })};`
+      : undefined,
+};
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [staticImages, react()],
   resolve: {
     alias: {
       '@': resolve(import.meta.dirname, './src'),
