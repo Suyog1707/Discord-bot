@@ -1,7 +1,7 @@
 /**
  * Which player containers should be running right now.
  *
- * Seven bots running around the clock cost seven Node processes even when
+ * Every bot running around the clock costs a Node process each even when
  * nobody is listening. Most of the time a few are enough, so the rest are
  * started only when they are about to be needed and stopped again after.
  *

@@ -3,7 +3,7 @@
  *
  * A bot with no room has nobody waiting on a lookup, yet its caches keep
  * whatever the last session filled them with — up to thousands of search and
- * metadata entries, in each of the seven processes. After a quiet spell they
+ * metadata entries, in each bot process. After a quiet spell they
  * are dropped once; the next session refills them (from Redis where there is a
  * shared tier), so the cost is a few round trips at the start of it.
  *

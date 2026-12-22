@@ -1,7 +1,7 @@
 /**
  * Redis as a shared L2 beneath the in-memory caches on the /play path.
  *
- * Seven bot containers each keep their own search, resolution and catalogue
+ * The bot containers each keep their own search, resolution and catalogue
  * caches, so a song resolved by one was searched again by the next, and every
  * restart started cold. This tier lets them share answers without touching the
  * hot path: L1 stays a plain Map, and Redis is consulted only after an L1 miss.

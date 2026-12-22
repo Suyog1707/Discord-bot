@@ -147,7 +147,7 @@ export const scalingEnvSchema = z.object({
    */
   SCALER_MANAGED_BOTS: z
     .string()
-    .default('player-4,player-5,player-6,player-7')
+    .default('player-4,player-5')
     .transform((value) =>
       value
         .split(',')

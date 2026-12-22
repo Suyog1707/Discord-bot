@@ -7,7 +7,7 @@ hostname to the VPS Funnel hostname.
 
 ## 1. Prepare the VPS (no production tokens yet)
 
-Use an Ubuntu/Debian VPS with enough memory for seven bots, PostgreSQL, Redis,
+Use an Ubuntu/Debian VPS with enough memory for five bots, PostgreSQL, Redis,
 Next.js, and Lavalink. Add an SSH key at provisioning. Apply security updates,
 create a non-root deploy user, and disable password SSH after confirming key
 login works in a second terminal. Allow only the actual SSH port in the VPS
@@ -70,7 +70,7 @@ profiles, before the final dump. Do not stop PostgreSQL itself:
 
 ```sh
 docker compose --env-file .env -f docker/docker-compose.yml stop \
-  bot-main bot-player-2 bot-player-3 bot-player-4 bot-player-5 bot-player-6 bot-player-7 \
+  bot-main bot-player-2 bot-player-3 bot-player-4 bot-player-5 \
   web-backend web-gateway
 ```
 

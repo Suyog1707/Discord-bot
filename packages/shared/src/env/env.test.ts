@@ -178,10 +178,10 @@ describe('botEnvSchema', () => {
 });
 
 describe('player scaling', () => {
-  it('is off by default and manages player-4 to player-7', () => {
+  it('is off by default and manages player-4 and player-5', () => {
     const env = parseEnv(botEnvSchema, validBotEnv, 'apps/bot');
     expect(env.SCALER_ENABLED).toBe(false);
-    expect(env.SCALER_MANAGED_BOTS).toEqual(['player-4', 'player-5', 'player-6', 'player-7']);
+    expect(env.SCALER_MANAGED_BOTS).toEqual(['player-4', 'player-5']);
     expect(env.SCALER_IDLE_STOP_MS).toBe(300_000);
   });
 

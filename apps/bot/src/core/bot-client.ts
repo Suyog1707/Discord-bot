@@ -209,7 +209,7 @@ export class BotClient extends Client {
       partials: [Partials.Channel, Partials.GuildMember],
       // Cache only what the bot reads. Message/reaction caches would grow
       // unbounded; emojis, stickers, scheduled events and stage instances
-      // arrive with every guild and are never read, in all seven processes.
+      // arrive with every guild and are never read, in every bot process.
       // Threads stay cached: a music channel may be one.
       makeCache: Options.cacheWithLimits({
         ...Options.DefaultMakeCacheSettings,
@@ -411,7 +411,7 @@ export class BotClient extends Client {
      *
      * Registration stays the primary's alone — that is `commands:deploy`,
      * which refuses to run as a player, and it is what keeps one `/play` in
-     * the picker rather than seven.
+     * the picker rather than one per bot.
      */
     await this.commands.loadFrom(commandsDirectory);
     await this.events.loadFrom(eventsDirectory);

@@ -185,7 +185,7 @@ one whose outage you would rather have, and keep the switch in mind as the lever
 ## Player scaling (start players on demand)
 
 With `SCALER_ENABLED=true`, only `main`, `player-2` and `player-3` run all the
-time. `player-4`..`player-7` are started when they are about to be needed and
+time. `player-4` and `player-5` are started when they are about to be needed and
 stopped again afterwards:
 
 - Every server always has exactly one free player ready, so `/play` never waits

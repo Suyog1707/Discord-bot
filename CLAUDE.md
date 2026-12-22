@@ -22,6 +22,6 @@ writes all the code (`model: "sonnet"` on every coding agent).
   only the `dmp-*` / `discord-music-*` containers. Never touch its Cloudflare,
   nginx, firewall, Tailscale or other projects.
 - Bot logs: `docker logs -f --tail=200 dmp-bot-main` (players:
-  `dmp-bot-player-2` to `dmp-bot-player-7`; music server: `dmp-lavalink`).
+  `dmp-bot-player-2` to `dmp-bot-player-5`; music server: `dmp-lavalink`).
   Logs are pino JSON. Use `--tail`, because `--since` has returned nothing here.
 - See `docs/DEPLOYMENT.md` and `docs/PLAYBACK_TROUBLESHOOTING.md` for the rest.

@@ -218,7 +218,7 @@ services:
       yt-cipher:
         condition: service_started
     environment:
-      # 2G, up from 1G: with 7 bots on this one node Lavalink logged
+      # 2G, up from 1G: with 7 bots on this one node (5 now) Lavalink logged
       # "Suspicious GC results" 9 times in 4 days at 1G. The host has 20+ GB free.
       #
       # ZGC: its pauses are sub-millisecond, versus the 200-500 ms G1 pauses seen
@@ -286,7 +286,7 @@ services:
   # one application per room — and a container each, so a crash takes down one
   # room rather than all of them.
   #
-  # They are written out rather than generated: seven near-identical blocks is
+  # They are written out rather than generated: five near-identical blocks is
   # repetitive, but you can read this file and see exactly what runs, and change
   # one player without touching the others.
   #
@@ -294,7 +294,7 @@ services:
   # dashboard command bus, and plays as well — so a server that only ever needs
   # one room still invites one bot. The rest are headless players.
   #
-  # Adding an eighth is a copy of a player block plus its two tokens in .env.
+  # Adding a sixth is a copy of a player block plus its two tokens in .env.
   # Nothing in the code knows how many there are; each registers itself on
   # startup.
   #
@@ -331,7 +331,7 @@ services:
     environment:
       NODE_ENV: production
       # Prisma's pool defaults to 2 x CPUs + 1 connections per process, each a
-      # Postgres backend of its own. Seven bots at that size hold well over a
+      # Postgres backend of its own. Several bots at that size hold well over a
       # hundred idle connections; a handful each covers what a bot really runs
       # at once. The primary gets more: it serves slash commands and the AI.
       DATABASE_URL: postgresql://${POSTGRES_USER:-discord_music}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-discord_music}?connection_limit=5
@@ -507,83 +507,9 @@ services:
       BOT_CLIENT_ID: ${BOT_PLAYER_5_CLIENT_ID:-}
     healthcheck: *bot-healthcheck
 
-  bot-player-6:
-    profiles: ['players', 'player-6']
-    build:
-      context: ..
-      dockerfile: apps/bot/Dockerfile
-    container_name: dmp-bot-player-6
-    # See bot-player-4.
-    init: true
-    # unless-stopped, not always: with player scaling on (see the scaler
-    # service), a player the scaler stopped must stay stopped through a Docker
-    # or host restart instead of every one coming back at once.
-    restart: unless-stopped
-    depends_on:
-      lavalink:
-        condition: service_healthy
-      postgres-migrate:
-        condition: service_completed_successfully
-      redis:
-        condition: service_healthy
-    env_file:
-      - ../.env
-    environment:
-      NODE_ENV: production
-      DATABASE_URL: postgresql://${POSTGRES_USER:-discord_music}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-discord_music}?connection_limit=3
-      DIRECT_URL: postgresql://${POSTGRES_USER:-discord_music}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-discord_music}
-      REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}@redis:6379
-      LAVALINK_HOST: lavalink
-      LAVALINK_PORT: 2333
-      LAVALINK_SECURE: 'false'
-      LAVALINK_PASSWORD: ${LAVALINK_PASSWORD:-youshallnotpass}
-      BOT_INTERNAL_PORT: ${BOT_INTERNAL_PORT:-8080}
-      BOT_ROLE: player
-      BOT_LABEL: player-6
-      BOT_TOKEN: ${BOT_PLAYER_6_TOKEN:-}
-      BOT_CLIENT_ID: ${BOT_PLAYER_6_CLIENT_ID:-}
-    healthcheck: *bot-healthcheck
-
-  bot-player-7:
-    profiles: ['players', 'player-7']
-    build:
-      context: ..
-      dockerfile: apps/bot/Dockerfile
-    container_name: dmp-bot-player-7
-    # See bot-player-4.
-    init: true
-    # unless-stopped, not always: with player scaling on (see the scaler
-    # service), a player the scaler stopped must stay stopped through a Docker
-    # or host restart instead of every one coming back at once.
-    restart: unless-stopped
-    depends_on:
-      lavalink:
-        condition: service_healthy
-      postgres-migrate:
-        condition: service_completed_successfully
-      redis:
-        condition: service_healthy
-    env_file:
-      - ../.env
-    environment:
-      NODE_ENV: production
-      DATABASE_URL: postgresql://${POSTGRES_USER:-discord_music}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-discord_music}?connection_limit=3
-      DIRECT_URL: postgresql://${POSTGRES_USER:-discord_music}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-discord_music}
-      REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}@redis:6379
-      LAVALINK_HOST: lavalink
-      LAVALINK_PORT: 2333
-      LAVALINK_SECURE: 'false'
-      LAVALINK_PASSWORD: ${LAVALINK_PASSWORD:-youshallnotpass}
-      BOT_INTERNAL_PORT: ${BOT_INTERNAL_PORT:-8080}
-      BOT_ROLE: player
-      BOT_LABEL: player-7
-      BOT_TOKEN: ${BOT_PLAYER_7_TOKEN:-}
-      BOT_CLIENT_ID: ${BOT_PLAYER_7_CLIENT_ID:-}
-    healthcheck: *bot-healthcheck
-
   # ------------------------------------------------------- player scaling
   #
-  # Starts and stops player-4..7 on demand, so main, player-2 and player-3 run
+  # Starts and stops player-4 and player-5 on demand, so main, player-2 and player-3 run
   # all the time and the rest only while needed — always with one free player
   # ready per server. The primary decides (it allocates every room); this
   # container only carries the decision out. See docs/DEPLOYMENT.md.
@@ -614,7 +540,7 @@ services:
       NODE_ENV: production
       REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}@redis:6379
       SCALER_ENABLED: ${SCALER_ENABLED:-false}
-      SCALER_MANAGED_BOTS: ${SCALER_MANAGED_BOTS:-player-4,player-5,player-6,player-7}
+      SCALER_MANAGED_BOTS: ${SCALER_MANAGED_BOTS:-player-4,player-5}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     # The group that owns /var/run/docker.sock on the host:
     # `stat -c %g /var/run/docker.sock`. Put it in .env as DOCKER_GID.
