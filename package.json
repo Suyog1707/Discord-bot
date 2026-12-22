@@ -32,6 +32,7 @@
     "db:studio": "pnpm --filter @discord-music/database run studio",
     "db:seed": "pnpm --filter @discord-music/database run seed",
     "pot:refresh": "node scripts/refresh-pot.mjs",
+    "youtube:login": "node scripts/youtube-login.mjs",
     "docker:build": "bash scripts/docker-stack.sh build",
     "docker:up": "bash scripts/docker-stack.sh up",
     "docker:update": "bash scripts/docker-stack.sh update",

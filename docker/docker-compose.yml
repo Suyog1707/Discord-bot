@@ -205,10 +205,8 @@ services:
     image: ghcr.io/lavalink-devs/lavalink:4
     container_name: dmp-lavalink
     restart: unless-stopped
-    # Under CPU contention, Lavalink's audio sender should win over the bots,
-    # web and other containers on this shared host. Only matters when the CPU
-    # is contended; it caps nothing.
-    cpu_shares: 2048
+    # No cpu_shares on purpose: this is a company server, and its containers
+    # must never rank below ours. Do not raise our priority to fix stutter.
     depends_on:
       lavalink-init:
         condition: service_completed_successfully
@@ -252,6 +250,9 @@ services:
       # play sign-in-gated videos. Off unless YT_OAUTH_ENABLED is set.
       YT_OAUTH_ENABLED: ${YT_OAUTH_ENABLED:-false}
       YT_OAUTH_REFRESH_TOKEN: ${YT_OAUTH_REFRESH_TOKEN:-}
+      # Separate sign-in for the ANDROID_VR client, the only one YouTube gives
+      # high-quality audio. Filled in by `pnpm run youtube:login`.
+      YT_OAUTH_VR_REFRESH_TOKEN: ${YT_OAUTH_VR_REFRESH_TOKEN:-}
     ports:
       - '127.0.0.1:${LAVALINK_PORT:-20003}:2333'
     volumes:

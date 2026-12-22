@@ -23,6 +23,33 @@ and affected player logs during playback, plus the selected song URL. Do not
 include OAuth tokens or `.env` contents. Live listening and multiple concurrent
 players on the VPS are required to confirm playback stability.
 
+## Audio sounds dull or low quality
+
+**Cause (found in production, 2026-12-22).** Signed in as TV, YouTube offers one
+format only: itag 18, the ~96 kbps AAC track of a 360p video. Lavalink decodes
+it and encodes it again for Discord. itag 251 (Opus) and 140 are withheld.
+
+**Fix.** The ANDROID_VR client still gets itag 251, but needs its own sign-in:
+without one, YouTube refuses this VPS or serves only the first 1 MB. On the VPS,
+with the stack running, `pnpm run youtube:login`, and approve the code with a
+burner Google account. It takes effect at once. Until then, or if VR is refused,
+playback falls back to TV in the old quality.
+
+Opus reaches Discord untouched only at 100% volume with no `/filter`. Anything
+else makes Lavalink re-encode it, which costs quality and CPU.
+
+**Check which format is served** (`audio/webm` is Opus, `video/mp4` is itag 18):
+
+```bash
+docker exec dmp-lavalink sh -c 'curl -s -m 10 -D - -o /dev/null --max-filesize 1 \
+  -H "Authorization: $LAVALINK_SERVER_PASSWORD" \
+  http://127.0.0.1:2333/youtube/stream/7wtfhZwyrcc' | grep -i content-type
+```
+
+**Lavalink does not start: "Invalid status code for oauth2 token fetch: 400".**
+A saved refresh token was revoked. `pnpm run youtube:login --clear` (add `--tv`
+for the TV token), `pnpm run docker:up`, then sign in again.
+
 ## SoundCloud lookups fail: "Did not detect any supported formats"
 
 **Symptom.** Lavalink logs `FriendlyException: Something went wrong while
@@ -72,8 +99,19 @@ the Docker healthchecks: a `node -e fetch(...)` per container (about 150% CPU
 on bots, 112% on web-backend). Eight containers had restarted together, so
 their 30 s checks fired in sync, and the burst got the VPS throttled, starving
 Lavalink's 20 ms sender. Fix: the bot and web-backend healthchecks now use
-busybox `wget` (already in node:22-alpine) every 60 s, and `lavalink` has
-`cpu_shares: 2048` so it wins under contention.
+busybox `wget` (already in node:22-alpine) every 60 s.
+
+**Shared-host load (2026-12-22).** Over 12-20 December the sender missed 92 s of
+audio in total. The worst minutes were about :01 and :31 past the hour, up to
+3.7 s each, while CPU steal averaged 9% and the host's CPU pressure was above
+70%. Lavalink itself used under 2% CPU and spent almost no time waiting for
+memory (4 s in 11 days, against 54 minutes waiting for CPU), so more RAM does
+not help. Lavalink deliberately gets no CPU priority: the company's containers
+on this host must not rank below ours. The remedies are less load on the host
+or running the bot on a VPS with dedicated vCPUs.
+
+`nulled` frames in a minute where a song changed are the load gap between two
+songs, not a stutter: 97% of them were that.
 
 **Buffer and quality settings.** `bufferDurationMs` is the native send queue of
 already-encoded audio. At 1000 ms it made pause lag by about 1 s and enlarged

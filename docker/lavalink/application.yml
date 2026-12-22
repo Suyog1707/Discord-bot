@@ -28,21 +28,19 @@ lavalink:
   plugins:
     # Pinned to a snapshot, not a release, and deliberately.
     #
-    # 1.18.2 is the newest tagged release and it could not play anything here:
-    # YouTube answered every client with formats carrying no `url` and no
-    # `signatureCipher` — its SABR migration, where stream URLs are withheld —
-    # and the plugin skips formats it cannot address, reporting the empty
-    # "No supported audio streams available, available types:". yt-dlp streamed
-    # the same videos from this same host, which is what ruled out an IP ban.
+    # 1.18.2, the newest tagged release, cannot play anything here: YouTube
+    # withholds stream URLs (its SABR migration) and the plugin skips formats it
+    # cannot address. The fixes only exist as snapshots.
     #
-    # Four commits landed after that release and before this one, all aimed at
-    # this: a client-version bump to 21.02.35, a PlayStation 4 User-Agent for
-    # the TV client, recovery of the total length for formats that omit
-    # contentLength, and "make IOS playable".
+    # This one (2026-12-06, "restore android vr playback and add oauth support
+    # for it") is what makes good audio possible. Signed in as TV, YouTube
+    # offers a single format, itag 18: the ~96 kbps AAC track of a 360p video.
+    # ANDROID_VR still gets itag 251, YouTube's best Opus. Later snapshots are
+    # an OAuth rewrite towards 2.0.0 with nothing for playback.
     #
     # The cost of a commit pin is that nothing tells you when it is stale, so
     # check for a release above 1.18.2 periodically and move back to one.
-    - dependency: 'dev.lavalink.youtube:youtube-plugin:f45bbb7aebfcbc1c553769e04af6cd43afa8b7c3'
+    - dependency: 'dev.lavalink.youtube:youtube-plugin:7e11ffa8e378047f92cf6f61306be769d3bddb80'
       repository: 'https://maven.lavalink.dev/snapshots'
     # 4.8.3 carries the Spotify playlist endpoint move from /tracks to /items,
     # which newly created Spotify apps require — worth having before this app's
@@ -107,28 +105,28 @@ plugins:
     # has: widening the list is what turns "YouTube refused this client" from a
     # dead track into a retry.
     #
-    # TV is the first playback client (MUSIC before it only searches) because it
-    # is the only client that works from this host. This ordering assumes
-    # YT_OAUTH_ENABLED=true, as in production; with OAuth off, TV is just one
-    # more refused client.
-    # YouTube flags the VPS IP as a bot, so every anonymous client below answers
-    # "This video requires login" / "Sign in to confirm you're not a bot".
-    # Measured 2026-12-01: with TV last, walking those refusals cost ~1.7 s per
-    # track (2.4 s cold) before any audio, on every song and every queue change.
-    # TV plays with the OAuth session below; the anonymous clients stay as
-    # fallbacks for when OAuth is off or its token is rejected.
+    # ANDROID_VR leads playback because it is the only client offered itag 251
+    # (Opus). At 100% volume with no /filter, Lavalink forwards that Opus to
+    # Discord untouched: the best quality YouTube has, and almost no CPU. It
+    # needs its own sign-in (`pnpm run youtube:login`, see oauth below); without
+    # one YouTube refuses this VPS, or serves only the first 1 MB, and playback
+    # falls through to TV.
     #
-    # TV has no metadata support (youtube-source README: no search, no
-    # playlists), so those still reach the first capable client after it:
-    # MUSIC for ytmsearch, ANDROID_VR for ytsearch and playlists.
+    # TV is second: it works from this host with its own OAuth session, but only
+    # in itag 18 quality. The anonymous clients after it are flagged as a bot
+    # here ("This video requires login") and stay as last resorts. Measured
+    # 2026-12-01: walking all of those refusals cost ~1.7 s per track, so do not
+    # put any of them ahead of TV.
+    #
+    # Searches: ytmsearch goes to MUSIC, ytsearch and playlists to ANDROID_VR.
     clients:
       # Do not add IOS here. The snapshot above makes it playable, but its
       # search is broken, and as the first search-capable client in the list it
       # captures every `ytsearch:` and answers "empty" — which silently breaks
       # Spotify resolution, since lavasrc reaches YouTube through ytsearch.
       - MUSIC # ytmsearch only — this client cannot play.
-      - TV # Plays with the OAuth session; see above for why it leads playback.
-      - ANDROID_VR # Plays most videos without touching the player script.
+      - ANDROID_VR # Best quality (Opus); needs its own sign-in.
+      - TV # Fallback: plays with the TV session, in low quality.
       - TVHTML5_SIMPLY # Added in 1.18.0; covers videos ANDROID_VR is refused.
       - ANDROID_MUSIC
       - MWEB
@@ -172,19 +170,28 @@ plugins:
     # Some videos — label-owned music in particular — are refused the same way
     # on every anonymous client no matter how many are configured, and no
     # poToken changes that: YouTube wants a signed-in session, and OAuth is how
-    # youtube-source provides one. This is the only remedy that reaches the TV
-    # client, and the TV client is the only one that plays sign-in-gated videos.
+    # youtube-source provides one, for the ANDROID_VR and TV clients.
     #
     # Off by default because it means attaching a Google account — use a burner,
     # never a primary; upstream warns the account can be terminated. Turn it on
-    # with YT_OAUTH_ENABLED=true, watch the Lavalink log for the device code,
-    # authorise it at google.com/device, then put the refresh token it prints
-    # into YT_OAUTH_REFRESH_TOKEN so restarts skip the flow.
+    # with YT_OAUTH_ENABLED=true, then run `pnpm run youtube:login` (VR) and
+    # `pnpm run youtube:login --tv` (TV): each prints a code to enter at
+    # google.com/device and saves the refresh token to .env.
     oauth:
       enabled: ${YT_OAUTH_ENABLED:false}
-      # Left unset rather than empty: an empty string is a value, and a blank
-      # token is not the same as "no token" to the plugin.
-      refreshToken: '${YT_OAUTH_REFRESH_TOKEN:}'
+      # TV and ANDROID_VR are separate sign-ins with separate tokens.
+      # skipInitialization: with no token, start normally instead of printing a
+      # device code on every boot; `pnpm run youtube:login` asks for one on demand.
+      #
+      # A token that is set but no longer valid stops Lavalink from starting
+      # ("Invalid status code for oauth2 token fetch: 400"). Blank it to recover:
+      # `pnpm run youtube:login --clear` for the VR one.
+      tv:
+        refreshToken: '${YT_OAUTH_REFRESH_TOKEN:}'
+        skipInitialization: true
+      vr:
+        refreshToken: '${YT_OAUTH_VR_REFRESH_TOKEN:}'
+        skipInitialization: true
 
   lavasrc:
     # Only reached when LavaSrc itself resolves something — an Apple Music link,
