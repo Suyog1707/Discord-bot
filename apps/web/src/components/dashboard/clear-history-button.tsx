@@ -21,13 +21,7 @@ import { Button } from '@/components/ui/button';
 function ConfirmSubmit({ count }: { readonly count: number }) {
   const { pending } = useFormStatus();
   return (
-    <Button
-      type="submit"
-      size="sm"
-      variant="destructive"
-      disabled={pending}
-      className="h-7 px-2 text-xs"
-    >
+    <Button type="submit" size="sm" variant="destructive" disabled={pending}>
       {pending ? 'Clearing…' : `Yes, delete all ${String(count)}`}
     </Button>
   );
@@ -67,8 +61,7 @@ export function ClearHistoryButton({
       <Button
         type="button"
         size="sm"
-        variant="outline"
-        className="text-destructive h-7 px-2 text-xs"
+        variant="destructive"
         onClick={() => {
           setArmed(true);
         }}
@@ -79,8 +72,8 @@ export function ClearHistoryButton({
   }
 
   return (
-    <div ref={wrapperRef} className="flex items-center gap-2">
-      <span className="text-muted-foreground text-xs">This cannot be undone.</span>
+    <div ref={wrapperRef} className="flex flex-wrap items-center gap-2">
+      <span className="text-muted-foreground text-sm">This cannot be undone.</span>
       <form
         action={action}
         onSubmit={() => {
@@ -93,7 +86,6 @@ export function ClearHistoryButton({
         type="button"
         size="sm"
         variant="ghost"
-        className="h-7 px-2 text-xs"
         onClick={() => {
           setArmed(false);
         }}

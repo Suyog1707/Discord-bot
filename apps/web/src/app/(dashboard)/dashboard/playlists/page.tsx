@@ -1,4 +1,4 @@
-import { FolderOpen, ListMusic } from 'lucide-react';
+import { Copy, Download, FolderOpen, ListMusic, Plus, RefreshCw, Search } from 'lucide-react';
 import type { Metadata } from 'next';
 import { AppLink } from '@/components/navigation/app-link';
 import { revalidatePath } from 'next/cache';
@@ -18,6 +18,9 @@ import {
   listImportable,
   syncSpotifyPlaylist,
 } from '@/lib/services/spotify';
+import { ConfirmDeleteButton, MoreMenu } from '@/components/dashboard/more-menu';
+import { Command, EmptyState, PageHeader } from '@/components/dashboard/page-header';
+import { PlaylistCover } from '@/components/dashboard/playlist-cover';
 import { PendingSubmitButton } from '@/components/dashboard/pending-submit-button';
 import { SpotifyActionForm } from '@/components/dashboard/spotify-action-form';
 import {
@@ -26,11 +29,10 @@ import {
   syncSuccessResult,
   type ActionResult,
 } from '@/lib/action-result';
-import { Badge } from '@/components/ui/badge';
-import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Button, buttonVariants } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { cn } from '@/lib/utils';
 
 export const metadata: Metadata = { title: 'Playlists' };
 export const dynamic = 'force-dynamic';
@@ -144,72 +146,192 @@ export default async function PlaylistsPage({
   }
 
   return (
-    <div className="flex flex-col gap-6">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight">Playlists</h1>
-        <p className="text-muted-foreground">
-          Save queues you love and play them back with <code className="font-mono">/play</code>.
-        </p>
-      </div>
+    <div className="flex flex-col gap-7">
+      <PageHeader
+        title="Playlists"
+        description={
+          <>
+            Save the songs you love and queue them in Discord with <Command>/playlist play</Command>
+            .
+          </>
+        }
+      />
 
-      <Card>
-        <CardHeader>
-          <CardTitle>New playlist</CardTitle>
-        </CardHeader>
-        <CardContent>
-          <form action={create} className="flex flex-wrap items-end gap-3">
-            <div className="grid min-w-48 flex-1 gap-2">
+      <details className="group">
+        <summary className={cn(buttonVariants(), 'list-none [&::-webkit-details-marker]:hidden')}>
+          <Plus aria-hidden className="transition-transform group-open:rotate-45" />
+          New playlist
+        </summary>
+        <div className="bg-card mt-4 grid gap-8 rounded-xl p-6 lg:grid-cols-[1.6fr_1fr]">
+          <form action={create} className="flex flex-col gap-4">
+            <h2 className="text-lg font-semibold tracking-tight">Create a playlist</h2>
+            <div className="grid gap-2">
               <Label htmlFor="name">Name</Label>
               <Input id="name" name="name" required maxLength={100} placeholder="Late night mix" />
             </div>
-            <div className="grid min-w-64 flex-[2] gap-2">
+            <div className="grid gap-2">
               <Label htmlFor="description">Description (optional)</Label>
               <Input id="description" name="description" maxLength={500} />
             </div>
-            <div className="grid min-w-40 flex-1 gap-2">
+            <div className="grid gap-2">
               <Label htmlFor="folder">Folder (optional)</Label>
               <Input id="folder" name="folder" maxLength={100} placeholder="e.g. Chill" />
             </div>
-            <Button type="submit">Create</Button>
+            <PendingSubmitButton pendingLabel="Creating…" className="self-start">
+              Create
+            </PendingSubmitButton>
           </form>
-          <form
-            action={importFromFile}
-            className="border-border mt-4 flex flex-wrap items-end gap-3 border-t pt-4"
-          >
-            <div className="grid min-w-64 flex-1 gap-2">
-              <Label htmlFor="file">Import a playlist (.json export)</Label>
+          <form action={importFromFile} className="flex flex-col gap-4">
+            <h2 className="text-lg font-semibold tracking-tight">Import a file</h2>
+            <div className="grid gap-2">
+              <Label htmlFor="file">Playlist export (.json)</Label>
               <Input id="file" name="file" type="file" accept="application/json,.json" required />
             </div>
-            <PendingSubmitButton variant="secondary" pendingLabel="Importing…">
+            <PendingSubmitButton
+              variant="secondary"
+              pendingLabel="Importing…"
+              className="self-start"
+            >
               Import
             </PendingSubmitButton>
           </form>
-        </CardContent>
-      </Card>
+        </div>
+      </details>
+
+      {allPlaylists.length > 0 && (
+        <form method="get" className="flex flex-wrap items-center gap-2">
+          <Input
+            type="search"
+            name="q"
+            defaultValue={params.q ?? ''}
+            placeholder="Search playlists"
+            className="sm:max-w-72"
+            aria-label="Search playlists"
+          />
+          <select
+            name="sort"
+            defaultValue={sort}
+            aria-label="Sort playlists"
+            className="border-input bg-popover h-11 flex-1 rounded-lg border px-3 text-sm sm:flex-none"
+          >
+            <option value="updated">Recently updated</option>
+            <option value="name">Name</option>
+            <option value="tracks">Track count</option>
+          </select>
+          <Button type="submit" variant="secondary" className="md:h-11">
+            Apply
+          </Button>
+        </form>
+      )}
+
+      {playlists.length === 0 ? (
+        query === '' ? (
+          <EmptyState icon={ListMusic} title="No playlists yet">
+            Create your first one with New playlist, or import one from Spotify.
+          </EmptyState>
+        ) : (
+          <EmptyState icon={Search} title="No playlists match">
+            Nothing matches your search. Try a different word.
+          </EmptyState>
+        )
+      ) : (
+        folders.map(([folder, group]) => (
+          <section key={folder ?? '(none)'} className="flex flex-col gap-4">
+            {folder !== null && (
+              <h2 className="flex items-center gap-2.5 text-lg font-semibold tracking-tight">
+                <FolderOpen aria-hidden className="text-muted-foreground size-5" /> {folder}
+              </h2>
+            )}
+            <ul className="grid grid-cols-2 gap-x-3 gap-y-6 sm:grid-cols-[repeat(auto-fill,minmax(12rem,1fr))] sm:gap-x-5">
+              {group.map((playlist) => (
+                <li key={playlist.id} className="flex min-w-0 flex-col gap-2.5">
+                  <AppLink
+                    href={`/dashboard/playlists/${playlist.id}`}
+                    aria-label={`Open ${playlist.name}`}
+                    className="transition-opacity hover:opacity-85"
+                  >
+                    <PlaylistCover tracks={playlist.tracks} />
+                  </AppLink>
+                  <div className="flex items-start gap-1">
+                    <div className="min-w-0 flex-1">
+                      <h3 className="truncate font-semibold">
+                        <AppLink
+                          href={`/dashboard/playlists/${playlist.id}`}
+                          className="underline-offset-4 hover:underline"
+                        >
+                          {playlist.name}
+                        </AppLink>
+                      </h3>
+                      <p className="text-muted-foreground truncate text-sm">
+                        {String(playlist.trackCount)} track{playlist.trackCount === 1 ? '' : 's'},{' '}
+                        {playlist.visibility.toLowerCase()}
+                      </p>
+                    </div>
+                    <MoreMenu label={`More actions for ${playlist.name}`}>
+                      <Button asChild size="sm" variant="ghost">
+                        <a href={`/api/playlist/${playlist.id}/export`} download>
+                          <Download aria-hidden /> Export
+                        </a>
+                      </Button>
+                      <form action={duplicate}>
+                        <input type="hidden" name="playlistId" value={playlist.id} />
+                        <PendingSubmitButton size="sm" variant="ghost" pendingLabel="Duplicating…">
+                          <Copy aria-hidden /> Duplicate
+                        </PendingSubmitButton>
+                      </form>
+                      {playlist.spotifyId !== null && (
+                        <SpotifyActionForm
+                          action={syncSpotify}
+                          fieldName="playlistId"
+                          fieldValue={playlist.id}
+                          variant="ghost"
+                          label={
+                            <>
+                              <RefreshCw aria-hidden /> Sync
+                            </>
+                          }
+                          pendingLabel="Syncing…"
+                          title="Re-sync from Spotify"
+                        />
+                      )}
+                      <form action={remove}>
+                        <input type="hidden" name="playlistId" value={playlist.id} />
+                        <ConfirmDeleteButton />
+                      </form>
+                    </MoreMenu>
+                  </div>
+                  {playlist.description !== null && (
+                    <p className="text-muted-foreground line-clamp-2 text-sm">
+                      {playlist.description}
+                    </p>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </section>
+        ))
+      )}
 
       {importable !== null && (
-        <Card>
-          <CardHeader>
-            <CardTitle>Import from Spotify</CardTitle>
-            <CardDescription>
-              Linked as {spotify.displayName ?? 'your Spotify account'} — imports land in the
-              “Spotify” folder and can be re-synced any time.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="flex flex-col gap-1">
+        <section className="flex flex-col gap-4">
+          <div>
+            <h2 className="text-lg font-semibold tracking-tight">Import from Spotify</h2>
+            <p className="text-muted-foreground mt-1 max-w-[66ch]">
+              Linked as {spotify.displayName ?? 'your Spotify account'}. Imports land in the Spotify
+              folder and can be re-synced any time.
+            </p>
+          </div>
+          <ul className="grid grid-cols-1 gap-x-10 gap-y-3 lg:grid-cols-2">
             {importable.slice(0, 30).map((item) => (
-              <div
-                key={item.spotifyId}
-                className="hover:bg-accent/50 flex items-center gap-3 rounded-md px-2 py-1.5 text-sm"
-              >
+              <li key={item.spotifyId} className="flex items-center gap-4">
                 <span className="min-w-0 flex-1">
                   <span className="block truncate font-medium">{item.name}</span>
-                  <span className="text-muted-foreground block truncate text-xs">
+                  <span className="text-muted-foreground block truncate text-sm">
                     {item.owner ?? 'Library'}
-                    {item.trackCount > 0 ? ` · ${String(item.trackCount)} tracks` : ''}
+                    {item.trackCount > 0 ? `, ${String(item.trackCount)} tracks` : ''}
                   </span>
                   {item.importBlocked && (
-                    <span className="text-muted-foreground block text-xs">
+                    <span className="text-muted-foreground block text-sm">
                       Spotify only allows importing playlists you own or collaborate on
                     </span>
                   )}
@@ -221,105 +343,10 @@ export default async function PlaylistsPage({
                   label={item.importedPlaylistId === null ? 'Import' : 'Re-sync'}
                   pendingLabel={item.importedPlaylistId === null ? 'Importing…' : 'Syncing…'}
                 />
-              </div>
+              </li>
             ))}
-          </CardContent>
-        </Card>
-      )}
-
-      <form method="get" className="flex flex-wrap items-center gap-2">
-        <Input
-          type="search"
-          name="q"
-          defaultValue={params.q ?? ''}
-          placeholder="Search playlists…"
-          className="h-9 max-w-64"
-          aria-label="Search playlists"
-        />
-        <select
-          name="sort"
-          defaultValue={sort}
-          aria-label="Sort playlists"
-          className="border-input bg-background h-9 rounded-md border px-2 text-sm"
-        >
-          <option value="updated">Recently updated</option>
-          <option value="name">Name</option>
-          <option value="tracks">Track count</option>
-        </select>
-        <Button type="submit" size="sm" variant="secondary">
-          Apply
-        </Button>
-      </form>
-
-      {playlists.length === 0 ? (
-        <Card>
-          <CardContent className="text-muted-foreground flex flex-col items-center gap-2 py-10 text-sm">
-            <ListMusic aria-hidden className="size-8" />
-            No playlists yet — create your first one above.
-          </CardContent>
-        </Card>
-      ) : (
-        folders.map(([folder, group]) => (
-          <section key={folder ?? '(none)'} className="flex flex-col gap-3">
-            {folder !== null && (
-              <h2 className="text-muted-foreground flex items-center gap-2 text-sm font-semibold">
-                <FolderOpen aria-hidden className="size-4" /> {folder}
-              </h2>
-            )}
-            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-              {group.map((playlist) => (
-                <Card key={playlist.id} className="gap-3">
-                  <CardHeader>
-                    <CardTitle className="truncate">{playlist.name}</CardTitle>
-                    {playlist.description !== null && (
-                      <CardDescription className="line-clamp-2">
-                        {playlist.description}
-                      </CardDescription>
-                    )}
-                    <div className="flex gap-1.5 pt-1">
-                      <Badge variant="secondary">
-                        {String(playlist.trackCount)} track{playlist.trackCount === 1 ? '' : 's'}
-                      </Badge>
-                      <Badge variant="outline">{playlist.visibility.toLowerCase()}</Badge>
-                    </div>
-                  </CardHeader>
-                  <CardContent className="flex flex-wrap gap-2">
-                    <Button asChild size="sm" className="flex-1">
-                      <AppLink href={`/dashboard/playlists/${playlist.id}`}>Open</AppLink>
-                    </Button>
-                    <Button asChild size="sm" variant="outline">
-                      <a href={`/api/playlist/${playlist.id}/export`} download>
-                        Export
-                      </a>
-                    </Button>
-                    <form action={duplicate}>
-                      <input type="hidden" name="playlistId" value={playlist.id} />
-                      <Button type="submit" size="sm" variant="outline">
-                        Duplicate
-                      </Button>
-                    </form>
-                    {playlist.spotifyId !== null && (
-                      <SpotifyActionForm
-                        action={syncSpotify}
-                        fieldName="playlistId"
-                        fieldValue={playlist.id}
-                        label="Sync"
-                        pendingLabel="Syncing…"
-                        title="Re-sync from Spotify"
-                      />
-                    )}
-                    <form action={remove}>
-                      <input type="hidden" name="playlistId" value={playlist.id} />
-                      <Button type="submit" size="sm" variant="destructive">
-                        Delete
-                      </Button>
-                    </form>
-                  </CardContent>
-                </Card>
-              ))}
-            </div>
-          </section>
-        ))
+          </ul>
+        </section>
       )}
     </div>
   );

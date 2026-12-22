@@ -1,13 +1,16 @@
 import { isAppError } from '@discord-music/shared';
+import { BarChart3 } from 'lucide-react';
 import type { Metadata } from 'next';
 import { AppLink } from '@/components/navigation/app-link';
 
 import { requireUserOrRedirect, withDiscordLink } from '@/lib/auth/session';
 import { getGuildAnalytics } from '@/lib/services/analytics';
 import { listServers } from '@/lib/services/guilds';
+import { Cover } from '@/components/cover';
+import { EmptyState, PageHeader } from '@/components/dashboard/page-header';
+import { TrackRow } from '@/components/dashboard/track-row';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 
 export const metadata: Metadata = { title: 'Analytics' };
 export const dynamic = 'force-dynamic';
@@ -35,114 +38,116 @@ export default async function AnalyticsPage({
     }
   }
 
+  const mostPlays = analytics?.topTracks[0]?.plays ?? 1;
+
   return (
-    <div className="flex flex-col gap-6">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight">Analytics</h1>
-        <p className="text-muted-foreground">Listening activity over the last 30 days.</p>
-      </div>
+    <div className="flex flex-col gap-8">
+      <PageHeader title="Analytics" description="Listening activity over the last 30 days." />
 
       {servers.length === 0 ? (
-        <Card>
-          <CardContent className="text-muted-foreground py-10 text-center text-sm">
-            Analytics appear once the bot is active in a server you manage.
-          </CardContent>
-        </Card>
+        <EmptyState icon={BarChart3} title="No activity to show">
+          Analytics appear once the bot is active in a server you manage.
+        </EmptyState>
       ) : (
         <>
-          <div className="flex flex-wrap gap-2">
-            {servers.map((server) => (
-              <Button
-                key={server.discordId}
-                size="sm"
-                variant={server.discordId === selected?.discordId ? 'default' : 'outline'}
-                asChild
-              >
-                <AppLink href={`/dashboard/analytics?guild=${server.discordId}`}>
-                  {server.name}
-                </AppLink>
-              </Button>
-            ))}
-          </div>
+          <nav aria-label="Server" className="flex flex-wrap gap-2">
+            {servers.map((server) => {
+              const active = server.discordId === selected?.discordId;
+              return (
+                <Button
+                  key={server.discordId}
+                  size="sm"
+                  variant={active ? 'default' : 'secondary'}
+                  className="max-w-full"
+                  asChild
+                >
+                  <AppLink
+                    href={`/dashboard/analytics?guild=${server.discordId}`}
+                    aria-current={active ? 'page' : undefined}
+                  >
+                    <span className="truncate">{server.name}</span>
+                  </AppLink>
+                </Button>
+              );
+            })}
+          </nav>
 
           {analytics !== null && (
             <>
-              <div className="grid gap-4 sm:grid-cols-3">
-                <Card>
-                  <CardHeader>
-                    <CardDescription>Total plays</CardDescription>
-                    <CardTitle className="text-3xl">{String(analytics.totalPlays)}</CardTitle>
-                  </CardHeader>
-                </Card>
-                <Card>
-                  <CardHeader>
-                    <CardDescription>Top tracks charted</CardDescription>
-                    <CardTitle className="text-3xl">{String(analytics.uniqueTracks)}</CardTitle>
-                  </CardHeader>
-                </Card>
-                <Card>
-                  <CardHeader>
-                    <CardDescription>Skip rate</CardDescription>
-                    <CardTitle className="text-3xl">
-                      {(analytics.skipRate * 100).toFixed(0)}%
-                    </CardTitle>
-                  </CardHeader>
-                </Card>
-              </div>
+              <dl className="flex flex-wrap gap-x-14 gap-y-5">
+                {[
+                  ['total plays', String(analytics.totalPlays)],
+                  ['top tracks charted', String(analytics.uniqueTracks)],
+                  ['skip rate', `${(analytics.skipRate * 100).toFixed(0)}%`],
+                ].map(([label, value]) => (
+                  <div key={label} className="flex flex-col-reverse">
+                    <dt className="text-muted-foreground">{label}</dt>
+                    <dd className="text-4xl font-semibold tabular-nums tracking-tight">{value}</dd>
+                  </div>
+                ))}
+              </dl>
 
-              <div className="grid gap-6 lg:grid-cols-2">
-                <Card>
-                  <CardHeader>
-                    <CardTitle>Top tracks</CardTitle>
-                  </CardHeader>
-                  <CardContent>
-                    {analytics.topTracks.length === 0 ? (
-                      <p className="text-muted-foreground text-sm">No plays recorded yet.</p>
-                    ) : (
-                      <ol className="flex flex-col gap-2">
-                        {analytics.topTracks.map((track, index) => (
-                          <li key={track.identifier} className="flex items-center gap-3 text-sm">
-                            <span className="text-muted-foreground w-5 text-right font-mono text-xs">
-                              {String(index + 1)}
+              <div className="grid grid-cols-1 gap-10 lg:grid-cols-2">
+                <section className="flex min-w-0 flex-col gap-4">
+                  <h2 className="text-lg font-semibold tracking-tight">Top tracks</h2>
+                  {analytics.topTracks.length === 0 ? (
+                    <p className="text-muted-foreground">No plays recorded yet.</p>
+                  ) : (
+                    <ol className="flex flex-col gap-3">
+                      {analytics.topTracks.map((track) => (
+                        <li key={track.identifier} className="flex items-center gap-3">
+                          <Cover url={track.artworkUrl} />
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate font-medium">{track.title}</span>
+                            <span className="text-muted-foreground block truncate text-sm">
+                              {track.author}
                             </span>
-                            <span className="min-w-0 flex-1">
-                              <span className="block truncate font-medium">{track.title}</span>
-                              <span className="text-muted-foreground block truncate text-xs">
-                                {track.author}
-                              </span>
-                            </span>
-                            <Badge variant="secondary">{String(track.plays)} plays</Badge>
-                          </li>
-                        ))}
-                      </ol>
-                    )}
-                  </CardContent>
-                </Card>
+                            <span
+                              aria-hidden
+                              className="bg-song mt-1.5 block h-1 rounded-full"
+                              style={{ width: `${String((track.plays / mostPlays) * 100)}%` }}
+                            />
+                          </span>
+                          <span className="text-muted-foreground w-20 shrink-0 text-right text-sm tabular-nums">
+                            {String(track.plays)} play{track.plays === 1 ? '' : 's'}
+                          </span>
+                        </li>
+                      ))}
+                    </ol>
+                  )}
+                </section>
 
-                <Card>
-                  <CardHeader>
-                    <CardTitle>Recent plays</CardTitle>
-                  </CardHeader>
-                  <CardContent>
-                    {analytics.recentPlays.length === 0 ? (
-                      <p className="text-muted-foreground text-sm">Nothing played recently.</p>
-                    ) : (
-                      <ul className="flex max-h-96 flex-col gap-2 overflow-y-auto pr-1">
-                        {analytics.recentPlays.map((play) => (
-                          <li key={play.id} className="flex items-center gap-3 text-sm">
-                            <span className="min-w-0 flex-1">
-                              <span className="block truncate font-medium">{play.title}</span>
-                              <span className="text-muted-foreground block truncate text-xs">
-                                {play.author} · {play.playedAt.toLocaleString()}
+                <section className="flex min-w-0 flex-col gap-4">
+                  <h2 className="text-lg font-semibold tracking-tight">Recent plays</h2>
+                  {analytics.recentPlays.length === 0 ? (
+                    <p className="text-muted-foreground">Nothing played recently.</p>
+                  ) : (
+                    <ul className="-mx-2">
+                      {analytics.recentPlays.map((play) => (
+                        <TrackRow
+                          key={play.id}
+                          title={play.title}
+                          author={play.author}
+                          uri={play.uri}
+                          cover={play.artworkUrl}
+                          meta={
+                            <>
+                              {play.skipped && <Badge variant="outline">Skipped</Badge>}
+                              <span>
+                                {play.playedAt.toLocaleString(undefined, {
+                                  day: 'numeric',
+                                  month: 'short',
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}
                               </span>
-                            </span>
-                            {play.skipped && <Badge variant="warning">skipped</Badge>}
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </CardContent>
-                </Card>
+                            </>
+                          }
+                        />
+                      ))}
+                    </ul>
+                  )}
+                </section>
               </div>
             </>
           )}

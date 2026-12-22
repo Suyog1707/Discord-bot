@@ -50,25 +50,47 @@ export function CardGridSkeleton({
   );
 }
 
-/** Stacked rows inside a single card — favorites, sessions, queue. */
+/** Stacked song rows: favorites, history, queue. */
 export function ListSkeleton({ rows = 6 }: { rows?: number }) {
   return (
-    <Card>
-      <CardHeader>
-        <Skeleton className="h-5 w-40" />
-      </CardHeader>
-      <CardContent className="flex flex-col gap-3">
-        {Array.from({ length: rows }, (_, index) => (
-          <div key={index} className="flex items-center gap-3">
-            <Skeleton className="size-10 shrink-0 rounded-md" />
-            <div className="flex min-w-0 flex-1 flex-col gap-2">
-              <Skeleton className="h-4 w-1/2" />
-              <Skeleton className="h-3 w-1/3" />
-            </div>
-            <Skeleton className="h-8 w-20 shrink-0" />
+    <div className="flex flex-col gap-3">
+      <Skeleton className="h-5 w-40" />
+      {Array.from({ length: rows }, (_, index) => (
+        <div key={index} className="flex items-center gap-3 py-1.5">
+          <Skeleton className="size-12 shrink-0" />
+          <div className="flex min-w-0 flex-1 flex-col gap-2">
+            <Skeleton className="h-4 w-1/2" />
+            <Skeleton className="h-3 w-1/3" />
           </div>
-        ))}
-      </CardContent>
-    </Card>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** Cover grid: playlists. */
+export function CoverGridSkeleton({ count = 6 }: { count?: number }) {
+  return (
+    <div className="grid grid-cols-2 gap-x-3 gap-y-6 sm:grid-cols-[repeat(auto-fill,minmax(12rem,1fr))] sm:gap-x-5">
+      {Array.from({ length: count }, (_, index) => (
+        <div key={index} className="flex flex-col gap-2.5">
+          <Skeleton className="aspect-square w-full" />
+          <Skeleton className="h-4 w-2/3" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** Big cover with a title beside it: the player and a playlist. */
+export function HeroSkeleton() {
+  return (
+    <div className="grid grid-cols-[6.5rem_minmax(0,1fr)] items-end gap-5 md:grid-cols-[13rem_minmax(0,1fr)] md:gap-8">
+      <Skeleton className="aspect-square w-full" />
+      <div className="flex flex-col gap-3">
+        <Skeleton className="h-9 w-2/3" />
+        <Skeleton className="h-4 w-1/3" />
+      </div>
+    </div>
   );
 }

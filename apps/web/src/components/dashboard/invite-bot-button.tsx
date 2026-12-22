@@ -142,7 +142,7 @@ export function InviteBotButton({
   }, [waiting, attempt, guildId, clientId, router]);
 
   return (
-    <Button asChild variant="outline" className="w-full">
+    <Button asChild>
       <a
         href={inviteUrl}
         target="_blank"

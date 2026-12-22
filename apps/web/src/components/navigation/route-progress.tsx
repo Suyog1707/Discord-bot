@@ -113,8 +113,8 @@ export function RouteProgress() {
       <div
         className={
           active
-            ? 'bg-primary animate-route-progress h-full shadow-[0_0_8px_var(--primary)]'
-            : 'bg-primary h-full w-full shadow-[0_0_8px_var(--primary)] transition-opacity duration-200 ease-out [opacity:0]'
+            ? 'bg-song animate-route-progress h-full'
+            : 'bg-song h-full w-full transition-opacity duration-200 ease-out [opacity:0]'
         }
       />
     </div>

@@ -25,6 +25,7 @@ import { Prisma } from '@discord-music/database';
 import { NotFoundError } from '@discord-music/shared';
 
 import { getDb } from '@/lib/db';
+import { coversByUri } from '@/lib/services/covers';
 
 export interface HistoryEntry {
   readonly id: string;
@@ -33,6 +34,7 @@ export interface HistoryEntry {
   readonly durationMs: number;
   readonly playedMs: number;
   readonly uri: string | null;
+  readonly artworkUrl: string | null;
   readonly source: string;
   readonly playedAt: Date;
   /** Fraction of the track that played, 0–1. Always >= 0.5 for a listed row. */
@@ -93,6 +95,8 @@ export async function listHistory(
     LIMIT ${take}
   `);
 
+  const covers = await coversByUri(rows.map((row) => row.uri));
+
   return rows.map((row) => ({
     id: row.id,
     title: row.title,
@@ -100,6 +104,7 @@ export async function listHistory(
     durationMs: row.durationMs,
     playedMs: row.playedMs,
     uri: row.uri,
+    artworkUrl: covers(row.uri),
     source: row.source.toLowerCase(),
     playedAt: row.playedAt,
     // Capped at 1: `playedMs` is wall-clock since the track started, so a

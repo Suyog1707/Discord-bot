@@ -16,10 +16,15 @@ import {
   revokeOtherSessions,
   revokeSession,
 } from '@/lib/services/account';
+import { SignOutButton } from '@/components/auth/sign-out-button';
+import { PageHeader } from '@/components/dashboard/page-header';
+import { PendingSubmitButton } from '@/components/dashboard/pending-submit-button';
+import { SwitchField } from '@/components/dashboard/switch-field';
+import { ThemePicker } from '@/components/theme/theme-toggle';
+import { describeDevice } from '@/lib/device';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { Label } from '@/components/ui/label';
 
 export const metadata: Metadata = { title: 'Settings' };
 export const dynamic = 'force-dynamic';
@@ -77,36 +82,50 @@ export default async function AccountSettingsPage({
   }
 
   return (
-    <div className="flex flex-col gap-6">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight">Account settings</h1>
-        <p className="text-muted-foreground">Your profile and active sessions.</p>
-      </div>
+    <div className="flex flex-col gap-7">
+      <PageHeader
+        title="Account settings"
+        description="Your profile, theme, Spotify link and active sessions."
+      >
+        {/* The sidebar has it on wide screens. */}
+        <div className="md:hidden">
+          <SignOutButton />
+        </div>
+      </PageHeader>
 
-      <Card>
-        <CardHeader>
-          <CardTitle>Profile</CardTitle>
-          <CardDescription>Synced from Discord at each sign-in.</CardDescription>
-        </CardHeader>
-        <CardContent className="grid gap-3 text-sm sm:grid-cols-2">
-          <div>
-            <p className="text-muted-foreground text-xs">Username</p>
-            <p className="font-medium">{profile.globalName ?? profile.username}</p>
-          </div>
-          <div>
-            <p className="text-muted-foreground text-xs">Email</p>
-            <p className="font-medium">{profile.email ?? '—'}</p>
-          </div>
-          <div>
-            <p className="text-muted-foreground text-xs">Discord ID</p>
-            <p className="font-mono text-xs">{profile.discordId}</p>
-          </div>
-          <div>
-            <p className="text-muted-foreground text-xs">Member since</p>
-            <p className="font-medium">{profile.createdAt.toLocaleDateString()}</p>
-          </div>
-        </CardContent>
-      </Card>
+      <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-2">
+        <Card>
+          <CardHeader>
+            <CardTitle>Profile</CardTitle>
+            <CardDescription>Synced from Discord at each sign-in.</CardDescription>
+          </CardHeader>
+          <CardContent>
+            <dl className="grid gap-4 sm:grid-cols-2">
+              {[
+                ['Username', profile.globalName ?? profile.username],
+                ['Email', profile.email ?? 'Not shared'],
+                ['Discord ID', profile.discordId],
+                ['Member since', profile.createdAt.toLocaleDateString()],
+              ].map(([label, value]) => (
+                <div key={label} className="min-w-0">
+                  <dt className="text-muted-foreground text-sm">{label}</dt>
+                  <dd className="break-words font-medium">{value}</dd>
+                </div>
+              ))}
+            </dl>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>Theme</CardTitle>
+            <CardDescription>Remembered on this device.</CardDescription>
+          </CardHeader>
+          <CardContent>
+            <ThemePicker />
+          </CardContent>
+        </Card>
+      </div>
 
       <Card>
         <CardHeader>
@@ -115,61 +134,54 @@ export default async function AccountSettingsPage({
             Link your Spotify account to import playlists, albums and Liked Songs.
           </CardDescription>
         </CardHeader>
-        <CardContent className="flex flex-col gap-3">
-          {spotifyOutcome === 'linked' && (
-            <p className="text-success text-sm">Spotify account linked.</p>
-          )}
+        <CardContent className="flex flex-col items-start gap-5">
+          {spotifyOutcome === 'linked' && <p role="status">Spotify account linked.</p>}
           {(spotifyOutcome === 'denied' ||
             spotifyOutcome === 'invalid' ||
             spotifyOutcome === 'failed') && (
-            <p role="alert" className="text-destructive text-sm">
-              Spotify linking did not complete — try again.
+            <p role="alert" className="text-destructive">
+              Spotify linking did not complete. Please try again.
             </p>
           )}
           {!spotifyConfigured ? (
-            <p className="text-muted-foreground text-sm">
+            <p className="text-muted-foreground">
               Spotify integration is not configured on this deployment (SPOTIFY_CLIENT_ID /
               SPOTIFY_CLIENT_SECRET).
             </p>
           ) : spotify.linked ? (
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="flex-1 text-sm">
-                <p className="font-medium">{spotify.displayName ?? spotify.spotifyId}</p>
-                <p className="text-muted-foreground text-xs">
-                  {spotify.country !== null ? `${spotify.country} · ` : ''}
-                  scopes: {spotify.scopes.join(', ')}
-                </p>
+            <>
+              <div className="flex w-full flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="font-medium">{spotify.displayName ?? spotify.spotifyId}</p>
+                  <p className="text-muted-foreground break-words text-sm">
+                    {spotify.country !== null ? `${spotify.country}, ` : ''}
+                    scopes: {spotify.scopes.join(', ')}
+                  </p>
+                </div>
+                <form action={unlinkSpotify}>
+                  <PendingSubmitButton
+                    variant="destructive"
+                    size="sm"
+                    pendingLabel="Disconnecting…"
+                  >
+                    Disconnect
+                  </PendingSubmitButton>
+                </form>
               </div>
-              <form action={unlinkSpotify}>
-                <Button type="submit" variant="destructive" size="sm">
-                  Disconnect
-                </Button>
-              </form>
-
-              <form action={toggleAutoplayOptIn} className="w-full">
-                <Label className="flex cursor-pointer items-start gap-2">
-                  <input
-                    type="checkbox"
-                    name="optIn"
-                    defaultChecked={spotify.autoplayOptIn}
-                    className="mt-1 size-4"
-                  />
-                  <span className="text-sm">
-                    Use my Spotify for autoplay
-                    <span className="text-muted-foreground block text-xs">
-                      Lets the bot treat your playlists and Liked Songs as music you already like,
-                      and pick new songs in the same taste — but only in voice channels you are
-                      actually sitting in. Turn this off to keep Spotify linked for playback alone.
-                    </span>
-                  </span>
-                </Label>
-                <Button type="submit" size="sm" variant="outline" className="mt-2">
+              <form action={toggleAutoplayOptIn} className="flex flex-col items-start gap-4">
+                <SwitchField
+                  name="optIn"
+                  label="Use my Spotify for autoplay"
+                  help="Lets the bot treat your playlists and Liked Songs as music you already like, and pick new songs in the same taste, but only in voice channels you are actually sitting in. Turn this off to keep Spotify linked for playback alone."
+                  defaultChecked={spotify.autoplayOptIn}
+                />
+                <PendingSubmitButton size="sm" variant="secondary" pendingLabel="Saving…">
                   Save preference
-                </Button>
+                </PendingSubmitButton>
               </form>
-            </div>
+            </>
           ) : (
-            <Button asChild size="sm" className="self-start">
+            <Button asChild>
               <a href="/api/spotify/authorize">Connect Spotify</a>
             </Button>
           )}
@@ -183,19 +195,19 @@ export default async function AccountSettingsPage({
             Signed-in devices. Revoke anything you do not recognise.
           </CardDescription>
         </CardHeader>
-        <CardContent className="flex flex-col gap-3">
-          <ul className="flex flex-col gap-2">
+        <CardContent className="flex flex-col items-start gap-5">
+          <ul className="flex w-full flex-col gap-4">
             {sessions.map((session) => (
-              <li
-                key={session.id}
-                className="border-border flex items-center gap-3 rounded-md border px-3 py-2 text-sm"
-              >
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate font-medium">
-                    {session.userAgent ?? 'Unknown device'}
+              <li key={session.id} className="flex items-center justify-between gap-3">
+                <span className="min-w-0">
+                  <span
+                    className="block truncate font-medium"
+                    title={session.userAgent ?? undefined}
+                  >
+                    {describeDevice(session.userAgent)}
                   </span>
-                  <span className="text-muted-foreground block text-xs">
-                    {session.ipAddress ?? 'Unknown IP'} · signed in{' '}
+                  <span className="text-muted-foreground block text-sm">
+                    {session.ipAddress ?? 'Unknown IP'}, signed in{' '}
                     {session.createdAt.toLocaleString()}
                   </span>
                 </span>
@@ -204,9 +216,9 @@ export default async function AccountSettingsPage({
                 ) : (
                   <form action={revokeOne}>
                     <input type="hidden" name="sessionId" value={session.id} />
-                    <Button type="submit" size="sm" variant="outline">
+                    <PendingSubmitButton size="sm" variant="outline" pendingLabel="Revoking…">
                       Revoke
-                    </Button>
+                    </PendingSubmitButton>
                   </form>
                 )}
               </li>
@@ -215,9 +227,9 @@ export default async function AccountSettingsPage({
 
           {sessions.some((session) => !session.current) && (
             <form action={revokeOthers}>
-              <Button type="submit" variant="destructive" size="sm">
+              <PendingSubmitButton variant="destructive" size="sm" pendingLabel="Signing out…">
                 Sign out all other devices
-              </Button>
+              </PendingSubmitButton>
             </form>
           )}
         </CardContent>

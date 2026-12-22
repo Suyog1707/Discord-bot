@@ -127,7 +127,7 @@ export async function getValidAccessToken(userId: string): Promise<string> {
   if (accessToken === null || refreshToken === null) {
     // Encryption key rotated since linking — stored tokens are unreadable.
     await db.spotifyAccount.delete({ where: { id: account.id } }).catch(() => undefined);
-    throw new UpstreamError('Your Spotify link expired — please connect it again.');
+    throw new UpstreamError('Your Spotify link expired. Please connect it again.');
   }
 
   if (account.expiresAt.getTime() - Date.now() > EXPIRY_SKEW_MS) {

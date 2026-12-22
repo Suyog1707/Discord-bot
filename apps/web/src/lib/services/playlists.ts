@@ -81,6 +81,12 @@ export async function listPlaylists(userId: string) {
       trackCount: true,
       playCount: true,
       updatedAt: true,
+      // The first covers make the playlist's picture.
+      tracks: {
+        orderBy: { position: 'asc' },
+        take: 4,
+        select: { artworkUrl: true, uri: true },
+      },
     },
   });
 }
@@ -209,7 +215,7 @@ export async function addTrackToPlaylist(userId: string, playlistId: string, inp
     // A racer can still win the position between our read and write; surface
     // it as a retryable conflict instead of an opaque 500.
     if (isUniqueConstraintError(error)) {
-      throw new ConflictError('The playlist changed while adding — try again.');
+      throw new ConflictError('The playlist changed while adding. Try again.');
     }
     throw error;
   }
@@ -339,7 +345,7 @@ export async function importPlaylist(userId: string, input: unknown) {
     });
   } catch (error) {
     if (isUniqueConstraintError(error)) {
-      throw new ConflictError('A playlist with that name appeared just now — try again.');
+      throw new ConflictError('A playlist with that name appeared just now. Try again.');
     }
     throw error;
   }

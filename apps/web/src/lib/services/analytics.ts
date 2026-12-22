@@ -6,12 +6,14 @@ import 'server-only';
  */
 import { requireManagedGuild } from '@/lib/authz';
 import { getDb } from '@/lib/db';
+import { coversByUri } from '@/lib/services/covers';
 
 export interface TopTrack {
   readonly identifier: string;
   readonly title: string;
   readonly author: string;
   readonly plays: number;
+  readonly artworkUrl: string | null;
 }
 
 export interface RecentPlay {
@@ -19,6 +21,7 @@ export interface RecentPlay {
   readonly title: string;
   readonly author: string;
   readonly uri: string | null;
+  readonly artworkUrl: string | null;
   readonly source: string;
   readonly skipped: boolean;
   readonly playedAt: Date;
@@ -69,6 +72,15 @@ export async function getGuildAnalytics(
     }),
   ]);
 
+  // Grouping drops the link, which is what a cover is found by.
+  const links = await db.songHistory.findMany({
+    where: { ...where, identifier: { in: grouped.map((row) => row.identifier) } },
+    distinct: ['identifier'],
+    select: { identifier: true, uri: true },
+  });
+  const uriOf = new Map(links.map((row) => [row.identifier, row.uri]));
+  const covers = await coversByUri([...uriOf.values(), ...recent.map((row) => row.uri)]);
+
   return {
     totalPlays,
     uniqueTracks: grouped.length,
@@ -78,7 +90,12 @@ export async function getGuildAnalytics(
       title: row.title,
       author: row.author,
       plays: row._count.identifier,
+      artworkUrl: covers(uriOf.get(row.identifier) ?? null),
     })),
-    recentPlays: recent.map((row) => ({ ...row, source: row.source.toLowerCase() })),
+    recentPlays: recent.map((row) => ({
+      ...row,
+      source: row.source.toLowerCase(),
+      artworkUrl: covers(row.uri),
+    })),
   };
 }

@@ -20,10 +20,11 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import type { ApiResponse } from '@discord-music/shared';
 
+import { EmptyState } from '@/components/dashboard/page-header';
 import { ListSkeleton } from '@/components/dashboard/skeletons';
+import { TrackRow } from '@/components/dashboard/track-row';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 
 /** One rejected song as the API serialises it — `createdAt` crosses as ISO text. */
 export interface DislikeRow {
@@ -144,8 +145,7 @@ function RemoveSelectedButton({
       <Button
         type="button"
         size="sm"
-        variant="outline"
-        className="text-destructive h-7 px-2 text-xs"
+        variant="destructive"
         onClick={() => {
           setArmed(true);
         }}
@@ -156,16 +156,9 @@ function RemoveSelectedButton({
   }
 
   return (
-    <div ref={wrapperRef} className="flex items-center gap-2">
-      <span className="text-muted-foreground text-xs">This cannot be undone.</span>
-      <Button
-        type="button"
-        size="sm"
-        variant="destructive"
-        disabled={pending}
-        className="h-7 px-2 text-xs"
-        onClick={onConfirm}
-      >
+    <div ref={wrapperRef} className="flex flex-wrap items-center gap-2">
+      <span className="text-muted-foreground text-sm">This cannot be undone.</span>
+      <Button type="button" size="sm" variant="destructive" disabled={pending} onClick={onConfirm}>
         {pending ? 'Removing…' : `Yes, remove ${String(count)}`}
       </Button>
       <Button
@@ -173,7 +166,6 @@ function RemoveSelectedButton({
         size="sm"
         variant="ghost"
         disabled={pending}
-        className="h-7 px-2 text-xs"
         onClick={() => {
           setArmed(false);
         }}
@@ -340,50 +332,32 @@ export function DislikesManager() {
 
   const busy = bulkPending || loadingMore || removingKey !== null;
 
+  const alert = error !== null && (
+    <p role="alert" className="text-destructive text-sm">
+      {error}
+    </p>
+  );
+
   if (rows.length === 0) {
     return (
-      <div className="flex flex-col gap-2">
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2">
-              <ThumbsDown aria-hidden className="size-5" /> Nothing rejected yet
-            </CardTitle>
-            <CardDescription>
-              Songs you mark 👎 in Discord or here never come back through autoplay. Skips are not
-              dislikes.
-            </CardDescription>
-          </CardHeader>
-        </Card>
-        {error !== null && (
-          <p role="alert" className="text-destructive text-sm">
-            {error}
-          </p>
-        )}
+      <div className="flex flex-col gap-3">
+        <EmptyState icon={ThumbsDown} title="Nothing rejected yet">
+          Songs you mark as not liked, in Discord or here, never come back through autoplay.
+        </EmptyState>
+        {alert}
       </div>
     );
   }
 
   return (
-    <Card>
-      <CardHeader className="flex flex-row items-center justify-between gap-4 space-y-0">
-        <div className="flex min-w-0 flex-col gap-1">
-          <CardDescription>
-            {total === null
-              ? `${String(rows.length)} rejected track${rows.length === 1 ? '' : 's'}`
-              : `${String(rows.length)} of ${String(total)} rejected track${total === 1 ? '' : 's'}`}
-          </CardDescription>
-          {total !== null && total >= CAP_WARNING_AT && (
-            <p className="text-muted-foreground text-xs">
-              The list is capped at {String(CAP)} — remove some to make room for new ones.
-            </p>
-          )}
-        </div>
-        <div className="flex shrink-0 items-center gap-2">
-          <label className="text-muted-foreground flex items-center gap-1.5 text-xs">
+    <section className="flex flex-col gap-3">
+      <div className="flex min-h-11 flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-1">
+          <label className="flex min-h-11 cursor-pointer items-center gap-3 pl-1 font-medium">
             <input
               ref={selectAllRef}
               type="checkbox"
-              className="accent-primary size-4"
+              className="accent-song size-5"
               checked={allSelected}
               disabled={busy}
               onChange={toggleAll}
@@ -391,73 +365,81 @@ export function DislikesManager() {
             />
             Select all
           </label>
-          <RemoveSelectedButton
-            count={selected.size}
-            pending={bulkPending}
-            onConfirm={removeSelected}
-          />
+          <p className="text-muted-foreground">
+            {total === null
+              ? `${String(rows.length)} rejected track${rows.length === 1 ? '' : 's'}`
+              : `${String(rows.length)} of ${String(total)} rejected track${total === 1 ? '' : 's'}`}
+          </p>
         </div>
-      </CardHeader>
-      <CardContent className="flex flex-col gap-3">
-        <ol className="flex flex-col gap-1">
-          {rows.map((row) => (
-            <li
-              key={row.trackKey}
-              className="hover:bg-accent/50 flex items-center gap-3 rounded-md px-2 py-1.5 text-sm"
-            >
-              <input
-                type="checkbox"
-                className="accent-primary size-4 shrink-0"
-                checked={selected.has(row.trackKey)}
-                disabled={busy}
-                onChange={() => {
-                  toggleOne(row.trackKey);
-                }}
-                aria-label={`Select ${row.title} by ${row.author}`}
-              />
-              <span className="min-w-0 flex-1">
-                <span className="block truncate font-medium">{row.title}</span>
-                <span className="text-muted-foreground block truncate text-xs">{row.author}</span>
-              </span>
-              <Badge variant="outline" className="shrink-0">
-                {row.source}
-              </Badge>
-              <span
-                className="text-muted-foreground shrink-0 font-mono text-xs tabular-nums"
-                title={row.createdAt}
-              >
-                {formatDislikedAt(row.createdAt)}
-              </span>
+        <RemoveSelectedButton
+          count={selected.size}
+          pending={bulkPending}
+          onConfirm={removeSelected}
+        />
+      </div>
+      {total !== null && total >= CAP_WARNING_AT && (
+        <p className="text-muted-foreground text-sm">
+          The list is capped at {String(CAP)}. Remove some to make room for new ones.
+        </p>
+      )}
+
+      <ol className="-mx-2">
+        {rows.map((row) => (
+          <TrackRow
+            key={row.trackKey}
+            lead={
+              <label className="-m-2 flex size-11 shrink-0 cursor-pointer items-center justify-center">
+                <input
+                  type="checkbox"
+                  className="accent-song size-5"
+                  checked={selected.has(row.trackKey)}
+                  disabled={busy}
+                  onChange={() => {
+                    toggleOne(row.trackKey);
+                  }}
+                  aria-label={`Select ${row.title} by ${row.author}`}
+                />
+              </label>
+            }
+            title={row.title}
+            author={row.author}
+            meta={
+              <>
+                <Badge variant="outline">{row.source}</Badge>
+                <span title={row.createdAt}>{formatDislikedAt(row.createdAt)}</span>
+              </>
+            }
+            action={
               <Button
                 type="button"
                 size="sm"
                 variant="ghost"
                 disabled={busy}
-                className="text-destructive h-7 px-2 text-xs"
                 onClick={() => {
                   removeOne(row.trackKey);
                 }}
               >
                 {removingKey === row.trackKey ? 'Removing…' : 'Remove'}
               </Button>
-            </li>
-          ))}
-        </ol>
+            }
+          />
+        ))}
+      </ol>
 
-        {error !== null && (
-          <p role="alert" className="text-destructive text-sm">
-            {error}
-          </p>
-        )}
+      {alert}
 
-        {cursor !== null && (
-          <div>
-            <Button type="button" size="sm" variant="outline" disabled={busy} onClick={loadMore}>
-              {loadingMore ? 'Loading…' : 'Load more'}
-            </Button>
-          </div>
-        )}
-      </CardContent>
-    </Card>
+      {cursor !== null && (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          className="self-start"
+          disabled={busy}
+          onClick={loadMore}
+        >
+          {loadingMore ? 'Loading…' : 'Load more'}
+        </Button>
+      )}
+    </section>
   );
 }

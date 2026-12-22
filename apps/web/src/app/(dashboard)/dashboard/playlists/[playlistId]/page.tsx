@@ -1,4 +1,5 @@
 import { isAppError } from '@discord-music/shared';
+import { ListMusic } from 'lucide-react';
 import type { Metadata } from 'next';
 import { AppLink } from '@/components/navigation/app-link';
 import { notFound } from 'next/navigation';
@@ -8,9 +9,14 @@ import { requireUserOrRedirect } from '@/lib/auth/session';
 import { formString } from '@/lib/forms';
 import { getPlaylist, removeTrackFromPlaylist, updatePlaylist } from '@/lib/services/playlists';
 import { formatDuration } from '@/lib/utils';
+import { Command, EmptyState } from '@/components/dashboard/page-header';
+import { PendingSubmitButton } from '@/components/dashboard/pending-submit-button';
+import { PlaylistCover } from '@/components/dashboard/playlist-cover';
+import { RemoveButton } from '@/components/dashboard/remove-button';
+import { TrackRow } from '@/components/dashboard/track-row';
+import { artworkFor } from '@/lib/artwork';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 
@@ -51,93 +57,59 @@ export default async function PlaylistDetailPage({
   }
 
   return (
-    <div className="flex flex-col gap-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">{playlist.name}</h1>
-          <p className="text-muted-foreground">
-            {String(playlist.trackCount)} tracks · {formatDuration(totalMs)} ·{' '}
-            <Badge variant="outline" className="align-middle">
-              {playlist.visibility.toLowerCase()}
-            </Badge>
+    <div className="flex flex-col gap-8">
+      <header className="grid grid-cols-[6.5rem_minmax(0,1fr)] items-end gap-5 md:grid-cols-[13rem_minmax(0,1fr)] md:gap-8">
+        <PlaylistCover tracks={playlist.tracks} className="shadow-2xl shadow-black/20" />
+        <div className="flex min-w-0 flex-col items-start gap-3">
+          <h1 className="line-clamp-3 max-w-full break-words text-2xl font-semibold leading-tight tracking-tight md:text-5xl">
+            {playlist.name}
+          </h1>
+          <p className="text-muted-foreground flex flex-wrap items-center gap-x-3 gap-y-1 tabular-nums">
+            {String(playlist.trackCount)} track{playlist.trackCount === 1 ? '' : 's'},{' '}
+            {formatDuration(totalMs)}
+            <Badge variant="outline">{playlist.visibility.toLowerCase()}</Badge>
           </p>
+          <Button variant="outline" size="sm" asChild>
+            <AppLink href="/dashboard/playlists">All playlists</AppLink>
+          </Button>
         </div>
-        <Button variant="ghost" size="sm" asChild>
-          <AppLink href="/dashboard/playlists">← All playlists</AppLink>
-        </Button>
-      </div>
+      </header>
 
-      <Card>
-        <CardHeader>
-          <CardTitle>Rename</CardTitle>
-        </CardHeader>
-        <CardContent>
-          <form action={rename} className="flex items-end gap-3">
-            <div className="grid flex-1 gap-2">
-              <Label htmlFor="name">Playlist name</Label>
-              <Input id="name" name="name" defaultValue={playlist.name} required maxLength={100} />
-            </div>
-            <Button type="submit" variant="secondary">
-              Save
-            </Button>
-          </form>
-        </CardContent>
-      </Card>
+      <form action={rename} className="flex max-w-lg items-end gap-3">
+        <div className="grid min-w-0 flex-1 gap-2">
+          <Label htmlFor="name">Playlist name</Label>
+          <Input id="name" name="name" defaultValue={playlist.name} required maxLength={100} />
+        </div>
+        <PendingSubmitButton variant="secondary" pendingLabel="Saving…" className="md:h-11">
+          Rename
+        </PendingSubmitButton>
+      </form>
 
-      <Card>
-        <CardHeader>
-          <CardTitle>Tracks</CardTitle>
-        </CardHeader>
-        <CardContent>
-          {playlist.tracks.length === 0 ? (
-            <p className="text-muted-foreground text-sm">
-              No tracks yet. Add the current queue from Discord with{' '}
-              <code className="font-mono">/playlist save</code> (coming to the bot), or via the API.
-            </p>
-          ) : (
-            <ol className="flex flex-col gap-1">
-              {playlist.tracks.map((track) => (
-                <li
-                  key={track.id}
-                  className="hover:bg-accent/40 flex items-center gap-3 rounded-md px-2 py-1.5 text-sm"
-                >
-                  <span className="text-muted-foreground w-6 shrink-0 text-right font-mono text-xs">
-                    {String(track.position + 1)}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate font-medium">
-                      {track.uri !== null ? (
-                        <a
-                          href={track.uri}
-                          target="_blank"
-                          rel="noreferrer noopener"
-                          className="hover:underline"
-                        >
-                          {track.title}
-                        </a>
-                      ) : (
-                        track.title
-                      )}
-                    </span>
-                    <span className="text-muted-foreground block truncate text-xs">
-                      {track.author}
-                    </span>
-                  </span>
-                  <span className="text-muted-foreground shrink-0 font-mono text-xs">
-                    {formatDuration(track.durationMs)}
-                  </span>
-                  <form action={removeTrack}>
-                    <input type="hidden" name="trackId" value={track.id} />
-                    <Button type="submit" size="sm" variant="ghost" className="text-destructive">
-                      Remove
-                    </Button>
-                  </form>
-                </li>
-              ))}
-            </ol>
-          )}
-        </CardContent>
-      </Card>
+      {playlist.tracks.length === 0 ? (
+        <EmptyState icon={ListMusic} title="No tracks yet">
+          While a song is playing in Discord, add it here with <Command>/playlist add</Command>.
+        </EmptyState>
+      ) : (
+        <ol className="-mx-2">
+          {playlist.tracks.map((track) => (
+            <TrackRow
+              key={track.id}
+              lead={track.position + 1}
+              title={track.title}
+              author={track.author}
+              uri={track.uri}
+              cover={artworkFor(track)}
+              meta={formatDuration(track.durationMs)}
+              action={
+                <form action={removeTrack}>
+                  <input type="hidden" name="trackId" value={track.id} />
+                  <RemoveButton title={track.title} />
+                </form>
+              }
+            />
+          ))}
+        </ol>
+      )}
     </div>
   );
 }

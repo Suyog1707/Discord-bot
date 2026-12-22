@@ -19,6 +19,7 @@ import { getDb } from '@/lib/db';
 import { fetchManageableGuilds } from '@/lib/discord/api';
 import { omitUndefined } from '@/lib/object';
 import { getRedis } from '@/lib/redis';
+import { liveRoomIds, roomNames } from '@/lib/services/rooms';
 
 /** Rooms shown on one server page. Comfortably above the fleet's size. */
 const MAX_ROOMS = 10;
@@ -116,6 +117,9 @@ export interface ServerPlayer {
 
 export interface ServerRoom {
   readonly voiceChannelId: string;
+  readonly name: string;
+  /** A bot is in this room now, as opposed to a queue saved from last time. */
+  readonly live: boolean;
   readonly paused: boolean;
   readonly volume: number;
   readonly loopMode: string;
@@ -132,7 +136,7 @@ export async function getServerDetail(
   const { guild, summary } = await requireManagedGuild(userId, discordGuildId);
   const db = getDb();
 
-  const [settings, queues, fleet, presence] = await Promise.all([
+  const [settings, queues, fleet, presence, names] = await Promise.all([
     db.guildSettings.upsert({
       where: { guildId: guild.id },
       update: {},
@@ -152,8 +156,13 @@ export async function getServerDetail(
       where: { guildId: guild.id },
       select: { botClientId: true, present: true },
     }),
+    roomNames([discordGuildId]),
   ]);
 
+  const live = await liveRoomIds(
+    discordGuildId,
+    queues.map((queue) => queue.voiceChannelId),
+  );
   const presentIds = new Set(presence.filter((row) => row.present).map((row) => row.botClientId));
 
   return {
@@ -172,6 +181,8 @@ export async function getServerDetail(
     },
     rooms: queues.map((queue) => ({
       voiceChannelId: queue.voiceChannelId,
+      name: names.get(queue.voiceChannelId) ?? 'Room',
+      live: live.has(queue.voiceChannelId),
       paused: queue.paused,
       volume: queue.volume,
       loopMode: queue.loopMode.toLowerCase(),

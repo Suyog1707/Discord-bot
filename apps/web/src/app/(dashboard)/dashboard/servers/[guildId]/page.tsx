@@ -1,7 +1,7 @@
 import { botInviteUrl, identityOf } from '@discord-music/shared';
 import { isAppError } from '@discord-music/shared';
+import { VolumeX } from 'lucide-react';
 import type { Metadata } from 'next';
-import Image from 'next/image';
 import { AppLink } from '@/components/navigation/app-link';
 import { notFound, redirect } from 'next/navigation';
 import { revalidatePath } from 'next/cache';
@@ -11,7 +11,11 @@ import { formNumber, formString } from '@/lib/forms';
 import { guildIconUrl } from '@/lib/discord/cdn';
 import { getServerDetail, updateGuildSettings, type ServerRoom } from '@/lib/services/guilds';
 import { InviteBotButton } from '@/components/dashboard/invite-bot-button';
-import { LivePlayer } from '@/components/dashboard/live-player';
+import { Command, EmptyState } from '@/components/dashboard/page-header';
+import { PendingSubmitButton } from '@/components/dashboard/pending-submit-button';
+import { ServerIcon } from '@/components/dashboard/server-icon';
+import { ServerRooms } from '@/components/dashboard/server-rooms';
+import { SwitchField } from '@/components/dashboard/switch-field';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -23,10 +27,12 @@ export const dynamic = 'force-dynamic';
 
 export default async function ServerDetailPage({
   params,
+  searchParams,
 }: {
   params: Promise<{ guildId: string }>;
+  searchParams: Promise<{ room?: string; saved?: string }>;
 }) {
-  const { guildId } = await params;
+  const [{ guildId }, query] = await Promise.all([params, searchParams]);
   const user = await requireUserOrRedirect(`/dashboard/servers/${guildId}`);
 
   let detail;
@@ -69,7 +75,7 @@ export default async function ServerDetailPage({
   });
   const seedFor = (room: ServerRoom) => {
     const current = room.tracks.find((track) => track.position === room.currentIndex) ?? null;
-    if (current === null) return null;
+    if (current === null || !room.live) return null;
     const upcoming = room.tracks.filter((track) => track.position > room.currentIndex);
     return {
       current: toSnapshotTrack(current),
@@ -85,6 +91,20 @@ export default async function ServerDetailPage({
       upcomingTotal: upcoming.length,
     };
   };
+  // Most recently active first, which is also the room the player bar picks.
+  const selectedRoom = query.room ?? detail.rooms.find((room) => room.live)?.voiceChannelId;
+  const byName = [...detail.rooms].sort((a, b) =>
+    a.name.localeCompare(b.name, undefined, { numeric: true }),
+  );
+  const rooms = byName.map((room) => ({
+    voiceChannelId: room.voiceChannelId,
+    name: room.name,
+    initial: seedFor(room),
+    saved: room.tracks
+      .filter((track) => track.position >= room.currentIndex)
+      .slice(0, 100)
+      .map(toSnapshotTrack),
+  }));
 
   async function saveSettings(formData: FormData) {
     'use server';
@@ -112,105 +132,37 @@ export default async function ServerDetailPage({
   }
 
   return (
-    <div className="flex flex-col gap-6">
-      <div className="flex items-center gap-4">
-        {icon !== null && <Image src={icon} alt="" width={48} height={48} className="rounded-xl" />}
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">{detail.name}</h1>
-          <div className="mt-1 flex items-center gap-2">
-            <Badge variant="success">Bot active</Badge>
-            <Button variant="link" size="sm" asChild className="h-auto p-0">
-              <AppLink href={`/dashboard/analytics?guild=${detail.discordId}`}>
-                View analytics →
+    <div className="flex flex-col gap-8">
+      <header className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex min-w-0 items-center gap-4">
+          <ServerIcon icon={icon} />
+          <div className="min-w-0">
+            <h1 className="truncate text-3xl font-semibold tracking-tight">{detail.name}</h1>
+            <div className="mt-1.5 flex flex-wrap items-center gap-3">
+              <Badge variant="success">Bot active</Badge>
+              <AppLink
+                href={`/dashboard/analytics?guild=${detail.discordId}`}
+                className="text-song text-sm font-medium underline-offset-4 hover:underline"
+              >
+                View analytics
               </AppLink>
-            </Button>
+            </div>
           </div>
         </div>
-      </div>
+        <Button asChild variant="outline" size="sm">
+          <AppLink href="/dashboard/servers">All servers</AppLink>
+        </Button>
+      </header>
 
-      <div className="grid gap-6 lg:grid-cols-2">
-        {detail.rooms.length === 0 ? (
-          <Card>
-            <CardHeader>
-              <CardTitle>Player</CardTitle>
-              <CardDescription>
-                Nothing is playing here yet. Start something with <code>/play</code> in a voice
-                channel.
-              </CardDescription>
-            </CardHeader>
-          </Card>
-        ) : (
-          detail.rooms.map((room) => (
-            <Card key={room.voiceChannelId}>
-              <CardHeader>
-                <CardTitle>Player</CardTitle>
-                <CardDescription>
-                  Voice channel <code>{room.voiceChannelId}</code>. Live queue and controls for this
-                  room only — other channels in this server have their own.
-                </CardDescription>
-              </CardHeader>
-              <CardContent className="flex flex-col gap-4">
-                <LivePlayer
-                  guildId={detail.discordId}
-                  voiceChannelId={room.voiceChannelId}
-                  initial={seedFor(room)}
-                />
-              </CardContent>
-            </Card>
-          ))
-        )}
+      {rooms.length === 0 ? (
+        <EmptyState icon={VolumeX} title="Nothing is playing here yet">
+          Start something with <Command>/play</Command> in a voice channel.
+        </EmptyState>
+      ) : (
+        <ServerRooms guildId={detail.discordId} rooms={rooms} selectedId={selectedRoom} />
+      )}
 
-        {detail.players.length > 1 && (
-          <Card>
-            <CardHeader>
-              <CardTitle>Players</CardTitle>
-              <CardDescription>
-                Discord lets one bot hold one voice channel per server, so playing in several
-                channels at once needs several bots. Add another only if you want a second channel
-                playing at the same time — one is enough for most servers.
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="flex flex-col gap-3">
-              {detail.players.map((player) => (
-                <div
-                  key={player.clientId}
-                  className="flex flex-wrap items-center justify-between gap-3 text-sm"
-                >
-                  <div>
-                    <p className="font-medium">
-                      {player.label}
-                      {player.role === 'primary' && (
-                        <Badge variant="secondary" className="ml-2">
-                          Commands
-                        </Badge>
-                      )}
-                    </p>
-                    <p className="text-muted-foreground text-xs">
-                      {player.present ? 'In this server' : 'Not added yet'}
-                    </p>
-                  </div>
-                  {player.present ? (
-                    <Badge variant="success">Added</Badge>
-                  ) : (
-                    <InviteBotButton
-                      guildId={detail.discordId}
-                      clientId={player.clientId}
-                      inviteUrl={botInviteUrl({
-                        clientId: player.clientId,
-                        guildId: detail.discordId,
-                        // Only the primary registers slash commands; asking for
-                        // them on a player puts a permission in the consent
-                        // screen it will never use.
-                        withCommands: player.role === 'primary',
-                      })}
-                    />
-                  )}
-                </div>
-              ))}
-            </CardContent>
-          </Card>
-        )}
-
+      <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-2">
         <Card>
           <CardHeader>
             <CardTitle>Settings</CardTitle>
@@ -218,31 +170,32 @@ export default async function ServerDetailPage({
           </CardHeader>
           <CardContent>
             {/* Server-action form: no client JS needed for settings writes. */}
-            <form action={saveSettings} className="flex flex-col gap-4">
-              <div className="grid gap-2">
-                <Label htmlFor="defaultVolume">Default volume (%)</Label>
-                <Input
-                  id="defaultVolume"
-                  name="defaultVolume"
-                  type="number"
-                  min={0}
-                  max={200}
-                  defaultValue={detail.settings.defaultVolume}
-                  required
-                />
-              </div>
-
-              <div className="grid gap-2">
-                <Label htmlFor="leaveOnEmptyAfter">Auto-leave after (seconds)</Label>
-                <Input
-                  id="leaveOnEmptyAfter"
-                  name="leaveOnEmptyAfter"
-                  type="number"
-                  min={60}
-                  max={3600}
-                  defaultValue={detail.settings.leaveOnEmptyAfter}
-                  required
-                />
+            <form action={saveSettings} className="flex flex-col gap-5">
+              <div className="grid gap-5 sm:grid-cols-2">
+                <div className="grid content-start gap-2">
+                  <Label htmlFor="defaultVolume">Default volume (%)</Label>
+                  <Input
+                    id="defaultVolume"
+                    name="defaultVolume"
+                    type="number"
+                    min={0}
+                    max={200}
+                    defaultValue={detail.settings.defaultVolume}
+                    required
+                  />
+                </div>
+                <div className="grid content-start gap-2">
+                  <Label htmlFor="leaveOnEmptyAfter">Auto-leave after (seconds)</Label>
+                  <Input
+                    id="leaveOnEmptyAfter"
+                    name="leaveOnEmptyAfter"
+                    type="number"
+                    min={60}
+                    max={3600}
+                    defaultValue={detail.settings.leaveOnEmptyAfter}
+                    required
+                  />
+                </div>
               </div>
 
               <div className="grid gap-2">
@@ -253,11 +206,11 @@ export default async function ServerDetailPage({
                   type="text"
                   inputMode="numeric"
                   pattern="\d{17,20}"
-                  placeholder="Leave empty to let everyone control music"
+                  placeholder="Empty lets everyone control music"
                   defaultValue={detail.settings.djRoleId ?? ''}
                 />
-                <p className="text-muted-foreground text-xs">
-                  Right-click a role in Discord → Copy Role ID (developer mode required).
+                <p className="text-muted-foreground text-sm">
+                  Right-click a role in Discord, then Copy Role ID (developer mode required).
                 </p>
               </div>
 
@@ -269,52 +222,93 @@ export default async function ServerDetailPage({
                   rows={3}
                   placeholder="One Discord user ID per line"
                   defaultValue={detail.settings.djUserIds.join('\n')}
-                  className="border-input placeholder:text-muted-foreground focus-visible:ring-ring shadow-xs w-full rounded-md border bg-transparent px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-1"
+                  className="border-input bg-card placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-ring/50 w-full rounded-lg border px-3 py-2 text-base outline-none focus-visible:ring-[3px] md:text-sm"
                 />
-                <p className="text-muted-foreground text-xs">
+                <p className="text-muted-foreground text-sm">
                   Named DJs, for when you would rather not create a role. Like the DJ role, this
-                  only applies while they are in the voice channel the bot is playing in — it is
-                  never server-wide. Whoever starts the music always controls their own session and
-                  can share it with <code>/dj add</code>.
+                  only applies while they are in the voice channel the bot is playing in. Whoever
+                  starts the music always controls their own session and can share it with{' '}
+                  <Command>/dj add</Command>.
                 </p>
               </div>
 
-              <Label className="cursor-pointer">
-                <input
-                  type="checkbox"
+              <div className="flex flex-col gap-4">
+                <SwitchField
                   name="announceNowPlaying"
+                  label="Announce now playing"
+                  help="Posts each song in the text channel."
                   defaultChecked={detail.settings.announceNowPlaying}
-                  className="accent-primary size-4"
                 />
-                Announce now playing in the text channel
-              </Label>
-
-              <Label className="cursor-pointer">
-                <input
-                  type="checkbox"
+                <SwitchField
                   name="stayConnected"
+                  label="24/7 mode"
+                  help="Stay in voice and rejoin after restarts."
                   defaultChecked={detail.settings.stayConnected}
-                  className="accent-primary size-4"
                 />
-                24/7 mode — stay in voice and rejoin after restarts
-              </Label>
-
-              <Label className="cursor-pointer">
-                <input
-                  type="checkbox"
+                <SwitchField
                   name="autoplayEnabled"
+                  label="Smart autoplay"
+                  help="Continue with similar tracks when the queue ends."
                   defaultChecked={detail.settings.autoplayEnabled}
-                  className="accent-primary size-4"
                 />
-                Smart autoplay — continue with similar tracks when the queue ends
-              </Label>
+              </div>
 
-              <Button type="submit" className="self-start">
-                Save settings
-              </Button>
+              <div className="flex flex-wrap items-center gap-4">
+                <PendingSubmitButton pendingLabel="Saving…">Save settings</PendingSubmitButton>
+                {query.saved === '1' && (
+                  <p role="status" className="text-muted-foreground text-sm">
+                    Settings saved.
+                  </p>
+                )}
+              </div>
             </form>
           </CardContent>
         </Card>
+
+        {detail.players.length > 1 && (
+          <Card>
+            <CardHeader>
+              <CardTitle>Players</CardTitle>
+              <CardDescription>
+                Discord lets one bot hold one voice channel per server, so playing in several
+                channels at once needs several bots. One is enough for most servers.
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <ul className="flex flex-col gap-4">
+                {detail.players.map((player) => (
+                  <li key={player.clientId} className="flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="flex flex-wrap items-center gap-2 font-medium">
+                        {player.label}
+                        {player.role === 'primary' && <Badge variant="outline">Commands</Badge>}
+                      </p>
+                      <p className="text-muted-foreground text-sm">
+                        {player.present ? 'In this server' : 'Not added yet'}
+                      </p>
+                    </div>
+                    {player.present ? (
+                      <Badge variant="success">Added</Badge>
+                    ) : (
+                      <InviteBotButton
+                        guildId={detail.discordId}
+                        clientId={player.clientId}
+                        inviteUrl={botInviteUrl({
+                          clientId: player.clientId,
+                          guildId: detail.discordId,
+                          // Only the primary registers slash commands; asking for
+                          // them on a player puts a permission in the consent
+                          // screen it will never use.
+                          withCommands: player.role === 'primary',
+                        })}
+                      />
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </CardContent>
+          </Card>
+        )}
       </div>
     </div>
   );

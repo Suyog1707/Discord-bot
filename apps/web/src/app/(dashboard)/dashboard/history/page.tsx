@@ -11,8 +11,9 @@ import {
 } from '@/lib/services/history';
 import { formatDuration } from '@/lib/utils';
 import { ClearHistoryButton } from '@/components/dashboard/clear-history-button';
-import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Command, EmptyState, PageHeader } from '@/components/dashboard/page-header';
+import { RemoveButton } from '@/components/dashboard/remove-button';
+import { TrackRow } from '@/components/dashboard/track-row';
 
 export const metadata: Metadata = { title: 'History' };
 export const dynamic = 'force-dynamic';
@@ -57,91 +58,54 @@ export default async function HistoryPage() {
   }
 
   return (
-    <div className="flex flex-col gap-6">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight">History</h1>
-        <p className="text-muted-foreground">
-          Tracks you actually listened to. A play is listed once more than half of it has been
-          heard, so skips and tracks that failed to stream never show up here.
-        </p>
-      </div>
+    <div className="flex flex-col gap-7">
+      <PageHeader
+        title="History"
+        description="Tracks you actually listened to. A play is listed once more than half of it has been heard, so skips and tracks that failed to stream never show up here."
+      />
 
       {history.length === 0 ? (
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2">
-              <History aria-hidden className="size-5" /> Nothing listened to yet
-            </CardTitle>
-            <CardDescription>
-              Play something in Discord with <code className="font-mono">/play</code>. Once a track
-              passes its halfway point it lands here.
-            </CardDescription>
-          </CardHeader>
-        </Card>
+        <EmptyState icon={History} title="Nothing listened to yet">
+          Play something in Discord with <Command>/play</Command>. Once a track passes its halfway
+          point it lands here.
+        </EmptyState>
       ) : (
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between gap-4 space-y-0">
-            <CardDescription>
+        <section className="flex flex-col gap-3">
+          <div className="flex min-h-11 flex-wrap items-center justify-between gap-x-4 gap-y-2">
+            <p className="text-muted-foreground">
               {truncated
                 ? `Newest ${String(history.length)} of ${String(total)} tracks listened to`
                 : `${String(total)} track${total === 1 ? '' : 's'} listened to`}
-            </CardDescription>
+            </p>
             <ClearHistoryButton action={removeAll} count={total} />
-          </CardHeader>
-          <CardContent>
-            <ol className="flex flex-col gap-1">
-              {history.map((entry, index) => (
-                <li
-                  key={entry.id}
-                  className="hover:bg-accent/50 flex items-center gap-3 rounded-md px-2 py-1.5 text-sm"
-                >
-                  <span className="text-muted-foreground w-6 shrink-0 text-right font-mono text-xs">
-                    {String(index + 1)}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate font-medium">
-                      {entry.uri !== null ? (
-                        <a
-                          href={entry.uri}
-                          target="_blank"
-                          rel="noreferrer noopener"
-                          className="hover:underline"
-                        >
-                          {entry.title}
-                        </a>
-                      ) : (
-                        entry.title
-                      )}
+          </div>
+          <ol className="-mx-2">
+            {history.map((entry, index) => (
+              <TrackRow
+                key={entry.id}
+                lead={index + 1}
+                title={entry.title}
+                author={entry.author}
+                uri={entry.uri}
+                cover={entry.artworkUrl}
+                meta={
+                  <>
+                    <span title={entry.playedAt.toISOString()}>
+                      {formatPlayedAt(entry.playedAt)}
                     </span>
-                    <span className="text-muted-foreground block truncate text-xs">
-                      {entry.author}
-                    </span>
-                  </span>
-                  <span
-                    className="text-muted-foreground shrink-0 font-mono text-xs tabular-nums"
-                    title={entry.playedAt.toISOString()}
-                  >
-                    {formatPlayedAt(entry.playedAt)}
-                  </span>
-                  <span className="text-muted-foreground shrink-0 font-mono text-xs">
-                    {formatDuration(entry.durationMs)}
-                  </span>
+                    <span>{formatDuration(entry.durationMs)}</span>
+                  </>
+                }
+                action={
                   <form action={removeOne}>
                     <input type="hidden" name="historyId" value={entry.id} />
-                    <Button
-                      type="submit"
-                      size="sm"
-                      variant="ghost"
-                      className="text-destructive h-7 px-2 text-xs"
-                    >
-                      Remove
-                    </Button>
+                    <RemoveButton title={entry.title} />
                   </form>
-                </li>
-              ))}
-            </ol>
-          </CardContent>
-        </Card>
+                }
+              />
+            ))}
+          </ol>
+        </section>
       )}
     </div>
   );

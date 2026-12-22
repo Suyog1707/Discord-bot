@@ -20,7 +20,7 @@ if (existsSync(rootEnvPath)) {
  * Content-Security-Policy.
  *
  * Origins are the ones this app actually uses: Discord CDN for avatars/guild
- * icons, YouTube/Spotify CDNs for artwork. `'unsafe-inline'` on script/style
+ * icons, YouTube/Spotify/SoundCloud/Deezer CDNs for artwork. `'unsafe-inline'` on script/style
  * is required by Next's inline runtime and Tailwind's injected styles; a
  * nonce-based policy is the known upgrade path once per-request middleware
  * nonces are worth the complexity.
@@ -29,7 +29,7 @@ const contentSecurityPolicy = [
   "default-src 'self'",
   "script-src 'self' 'unsafe-inline'",
   "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data: blob: https://cdn.discordapp.com https://media.discordapp.net https://i.ytimg.com https://i.scdn.co",
+  "img-src 'self' data: blob: https://cdn.discordapp.com https://media.discordapp.net https://i.ytimg.com https://i.scdn.co https://mosaic.scdn.co https://i1.sndcdn.com https://cdn-images.dzcdn.net https://e-cdns-images.dzcdn.net",
   "font-src 'self'",
   "connect-src 'self'",
   "frame-ancestors 'none'",
@@ -100,6 +100,10 @@ const nextConfig: NextConfig = {
       { protocol: 'https', hostname: 'media.discordapp.net' },
       { protocol: 'https', hostname: 'i.ytimg.com' },
       { protocol: 'https', hostname: 'i.scdn.co' },
+      { protocol: 'https', hostname: 'mosaic.scdn.co' },
+      { protocol: 'https', hostname: 'i1.sndcdn.com' },
+      { protocol: 'https', hostname: 'cdn-images.dzcdn.net' },
+      { protocol: 'https', hostname: 'e-cdns-images.dzcdn.net' },
     ],
   },
 

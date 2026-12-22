@@ -1,24 +1,24 @@
 import { botInviteUrl } from '@discord-music/shared';
 import { Server } from 'lucide-react';
 import type { Metadata } from 'next';
-import Image from 'next/image';
 import { AppLink } from '@/components/navigation/app-link';
 
 import { requireUserOrRedirect, withDiscordLink } from '@/lib/auth/session';
 import { guildIconUrl } from '@/lib/discord/cdn';
 import { getEnv } from '@/lib/env';
 import { listServers } from '@/lib/services/guilds';
+import { EmptyState, PageHeader } from '@/components/dashboard/page-header';
+import { ServerIcon } from '@/components/dashboard/server-icon';
 import { InviteBotButton } from '@/components/dashboard/invite-bot-button';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 
 export const metadata: Metadata = { title: 'Servers' };
 export const dynamic = 'force-dynamic';
 
 function inviteUrl(guildId: string): string {
   // Shared with the bot, which offers the same link in a voice channel when
-  // every player is busy — two copies of a permission integer is two chances
+  // every player is busy: two copies of a permission integer is two chances
   // to drift.
   return botInviteUrl({ clientId: getEnv().DISCORD_CLIENT_ID, guildId });
 }
@@ -28,65 +28,53 @@ export default async function ServersPage() {
   const servers = await withDiscordLink('/dashboard/servers', () => listServers(user.id));
 
   return (
-    <div className="flex flex-col gap-6">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight">Servers</h1>
-        <p className="text-muted-foreground">
-          Servers where you have Manage Server permission. Invite the bot to control music there.
-        </p>
-      </div>
+    <div className="flex flex-col gap-7">
+      <PageHeader
+        title="Servers"
+        description="Servers where you have Manage Server permission. Invite the bot to control music there."
+      />
 
       {servers.length === 0 ? (
-        <Card>
-          <CardContent className="text-muted-foreground py-10 text-center text-sm">
-            No manageable servers found. You need the Manage Server permission on a server to see it
-            here.
-          </CardContent>
-        </Card>
+        <EmptyState icon={Server} title="No servers to manage">
+          You need the Manage Server permission on a server to see it here.
+        </EmptyState>
       ) : (
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        <ul className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
           {servers.map((server) => {
             const icon = guildIconUrl({ id: server.discordId, icon: server.icon });
             return (
-              <Card key={server.discordId} className="gap-4">
-                <CardHeader>
-                  <div className="flex items-center gap-3">
-                    {icon !== null ? (
-                      <Image src={icon} alt="" width={40} height={40} className="rounded-lg" />
-                    ) : (
-                      <span className="bg-secondary flex size-10 items-center justify-center rounded-lg">
-                        <Server aria-hidden className="text-muted-foreground size-5" />
-                      </span>
-                    )}
-                    <div className="min-w-0">
-                      <CardTitle className="truncate">{server.name}</CardTitle>
-                      <div className="mt-1 flex gap-1.5">
-                        {server.owner && <Badge variant="secondary">Owner</Badge>}
-                        {server.botPresent ? (
-                          <Badge variant="success">Bot active</Badge>
-                        ) : (
-                          <Badge variant="outline">Bot not added</Badge>
-                        )}
-                      </div>
+              <li
+                key={server.discordId}
+                className="bg-card flex flex-col justify-between gap-5 rounded-xl p-5"
+              >
+                <div className="flex items-center gap-3.5">
+                  <ServerIcon icon={icon} />
+                  <div className="min-w-0">
+                    <h2 className="truncate font-semibold">{server.name}</h2>
+                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      {server.owner && <Badge variant="outline">Owner</Badge>}
+                      {server.botPresent ? (
+                        <Badge variant="success">Bot active</Badge>
+                      ) : (
+                        <Badge variant="outline">Bot not added</Badge>
+                      )}
                     </div>
                   </div>
-                </CardHeader>
-                <CardContent>
-                  {server.botPresent ? (
-                    <Button asChild className="w-full">
-                      <AppLink href={`/dashboard/servers/${server.discordId}`}>Manage</AppLink>
-                    </Button>
-                  ) : (
-                    <InviteBotButton
-                      guildId={server.discordId}
-                      inviteUrl={inviteUrl(server.discordId)}
-                    />
-                  )}
-                </CardContent>
-              </Card>
+                </div>
+                {server.botPresent ? (
+                  <Button asChild variant="secondary">
+                    <AppLink href={`/dashboard/servers/${server.discordId}`}>Manage</AppLink>
+                  </Button>
+                ) : (
+                  <InviteBotButton
+                    guildId={server.discordId}
+                    inviteUrl={inviteUrl(server.discordId)}
+                  />
+                )}
+              </li>
             );
           })}
-        </div>
+        </ul>
       )}
     </div>
   );

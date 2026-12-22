@@ -5,7 +5,7 @@ import type { SessionUser } from '@/lib/auth/session';
 /** Compact identity chip shown at the bottom of the sidebar. */
 export function UserBadge({ user }: { user: SessionUser }) {
   return (
-    <div className="flex items-center gap-3 rounded-md px-2 py-1.5">
+    <div className="flex items-center gap-3 rounded-lg px-2 py-1.5">
       {user.image != null ? (
         <Image
           src={user.image}
@@ -17,7 +17,7 @@ export function UserBadge({ user }: { user: SessionUser }) {
       ) : (
         <span
           aria-hidden
-          className="bg-primary/20 text-primary flex size-8 shrink-0 items-center justify-center rounded-full text-sm font-semibold uppercase"
+          className="bg-secondary text-foreground flex size-8 shrink-0 items-center justify-center rounded-full text-sm font-semibold uppercase"
         >
           {user.username.slice(0, 1)}
         </span>
