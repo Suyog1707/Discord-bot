@@ -106,8 +106,8 @@ audio in total. The worst minutes were about :01 and :31 past the hour, up to
 3.7 s each, while CPU steal averaged 9% and the host's CPU pressure was above
 70%. Lavalink itself used under 2% CPU and spent almost no time waiting for
 memory (4 s in 11 days, against 54 minutes waiting for CPU), so more RAM does
-not help. Lavalink deliberately gets no CPU priority: the company's containers
-on this host must not rank below ours. The remedies are less load on the host
+not help. All our containers deliberately run at `cpu_shares: 890`, about 10%
+below the default, because the company's containers on this host come first. The remedies are less load on the host
 or running the bot on a VPS with dedicated vCPUs.
 
 `nulled` frames in a minute where a song changed are the load gap between two

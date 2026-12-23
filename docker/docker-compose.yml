@@ -28,7 +28,12 @@
 name: discord-music
 
 services:
+  # Every service has cpu_shares: 890, about 10% below Docker's default (cgroup
+  # weight 90 instead of 100). This is a company server and its containers come
+  # first when the CPU is busy; an idle CPU is still fully ours to use. Give any
+  # new service the same line, and never raise it, not even to fix stutter.
   postgres:
+    cpu_shares: 890
     image: postgres:17-alpine
     restart: unless-stopped
     environment:
@@ -48,6 +53,7 @@ services:
       start_period: 10s
 
   postgres-migrate:
+    cpu_shares: 890
     build:
       context: ..
       dockerfile: apps/bot/Dockerfile
@@ -62,6 +68,7 @@ services:
     command: ['pnpm', '--filter', '@discord-music/database', 'run', 'deploy']
 
   redis:
+    cpu_shares: 890
     image: redis:7-alpine
     restart: unless-stopped
     environment:
@@ -84,6 +91,7 @@ services:
       start_period: 5s
 
   web-backend:
+    cpu_shares: 890
     build:
       context: ..
       dockerfile: apps/web/Dockerfile
@@ -118,6 +126,7 @@ services:
   # Funnel points only at this loopback port. Even a direct Funnel visitor
   # needs the secret that Vercel injects; the raw Next.js port is unpublished.
   web-gateway:
+    cpu_shares: 890
     image: caddy:2-alpine
     restart: unless-stopped
     depends_on:
@@ -145,6 +154,7 @@ services:
   # compose` call without the key. Tailscale itself refuses to log in without it.
   # The Funnel config is serve.json (containerboot substitutes TS_CERT_DOMAIN).
   tailscale-funnel:
+    cpu_shares: 890
     image: tailscale/tailscale:stable
     container_name: dmp-tailscale
     hostname: tesseract-web
@@ -169,6 +179,7 @@ services:
   # never starts. Claim the volume before the server boots; this also repairs a
   # volume left root-owned by an earlier run.
   lavalink-init:
+    cpu_shares: 890
     image: ghcr.io/lavalink-devs/lavalink:4
     container_name: dmp-lavalink-init
     user: root
@@ -190,6 +201,7 @@ services:
   # name is load-bearing: Lavalink reaches it as http://yt-cipher:8001. No
   # published port, because only Lavalink should be able to talk to it.
   yt-cipher:
+    cpu_shares: 890
     image: ghcr.io/kikkia/yt-cipher:master
     container_name: dmp-yt-cipher
     restart: unless-stopped
@@ -202,11 +214,10 @@ services:
           - yt-cipher
 
   lavalink:
+    cpu_shares: 890
     image: ghcr.io/lavalink-devs/lavalink:4
     container_name: dmp-lavalink
     restart: unless-stopped
-    # No cpu_shares on purpose: this is a company server, and its containers
-    # must never rank below ours. Do not raise our priority to fix stutter.
     depends_on:
       lavalink-init:
         condition: service_completed_successfully
@@ -312,6 +323,7 @@ services:
   # token.
 
   bot-main:
+    cpu_shares: 890
     build:
       context: ..
       dockerfile: apps/bot/Dockerfile
@@ -369,6 +381,7 @@ services:
       start_period: 40s
 
   bot-player-2:
+    cpu_shares: 890
     profiles: ['players', 'player-2']
     build:
       context: ..
@@ -401,6 +414,7 @@ services:
     healthcheck: *bot-healthcheck
 
   bot-player-3:
+    cpu_shares: 890
     profiles: ['players', 'player-3']
     build:
       context: ..
@@ -433,6 +447,7 @@ services:
     healthcheck: *bot-healthcheck
 
   bot-player-4:
+    cpu_shares: 890
     profiles: ['players', 'player-4']
     build:
       context: ..
@@ -472,6 +487,7 @@ services:
     healthcheck: *bot-healthcheck
 
   bot-player-5:
+    cpu_shares: 890
     profiles: ['players', 'player-5']
     build:
       context: ..
@@ -527,6 +543,7 @@ services:
   # publishes no port, and runs as the unprivileged `node` user with only the
   # host's docker group added.
   scaler:
+    cpu_shares: 890
     profiles: ['scaler']
     build:
       context: ..
