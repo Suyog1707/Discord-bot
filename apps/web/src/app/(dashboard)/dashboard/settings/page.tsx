@@ -107,12 +107,16 @@ export default async function AccountSettingsPage({
             </CardHeader>
             <CardContent>
               {/* Columns wide enough that a Discord ID stays in one piece. */}
-              <dl className="grid grid-cols-[repeat(auto-fit,minmax(min(11.5rem,100%),1fr))] gap-4">
+              <dl className="grid grid-cols-[repeat(auto-fit,minmax(min(13rem,100%),1fr))] gap-4">
+                {profile.globalName !== null && (
+                  <div className="min-w-0">
+                    <dt className="text-muted-foreground text-sm">Display name</dt>
+                    <dd className="wrap-anywhere font-medium">{profile.globalName}</dd>
+                  </div>
+                )}
                 <div className="min-w-0">
                   <dt className="text-muted-foreground text-sm">Username</dt>
-                  <dd className="wrap-anywhere font-medium">
-                    {profile.globalName ?? profile.username}
-                  </dd>
+                  <dd className="wrap-anywhere font-medium">{profile.username}</dd>
                 </div>
                 <div className="min-w-0">
                   <dt className="text-muted-foreground text-sm">Discord ID</dt>
