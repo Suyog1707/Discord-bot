@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from 'next';
 import { Geist_Mono, Onest } from 'next/font/google';
 
 import { RouteProgress } from '@/components/navigation/route-progress';
+import { Toaster } from '@/components/ui/toast';
 
 import { SITE } from '@/lib/site';
 import { THEME_COLORS, THEME_INIT_SCRIPT } from '@/lib/theme';
@@ -44,6 +45,7 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
       <body className={`${onest.variable} ${geistMono.variable} min-h-dvh font-sans`}>
         <RouteProgress />
         {children}
+        <Toaster />
       </body>
     </html>
   );

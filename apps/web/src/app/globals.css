@@ -75,8 +75,13 @@
   --sidebar-accent: rgb(0 0 0 / 7%);
   --sidebar-accent-foreground: #19191c;
 
-  /* Space the fixed bars take at the bottom; see components/dashboard. */
-  --bars: 0px;
+  /*
+   * Space the fixed bars take at the bottom. Each bar sets its own part below;
+   * `--bars` adds them up with the phone's home-indicator inset.
+   */
+  --tab-bar: 0px;
+  --player-bar: 0px;
+  --bars: calc(var(--tab-bar) + var(--player-bar) + env(safe-area-inset-bottom, 0px));
 }
 
 .dark {
@@ -134,19 +139,37 @@
   }
 }
 
-/* Phone tab bar, then the player when one is showing. */
+/* The tab bar exists below 40rem only; the player grows from 48rem. */
 :root:has([data-mobile-nav]) {
-  --bars: 62px;
+  --tab-bar: 62px;
 }
 :root:has([data-mini-player]) {
-  --bars: 130px;
+  --player-bar: 68px;
+}
+@media (width >= 40rem) {
+  :root:has([data-mobile-nav]) {
+    --tab-bar: 0px;
+  }
 }
 @media (width >= 48rem) {
-  :root:has([data-mobile-nav]) {
-    --bars: 0px;
-  }
   :root:has([data-mini-player]) {
-    --bars: 80px;
+    --player-bar: 80px;
+  }
+}
+
+/*
+ * The shell places the player, because it must follow the tab bar's breakpoint.
+ * Unlayered on purpose, so it beats the utilities on the element.
+ */
+[data-mini-player] {
+  bottom: calc(var(--tab-bar) + env(safe-area-inset-bottom, 0px));
+  height: var(--player-bar);
+}
+@media (width >= 40rem) {
+  [data-mini-player] {
+    bottom: 0;
+    height: calc(var(--player-bar) + env(safe-area-inset-bottom, 0px));
+    padding-bottom: env(safe-area-inset-bottom, 0px);
   }
 }
 
@@ -296,6 +319,27 @@
   }
 }
 
+/* Covers in a grid: more columns as the screen widens, never a sideways scroll. */
+@utility cover-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.5rem 0.75rem;
+
+  @media (width >= 40rem) {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    column-gap: 1rem;
+  }
+  @media (width >= 64rem) {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  @media (width >= 90rem) {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+  @media (width >= 100rem) {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+}
+
 /* Small "playing" mark: components/equalizer.tsx. */
 @keyframes equalizer {
   to {
@@ -314,6 +358,8 @@
 
   html {
     transition: --song 1.2s ease;
+    /* Keeps a focused element from landing under the bottom bars. */
+    scroll-padding-bottom: calc(var(--bars) + 1rem);
   }
 
   body {

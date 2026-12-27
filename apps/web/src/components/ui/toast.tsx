@@ -186,7 +186,7 @@ export function Toaster() {
         ref={stack}
         aria-label="Notifications"
         data-toaster
-        className="z-60 pointer-events-none fixed inset-x-4 bottom-[calc(var(--bars,0px)+env(safe-area-inset-bottom,0px)+1rem)] mx-auto flex max-w-sm flex-col gap-2 md:left-auto md:right-4 md:mx-0 md:w-96"
+        className="z-60 pointer-events-none fixed inset-x-4 bottom-[calc(var(--bars,0px)+1rem)] mx-auto flex max-w-sm flex-col gap-2 md:left-auto md:right-4 md:mx-0 md:w-96"
         onPointerEnter={() => {
           setHovered(true);
         }}
