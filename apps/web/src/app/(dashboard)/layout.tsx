@@ -63,6 +63,9 @@ export default async function DashboardLayout({ children }: { children: React.Re
           className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-6 px-4 pb-[calc(var(--bars)+3rem)] pt-2 outline-none sm:pl-6 sm:pr-[calc(1.5rem+env(safe-area-inset-right,0px))] sm:pt-9 lg:pl-10 lg:pr-[calc(2.5rem+env(safe-area-inset-right,0px))]"
         >
           <LibraryTabs />
+          {/* The slot can still be loading at hydration. React then replays whatever suspended,
+              and replaying <main> itself loses the hydration position (error #418). A keyed
+              Fragment takes that place; React unwraps an unkeyed one. */}
           {children}
         </main>
       </div>
