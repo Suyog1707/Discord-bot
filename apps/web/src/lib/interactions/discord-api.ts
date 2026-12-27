@@ -34,8 +34,8 @@ export type VoiceLookup =
  *
  * The interaction payload carries the member — their roles, their permissions,
  * their nickname — but not their voice state, and there is no way to derive it
- * from what Discord sends. Hence a bot token in the dashboard's environment,
- * used for this one read and nothing else.
+ * from what Discord sends. Hence the bot token, which the dashboard uses for
+ * reads only: this one, and the two in `lib/discord/guild-lookup.ts`.
  */
 export async function fetchVoiceChannelId(
   botToken: string,

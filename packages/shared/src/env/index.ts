@@ -217,14 +217,13 @@ export const webEnvSchema = requireInProduction(
        */
       BOT_PUBLIC_KEY: optional(z.string().min(1)),
       /**
-       * A bot token, used for exactly one call: asking Discord which voice
-       * channel the caller is standing in.
+       * A bot token, used for reads only: which voice channel the caller is
+       * standing in, and the role and member names for the DJ pickers.
        *
-       * The interaction payload does not carry it and there is no other way to
-       * find out, so routing needs a token from a bot that is in the guild.
-       * This is a real widening of what a Vercel compromise would reach — see
-       * docs/SECURITY.md — and the reason it is only ever used for that one
-       * read.
+       * The interaction payload does not carry the voice channel and the user's
+       * own sign-in cannot list roles or members, so these need a token from a
+       * bot that is in the guild. This is a real widening of what a Vercel
+       * compromise would reach; docs/SECURITY.md lists every call.
        */
       BOT_TOKEN: optional(z.string().min(1)),
       /**
