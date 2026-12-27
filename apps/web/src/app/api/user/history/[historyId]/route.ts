@@ -1,4 +1,4 @@
-/** DELETE /api/user/history/:historyId — remove one play from the history. */
+/** DELETE /api/user/history/:historyId — remove that song, every play of it. */
 import { apiSuccess } from '@/lib/api';
 import { authedRoute } from '@/lib/api-route';
 import { removeHistoryEntry } from '@/lib/services/history';

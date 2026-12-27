@@ -17,13 +17,15 @@ Every route is rate-limited per user; 429 responses include `Retry-After`.
 | Method           | Path                                | Description                                                                                         |
 | ---------------- | ----------------------------------- | --------------------------------------------------------------------------------------------------- |
 | GET              | `/api/user`                         | Profile and playlist count                                                                          |
-| GET              | `/api/server`                       | Manageable servers with bot presence                                                                |
+| GET              | `/api/server`                       | Manageable servers with bot presence, `plays30d` and `lastViewed`                                   |
 | GET              | `/api/server/:guildId`              | Settings + persisted queue snapshot                                                                 |
 | PATCH            | `/api/server/:guildId/settings`     | Update guild settings                                                                               |
-| GET              | `/api/server/:guildId/analytics`    | 30-day listening analytics                                                                          |
+| GET              | `/api/server/:guildId/analytics`    | Listening analytics, `?days=7\|30\|90` (default 30); recent plays list each song once               |
 | GET              | `/api/server/:guildId/events`       | Live player state (SSE stream)                                                                      |
 | POST             | `/api/player/:guildId`              | Live control: `{action: pause\|resume\|skip\|stop\|shuffle}` or `{action: "volume", volume: 0-200}` |
-| GET              | `/api/music/:guildId/history`       | Recent plays                                                                                        |
+| GET              | `/api/music/:guildId/history`       | Recent plays, each song once                                                                        |
+| GET/DELETE       | `/api/user/history`                 | Own history, each song once (`?cursor=&limit=`, default 50, max 100) / clear it                     |
+| DELETE           | `/api/user/history/:historyId`      | Remove that song: every play of it                                                                  |
 | GET/POST         | `/api/user/dislikes`                | List (paged) / add "not like" tracks                                                                |
 | POST             | `/api/user/dislikes/remove`         | Un-reject many tracks at once                                                                       |
 | DELETE           | `/api/user/dislikes/:trackKey`      | Un-reject one track (key URL-encoded)                                                               |

@@ -15,13 +15,19 @@ import {
   revokeOtherSessions,
   revokeSession,
 } from '@/lib/services/account';
-import { getGuildAnalytics } from '@/lib/services/analytics';
+import {
+  analyticsDaysSchema,
+  getGuildAnalytics,
+  listAnalyticsServers,
+} from '@/lib/services/analytics';
 import { listFavorites, removeFavorite } from '@/lib/services/favorites';
 import { getServerDetail, listServers, updateGuildSettings } from '@/lib/services/guilds';
 import {
   clearHistory,
   countHistory,
+  historyPageQuerySchema,
   listHistory,
+  pageHistory,
   removeHistoryEntry,
 } from '@/lib/services/history';
 import {
@@ -54,6 +60,9 @@ const none = z.tuple([]);
 const id = z.tuple([z.string()]);
 const input = z.tuple([z.unknown()]);
 const idAndInput = z.tuple([z.string(), z.unknown()]);
+const historyPage = z.tuple([historyPageQuerySchema]);
+// JSON turns a passed-on `undefined` into `null`, so both mean the default.
+const idAndDays = z.union([id, z.tuple([z.string(), analyticsDaysSchema.nullish()])]);
 
 function operation<TArgs extends unknown[], TResult>(
   args: z.ZodType<TArgs>,
@@ -74,6 +83,7 @@ export const operations = {
   removeFavorite: operation(id, ({ userId }, favoriteId) => removeFavorite(userId, favoriteId)),
   listHistory: operation(none, ({ userId }) => listHistory(userId)),
   countHistory: operation(none, ({ userId }) => countHistory(userId)),
+  pageHistory: operation(historyPage, ({ userId }, page) => pageHistory(userId, page)),
   removeHistoryEntry: operation(id, ({ userId }, entry) => removeHistoryEntry(userId, entry)),
   clearHistory: operation(none, ({ userId }) => clearHistory(userId)),
 
@@ -113,7 +123,10 @@ export const operations = {
   updateGuildSettings: operation(idAndInput, ({ userId }, guildId, values) =>
     updateGuildSettings(userId, guildId, values),
   ),
-  getGuildAnalytics: operation(id, ({ userId }, guildId) => getGuildAnalytics(userId, guildId)),
+  getGuildAnalytics: operation(idAndDays, ({ userId }, guildId, days?: 7 | 30 | 90 | null) =>
+    getGuildAnalytics(userId, guildId, days ?? 30),
+  ),
+  listAnalyticsServers: operation(none, ({ userId }) => listAnalyticsServers(userId)),
   listLiveRooms: operation(none, ({ userId }) => listLiveRooms(userId)),
 };
 

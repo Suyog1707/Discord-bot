@@ -20,12 +20,16 @@ import 'server-only';
  * analytics skip rate is a ratio over the unfiltered set. Refusing to write
  * them would leave the recommender unable to tell dislike from silence and peg
  * every skip rate at zero.
+ *
+ * Each song is listed once, with its latest such play; `song-key.ts` says what
+ * counts as the same song.
  */
 import { Prisma } from '@discord-music/database';
-import { NotFoundError } from '@discord-music/shared';
+import { NotFoundError, ValidationError, z } from '@discord-music/shared';
 
 import { getDb } from '@/lib/db';
 import { coversByUri } from '@/lib/services/covers';
+import { latestPerSong, songKey } from '@/lib/services/song-key';
 
 export interface HistoryEntry {
   readonly id: string;
@@ -66,76 +70,180 @@ const MIN_COMPLETION = 0.5;
 /** Hard ceiling on one page, so a long-lived account cannot blow up the view. */
 export const HISTORY_PAGE_SIZE = 100;
 
+const DEFAULT_PAGE_SIZE = 50;
+
+/** `?cursor=&limit=` on the list route. */
+export const historyPageQuerySchema = z.object({
+  cursor: z.string().min(1).max(200).nullish(),
+  limit: z.coerce.number().int().min(1).max(HISTORY_PAGE_SIZE).optional(),
+});
+
+export interface HistoryPage {
+  readonly items: readonly HistoryEntry[];
+  /** Send back as `?cursor=` for the next page; `null` at the end of the list. */
+  readonly nextCursor: string | null;
+  /** Distinct songs in the whole history, not only on this page. */
+  readonly total: number;
+}
+
+/** The last row of a page. Its values, not its row: that may be gone next time. */
+interface HistoryCursor {
+  readonly playedAt: Date;
+  readonly id: string;
+}
+
+export function encodeHistoryCursor({ playedAt, id }: HistoryCursor): string {
+  return Buffer.from(`${playedAt.toISOString()}|${id}`).toString('base64url');
+}
+
+/** @throws ValidationError for anything `encodeHistoryCursor` did not write. */
+export function decodeHistoryCursor(cursor: string): HistoryCursor {
+  const match = /^([1-9]\d{3}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)\|([\w-]+)$/u.exec(
+    Buffer.from(cursor, 'base64url').toString(),
+  );
+  const [, iso = '', id = ''] = match ?? [];
+  const playedAt = new Date(iso);
+  // The round trip also refuses dates that roll over, such as 30 February.
+  if (Number.isNaN(playedAt.getTime()) || playedAt.toISOString() !== iso) {
+    throw new ValidationError('Invalid history cursor.');
+  }
+  return { playedAt, id };
+}
+
 /**
- * Plays of at least {@link MIN_COMPLETION}, newest first.
+ * The listener's songs, each as its latest play of at least
+ * {@link MIN_COMPLETION}, as the body of a CTE.
  *
  * Raw SQL because the predicate compares two columns with arithmetic —
  * `"playedMs" >= "durationMs" * 0.5` — which Prisma's query builder cannot
  * express: its field references support column-to-column comparison but no
- * operators. The index on ("userId", "playedAt") still carries the equality and
- * the ordering; only the completion test is computed per row.
+ * operators, and it cannot group by an expression at all. The index on
+ * ("userId", "playedAt") narrows to the listener; the rest is computed.
  *
  * `"durationMs" > 0` is not redundant: livestreams are stored with no duration,
  * and half of an unknown length is not a threshold anything can satisfy.
  */
+function latestPlays(userId: string): Prisma.Sql {
+  return latestPerSong(
+    Prisma.sql`h.id, h.title, h.author, h."durationMs", h."playedMs", h.uri,
+               h.source::text AS source, h."playedAt"`,
+    Prisma.sql`h."userId" = ${userId}
+      AND h."durationMs" > 0
+      AND h."playedMs" >= h."durationMs" * ${MIN_COMPLETION}`,
+  );
+}
+
+/**
+ * One page of the history, newest first.
+ *
+ * Grouping comes before paging, so a song appears on one page only, and the
+ * cursor is compared with each song's latest play. A song replayed between two
+ * pages moves to the top rather than showing up again further down.
+ */
+export async function pageHistory(
+  userId: string,
+  options: {
+    readonly cursor?: string | null | undefined;
+    readonly limit?: number | undefined;
+  } = {},
+): Promise<HistoryPage> {
+  const take = Math.min(
+    Math.max(Math.trunc(options.limit ?? DEFAULT_PAGE_SIZE), 1),
+    HISTORY_PAGE_SIZE,
+  );
+  const cursor = options.cursor == null ? null : decodeHistoryCursor(options.cursor);
+  const after =
+    cursor === null
+      ? Prisma.sql`TRUE`
+      : Prisma.sql`("playedAt", id) < (${cursor.playedAt}, ${cursor.id})`;
+
+  // Joined from the count so the total arrives even with a page past the end,
+  // as one row of nulls. One row more than asked for says whether more follow.
+  const rows = await getDb().$queryRaw<
+    readonly (Omit<HistoryRow, 'id'> & { readonly id: string | null; readonly total: number })[]
+  >(Prisma.sql`
+    WITH songs AS (${latestPlays(userId)})
+    SELECT counted.total, page.*
+    FROM (SELECT COUNT(*)::int AS total FROM songs) counted
+    LEFT JOIN LATERAL (
+      SELECT * FROM songs
+      WHERE ${after}
+      ORDER BY "playedAt" DESC, id DESC
+      LIMIT ${take + 1}
+    ) page ON TRUE
+    ORDER BY page."playedAt" DESC, page.id DESC
+  `);
+
+  const found = rows.filter((row): row is HistoryRow & { total: number } => row.id !== null);
+  const shown = found.slice(0, take);
+  const last = shown.at(-1);
+  const covers = await coversByUri(shown.map((row) => row.uri));
+
+  return {
+    items: shown.map((row) => ({
+      id: row.id,
+      title: row.title,
+      author: row.author,
+      durationMs: row.durationMs,
+      playedMs: row.playedMs,
+      uri: row.uri,
+      artworkUrl: covers(row.uri),
+      source: row.source.toLowerCase(),
+      playedAt: row.playedAt,
+      // Capped at 1: `playedMs` is wall-clock since the track started, so a
+      // paused track can report more elapsed time than it has audio.
+      completion: Math.min(row.playedMs / row.durationMs, 1),
+    })),
+    nextCursor: found.length > take && last !== undefined ? encodeHistoryCursor(last) : null,
+    total: rows[0]?.total ?? 0,
+  };
+}
+
+/** The first page as a plain list. */
 export async function listHistory(
   userId: string,
   limit: number = HISTORY_PAGE_SIZE,
 ): Promise<readonly HistoryEntry[]> {
-  const take = Math.min(Math.max(Math.trunc(limit), 1), HISTORY_PAGE_SIZE);
-
-  const rows = await getDb().$queryRaw<readonly HistoryRow[]>(Prisma.sql`
-    SELECT id, title, author, "durationMs", "playedMs", uri,
-           source::text AS source, "playedAt"
-    FROM song_history
-    WHERE "userId" = ${userId}
-      AND "durationMs" > 0
-      AND "playedMs" >= "durationMs" * ${MIN_COMPLETION}
-    ORDER BY "playedAt" DESC
-    LIMIT ${take}
-  `);
-
-  const covers = await coversByUri(rows.map((row) => row.uri));
-
-  return rows.map((row) => ({
-    id: row.id,
-    title: row.title,
-    author: row.author,
-    durationMs: row.durationMs,
-    playedMs: row.playedMs,
-    uri: row.uri,
-    artworkUrl: covers(row.uri),
-    source: row.source.toLowerCase(),
-    playedAt: row.playedAt,
-    // Capped at 1: `playedMs` is wall-clock since the track started, so a
-    // paused track can report more elapsed time than it has audio.
-    completion: Math.min(row.playedMs / row.durationMs, 1),
-  }));
+  return (await pageHistory(userId, { limit })).items;
 }
 
-/** How many plays the listener's history holds, under the same filter. */
+/** How many songs the listener's history holds, under the same filter. */
 export async function countHistory(userId: string): Promise<number> {
-  const rows = await getDb().$queryRaw<readonly { count: bigint }[]>(Prisma.sql`
-    SELECT COUNT(*)::bigint AS count
-    FROM song_history
-    WHERE "userId" = ${userId}
-      AND "durationMs" > 0
-      AND "playedMs" >= "durationMs" * ${MIN_COMPLETION}
+  const rows = await getDb().$queryRaw<readonly { count: number }[]>(Prisma.sql`
+    WITH songs AS (${latestPlays(userId)})
+    SELECT COUNT(*)::int AS count FROM songs
   `);
-  return Number(rows[0]?.count ?? 0n);
+  return rows[0]?.count ?? 0;
 }
 
 /**
- * Delete one play, scoped to its owner.
+ * Remove a song from the history: every play of it by this listener, including
+ * those under the halfway mark that the list never showed. Removing only the
+ * listed play would bring an older one straight back.
  *
- * The `userId` in the filter is the authorization: a row belonging to someone
- * else matches nothing and raises the same not-found as an id that never
- * existed, so this cannot be used to probe for other people's history.
+ * The `userId` filters are the authorization: a row belonging to someone else
+ * matches nothing and raises the same not-found as an id that never existed, so
+ * this cannot be used to probe for other people's history.
  */
 export async function removeHistoryEntry(userId: string, historyId: string): Promise<void> {
-  const { count } = await getDb().songHistory.deleteMany({
-    where: { id: historyId, userId },
-  });
+  const played = songKey('h');
+  const named = songKey('target');
+  // Exact spellings are collected first so each is normalised once, not per play.
+  const count = await getDb().$executeRaw(Prisma.sql`
+    DELETE FROM song_history doomed
+    USING (
+      SELECT h.title, h.author
+      FROM (SELECT DISTINCT title, author FROM song_history WHERE "userId" = ${userId}) h
+      JOIN song_history target
+        ON target.id = ${historyId}
+       AND target."userId" = ${userId}
+       AND ${played.title} = ${named.title}
+       AND ${played.author} = ${named.author}
+    ) same
+    WHERE doomed."userId" = ${userId}
+      AND doomed.title = same.title
+      AND doomed.author = same.author
+  `);
   if (count === 0) throw new NotFoundError('History entry not found.');
 }
 
