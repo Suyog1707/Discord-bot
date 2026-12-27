@@ -36,6 +36,18 @@ export {
   type DislikeSource,
 } from './dislikes.js';
 
+export {
+  closePlaylistGap,
+  editPlaylistTracks,
+  planPlaylistSync,
+  syncedPlaylistIfCurrent,
+  syncPlaylistFromSpotify,
+  type PlaylistSyncResult,
+  type SavedPlaylistRow,
+  type SpotifyPlaylistInput,
+  type SyncPlan,
+} from './playlist-sync.js';
+
 export { Prisma, PrismaClient } from '@prisma/client';
 
 export type {
