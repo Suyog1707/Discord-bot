@@ -16,9 +16,10 @@ const toSnapshotTrack = (track: ServerRoom['tracks'][number]) => ({
   uri: track.uri,
   artworkUrl: track.artworkUrl,
   isStream: track.isStream,
-  source: 'queue',
-  requestedByName: 'queue',
-  // The canonical key the bot itself would use, so a "not like" pressed
+  // Not saved, so left empty; the player shows neither until it is known.
+  source: '',
+  requestedByName: '',
+  // The canonical key the bot itself would use, so a dislike pressed
   // before the first live snapshot arrives names the same song.
   trackKey: track.sourceKey ?? identityOf(track.author, track.title).key,
 });

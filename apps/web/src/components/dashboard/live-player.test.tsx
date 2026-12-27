@@ -7,6 +7,8 @@ const mocks = vi.hoisted(() => ({
   send: vi.fn(),
   volume: 150,
   uri: null as string | null,
+  source: 'youtube',
+  requestedByName: 'me',
 }));
 
 vi.mock('@/lib/player/room-stream', () => ({
@@ -19,8 +21,8 @@ vi.mock('@/lib/player/room-stream', () => ({
         artworkUrl: null,
         isStream: false,
         durationMs: 1000,
-        source: 'queue',
-        requestedByName: 'me',
+        source: mocks.source,
+        requestedByName: mocks.requestedByName,
       },
       volume: mocks.volume,
       paused: false,
@@ -58,6 +60,18 @@ describe('LivePlayer', () => {
     mocks.volume = 40;
     rerender(player());
     expect(slider()).toHaveValue('40');
+  });
+
+  it('shows the source and who asked only once they are known', () => {
+    mocks.source = '';
+    mocks.requestedByName = '';
+    const { rerender } = render(player());
+    expect(screen.queryByText(/Requested by/)).not.toBeInTheDocument();
+    mocks.source = 'youtube';
+    mocks.requestedByName = 'me';
+    rerender(player());
+    expect(screen.getByText('youtube')).toBeInTheDocument();
+    expect(screen.getByText('Requested by me')).toBeInTheDocument();
   });
 
   it('shows the YouTube thumbnail of a song without artwork', () => {

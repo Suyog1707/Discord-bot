@@ -55,6 +55,16 @@ describe('roomTabs', () => {
     ]);
   });
 
+  it('does not make up who asked for a song or where it came from', () => {
+    const [tab] = roomTabs(
+      [room('Room 1', { live: true, tracks: [track(0), track(1)] })],
+      settings,
+    );
+    const unknown = { source: '', requestedByName: '' };
+    expect(tab?.initial?.current).toMatchObject(unknown);
+    expect(tab?.initial?.upcoming).toMatchObject([unknown]);
+  });
+
   it('counts what is left from the total, not from the tracks sent', () => {
     const [tab] = roomTabs(
       [

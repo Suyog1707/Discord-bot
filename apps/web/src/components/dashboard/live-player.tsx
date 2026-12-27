@@ -114,10 +114,14 @@ export function LivePlayer({
         </div>
 
         <div className="flex flex-wrap gap-1.5">
-          <Badge variant="outline" className="capitalize">
-            {track.source}
-          </Badge>
-          <Badge variant="outline">Requested by {track.requestedByName}</Badge>
+          {track.source !== '' && (
+            <Badge variant="outline" className="capitalize">
+              {track.source}
+            </Badge>
+          )}
+          {track.requestedByName !== '' && (
+            <Badge variant="outline">Requested by {track.requestedByName}</Badge>
+          )}
           {state.loopMode !== 'off' && <Badge variant="outline">Loop: {state.loopMode}</Badge>}
           {state.autoplayEnabled && <Badge variant="outline">Autoplay</Badge>}
           {state.stayConnected && <Badge variant="outline">24/7</Badge>}
@@ -149,7 +153,11 @@ export function LivePlayer({
                 author={upcoming.author}
                 uri={upcoming.uri}
                 cover={artworkFor(upcoming)}
-                meta={<span>{upcoming.requestedByName}</span>}
+                meta={
+                  upcoming.requestedByName === '' ? undefined : (
+                    <span>{upcoming.requestedByName}</span>
+                  )
+                }
                 durationMs={upcoming.durationMs}
                 isStream={upcoming.isStream}
                 action={
