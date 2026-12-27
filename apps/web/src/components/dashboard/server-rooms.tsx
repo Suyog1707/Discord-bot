@@ -2,7 +2,7 @@
 
 /** A tile per voice room, and the selected room's player below. */
 import { ExternalLink } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState, type RefObject } from 'react';
 
 import type { PlayerSnapshot } from '@discord-music/shared';
 
@@ -23,6 +23,12 @@ export interface RoomTab {
   readonly saved: PlayerSnapshot['upcoming'];
 }
 
+/** What the selected tile shows now. */
+interface Shown {
+  readonly id: string;
+  readonly state: PlayerSnapshot | null;
+}
+
 export function ServerRooms({
   guildId,
   rooms,
@@ -39,26 +45,31 @@ export function ServerRooms({
       // Named even when all are quiet, so a refresh that re-sorts cannot switch players.
       rooms[0]?.voiceChannelId,
   );
-  /** The last live state of each room selected since the page data was read. */
-  const [seen, setSeen] = useState<ReadonlyMap<string, PlayerSnapshot | null>>(new Map());
-  const [data, setData] = useState(rooms);
-  // Fresh page data is newer than anything remembered.
-  if (data !== rooms) {
-    setData(rooms);
-    setSeen(new Map());
-  }
+  /**
+   * The last live state of each room left, valid for the page data it was taken
+   * under: fresh data is newer than anything remembered.
+   */
+  const [seen, setSeen] = useState<{
+    rooms: readonly RoomTab[];
+    states: ReadonlyMap<string, PlayerSnapshot | null>;
+  }>(() => ({ rooms, states: new Map() }));
+  /** A ref, not state: every live event would otherwise render everything twice. */
+  const shown = useRef<Shown | null>(null);
   const room = rooms.find((candidate) => candidate.voiceChannelId === selected) ?? rooms[0];
   if (room === undefined) return null;
 
   // Null is a room that went quiet, so only an unseen room falls back.
   const latest = ({ voiceChannelId, initial }: RoomTab) => {
-    const state = seen.get(voiceChannelId);
+    const state = seen.rooms === rooms ? seen.states.get(voiceChannelId) : undefined;
     return state === undefined ? initial : state;
   };
-  const remember = (voiceChannelId: string, state: PlayerSnapshot | null) => {
-    setSeen((current) =>
-      current.get(voiceChannelId) === state ? current : new Map(current).set(voiceChannelId, state),
-    );
+  const rememberLeft = () => {
+    const left = shown.current;
+    if (left?.id !== room.voiceChannelId) return;
+    setSeen((current) => ({
+      rooms,
+      states: new Map(current.rooms === rooms ? current.states : []).set(left.id, left.state),
+    }));
   };
 
   return (
@@ -90,6 +101,7 @@ export function ServerRooms({
                 type="button"
                 aria-pressed={active}
                 onClick={() => {
+                  rememberLeft();
                   setSelected(candidate.voiceChannelId);
                   // Survives a reload, and tells the player bar which room this is.
                   window.history.replaceState(null, '', `?room=${candidate.voiceChannelId}`);
@@ -104,7 +116,7 @@ export function ServerRooms({
                     guildId={guildId}
                     room={candidate}
                     initial={latest(candidate)}
-                    onState={remember}
+                    shown={shown}
                   />
                 ) : (
                   <RoomSummary name={candidate.name} state={latest(candidate)} />
@@ -152,17 +164,18 @@ function LiveSummary({
   guildId,
   room,
   initial,
-  onState,
+  shown,
 }: {
   guildId: string;
   room: RoomTab;
   initial: PlayerSnapshot | null;
-  onState: (voiceChannelId: string, state: PlayerSnapshot | null) => void;
+  shown: RefObject<Shown | null>;
 }) {
   const { state } = useRoom(guildId, room.voiceChannelId, initial, room.name);
+  const id = room.voiceChannelId;
   useEffect(() => {
-    onState(room.voiceChannelId, state);
-  });
+    shown.current = { id, state };
+  }, [id, state, shown]);
   return <RoomSummary name={room.name} state={state} />;
 }
 
