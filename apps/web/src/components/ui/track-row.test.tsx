@@ -100,4 +100,13 @@ describe('TrackListSkeleton', () => {
     const { container } = render(<TrackListSkeleton rows={3} />);
     expect(container.querySelectorAll('[data-slot="track-skeleton"]')).toHaveLength(3);
   });
+
+  it('keeps the checkbox column on a phone, but not the number column', () => {
+    const lead = (kind: true | 'checkbox') =>
+      render(<TrackListSkeleton rows={1} lead={kind} />).container.querySelector(
+        '[data-slot="track-skeleton"] > .w-7',
+      );
+    expect(lead('checkbox')).not.toHaveClass('max-md:hidden');
+    expect(lead(true)).toHaveClass('max-md:hidden');
+  });
 });

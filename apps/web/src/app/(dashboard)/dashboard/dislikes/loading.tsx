@@ -16,7 +16,7 @@ export default function DislikedLoading() {
           <Skeleton className="h-5 w-32" />
         </div>
         <div className="-mx-2">
-          <TrackListSkeleton rows={8} lead />
+          <TrackListSkeleton rows={8} lead="checkbox" />
         </div>
       </div>
     </div>

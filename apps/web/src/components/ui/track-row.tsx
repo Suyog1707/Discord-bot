@@ -38,7 +38,7 @@ export interface TrackRowProps extends Omit<HTMLAttributes<HTMLElement>, 'title'
 }
 
 /**
- * One song in any list: queue, playlist, favorites, history, not like, charts.
+ * One song in any list: queue, playlist, favorites, history, disliked, charts.
  *
  * On a phone the details drop below the title instead of squeezing it, and the
  * position number goes away.
@@ -147,23 +147,26 @@ export function TrackRow({
   );
 }
 
-/** Loading rows. Pass `lead` and `action` as the real list does. */
+/**
+ * Loading rows. Pass `lead` and `action` as the real list does: a number goes
+ * away on a phone, a checkbox stays.
+ */
 export function TrackListSkeleton({
   rows = 6,
   lead = false,
   action = true,
 }: {
   rows?: number | undefined;
-  lead?: boolean | undefined;
+  lead?: boolean | 'checkbox' | undefined;
   action?: boolean | undefined;
 }) {
   return (
     <div aria-hidden>
       {Array.from({ length: rows }, (_, index) => (
         <div key={index} data-slot="track-skeleton" className={ROW}>
-          {lead && (
-            <span className={cn(LEAD, 'max-md:hidden')}>
-              <Skeleton className="h-4 w-4" />
+          {lead !== false && (
+            <span className={cn(LEAD, lead !== 'checkbox' && 'max-md:hidden')}>
+              <Skeleton className={lead === 'checkbox' ? 'size-5' : 'size-4'} />
             </span>
           )}
           <Skeleton className="size-12 shrink-0 rounded-md" />
