@@ -1,74 +1,105 @@
 import { isAppError } from '@discord-music/shared';
-import { ListMusic } from 'lucide-react';
 import type { Metadata } from 'next';
-import { AppLink } from '@/components/navigation/app-link';
-import { notFound } from 'next/navigation';
 import { revalidatePath } from 'next/cache';
+import { notFound, unstable_rethrow } from 'next/navigation';
 
-import { requireUserOrRedirect } from '@/lib/auth/session';
-import { data } from '@/lib/data';
-import { formString } from '@/lib/forms';
-import { formatDuration } from '@/lib/utils';
-import { Command, EmptyState } from '@/components/dashboard/page-header';
-import { PendingSubmitButton } from '@/components/dashboard/pending-submit-button';
 import { PlaylistCover } from '@/components/dashboard/playlist-cover';
-import { RemoveButton } from '@/components/dashboard/remove-button';
-import { TrackRow } from '@/components/dashboard/track-row';
-import { artworkFor } from '@/lib/artwork';
+import { PlaylistSongs } from '@/components/dashboard/playlist-songs';
+import { PlaylistTitle } from '@/components/dashboard/playlist-title';
+import { ResyncButton } from '@/components/dashboard/resync-button';
+import { AppLink } from '@/components/navigation/app-link';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
+import { errorResult, syncSuccessResult, type ActionResult } from '@/lib/action-result';
+import { requireUserOrRedirect } from '@/lib/auth/session';
+import { data } from '@/lib/data';
+import { loadPage } from '@/lib/load-page';
+import { parsePlaylistQuery } from '@/lib/playlist-sort';
+import { formatDuration } from '@/lib/utils';
 
 export const metadata: Metadata = { title: 'Playlist' };
 export const dynamic = 'force-dynamic';
 /** Its Spotify sync answers within 55 seconds; Vercel would stop it sooner. */
 export const maxDuration = 60;
 
+/** Run a change for the signed-in user; a failure comes back as a message. */
+async function change<T extends object>(path: string, run: () => Promise<T>) {
+  try {
+    await requireUserOrRedirect(path);
+    const result = await run();
+    // The whole dashboard, so no cached page still shows the old playlist.
+    revalidatePath('/dashboard', 'layout');
+    return { status: 'done' as const, ...result };
+  } catch (error) {
+    unstable_rethrow(error);
+    const result = errorResult(error);
+    return { status: 'error' as const, message: result.status === 'error' ? result.message : '' };
+  }
+}
+
 export default async function PlaylistDetailPage({
   params,
+  searchParams,
 }: {
   params: Promise<{ playlistId: string }>;
+  searchParams: Promise<{ q?: string | string[]; sort?: string | string[] }>;
 }) {
   const { playlistId } = await params;
-  await requireUserOrRedirect(`/dashboard/playlists/${playlistId}`);
+  const path = `/dashboard/playlists/${playlistId}`;
+  const query = parsePlaylistQuery(await searchParams);
 
-  let playlist;
-
+  let page;
   try {
-    playlist = await data('getPlaylist', playlistId);
+    page = await loadPage(path, () => data('getPlaylistPage', playlistId, query));
   } catch (error) {
     if (isAppError(error) && error.statusCode === 404) notFound();
     throw error;
   }
+  const { playlist, tracks } = page;
 
-  const totalMs = playlist.tracks.reduce((total, track) => total + track.durationMs, 0);
-
-  async function rename(formData: FormData) {
+  async function rename(name: string): Promise<ActionResult> {
     'use server';
-    await requireUserOrRedirect(`/dashboard/playlists/${playlistId}`);
-    await data('updatePlaylist', playlistId, { name: formString(formData, 'name') });
-    revalidatePath(`/dashboard/playlists/${playlistId}`);
+    const outcome = await change(path, async () => {
+      await data('updatePlaylist', playlistId, { name });
+      return {};
+    });
+    return outcome.status === 'error'
+      ? outcome
+      : { status: 'success', message: 'Playlist renamed.' };
   }
 
-  async function removeTrack(formData: FormData) {
+  async function takeOut(trackId: string) {
     'use server';
-    await requireUserOrRedirect(`/dashboard/playlists/${playlistId}`);
-    await data('removeTrackFromPlaylist', playlistId, formString(formData, 'trackId'));
-    revalidatePath(`/dashboard/playlists/${playlistId}`);
+    return change(path, async () => ({
+      undoToken: (await data('takeOutPlaylistTrack', playlistId, trackId)).undoToken,
+    }));
+  }
+
+  async function restore(undoToken: string) {
+    'use server';
+    return change(path, async () => {
+      await data('restorePlaylistTrack', undoToken);
+      return {};
+    });
+  }
+
+  async function resync(id: string): Promise<ActionResult> {
+    'use server';
+    const outcome = await change(path, async () => ({
+      result: syncSuccessResult(await data('syncSpotifyPlaylist', id)),
+    }));
+    return outcome.status === 'error' ? outcome : outcome.result;
   }
 
   return (
     <div className="flex flex-col gap-8">
       <header className="grid grid-cols-[6.5rem_minmax(0,1fr)] items-end gap-5 md:grid-cols-[13rem_minmax(0,1fr)] md:gap-8">
-        <PlaylistCover tracks={playlist.tracks} className="shadow-2xl shadow-black/20" />
+        <PlaylistCover tracks={playlist.covers} className="shadow-2xl shadow-black/20" />
         <div className="flex min-w-0 flex-col items-start gap-3">
-          <h1 className="line-clamp-3 max-w-full break-words text-2xl font-semibold leading-tight tracking-tight md:text-5xl">
-            {playlist.name}
-          </h1>
+          <PlaylistTitle name={playlist.name} rename={rename} />
           <p className="text-muted-foreground flex flex-wrap items-center gap-x-3 gap-y-1 tabular-nums">
-            {String(playlist.trackCount)} track{playlist.trackCount === 1 ? '' : 's'},{' '}
-            {formatDuration(totalMs)}
+            {String(playlist.trackCount)} song{playlist.trackCount === 1 ? '' : 's'},{' '}
+            {formatDuration(playlist.totalMs)}
             <Badge variant="outline">{playlist.visibility.toLowerCase()}</Badge>
           </p>
           <Button variant="outline" size="sm" asChild>
@@ -77,41 +108,31 @@ export default async function PlaylistDetailPage({
         </div>
       </header>
 
-      <form action={rename} className="flex max-w-lg items-end gap-3">
-        <div className="grid min-w-0 flex-1 gap-2">
-          <Label htmlFor="name">Playlist name</Label>
-          <Input id="name" name="name" defaultValue={playlist.name} required maxLength={100} />
-        </div>
-        <PendingSubmitButton variant="secondary" pendingLabel="Saving…" className="md:h-11">
-          Rename
-        </PendingSubmitButton>
-      </form>
-
-      {playlist.tracks.length === 0 ? (
-        <EmptyState icon={ListMusic} title="No tracks yet">
-          While a song is playing in Discord, add it here with <Command>/playlist add</Command>.
-        </EmptyState>
-      ) : (
-        <ol className="-mx-2">
-          {playlist.tracks.map((track) => (
-            <TrackRow
-              key={track.id}
-              lead={track.position + 1}
-              title={track.title}
-              author={track.author}
-              uri={track.uri}
-              cover={artworkFor(track)}
-              meta={formatDuration(track.durationMs)}
-              action={
-                <form action={removeTrack}>
-                  <input type="hidden" name="trackId" value={track.id} />
-                  <RemoveButton title={track.title} />
-                </form>
-              }
+      {playlist.spotifyId !== null && (
+        <div className="flex flex-col items-start gap-2">
+          {playlist.sync !== null && (
+            <ResyncButton
+              playlistId={playlist.id}
+              name={playlist.name}
+              sync={playlist.sync}
+              action={resync}
             />
-          ))}
-        </ol>
+          )}
+          <p className="text-muted-foreground max-w-[66ch] text-sm">
+            Songs you remove come back on the next re-sync if they are still on Spotify.
+          </p>
+        </div>
       )}
+
+      <PlaylistSongs
+        playlistId={playlist.id}
+        fromSpotify={playlist.spotifyId !== null}
+        syncedAt={playlist.sync?.lastSyncedAt ?? null}
+        initial={tracks}
+        initialQuery={query}
+        takeOut={takeOut}
+        restore={restore}
+      />
     </div>
   );
 }

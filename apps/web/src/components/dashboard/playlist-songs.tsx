@@ -1,0 +1,132 @@
+'use client';
+
+/** A playlist's songs: searched, sorted and paged over the whole playlist. */
+import { ListMusic } from 'lucide-react';
+
+import { fromKeyboard, RemoveSongButton, SongList } from './song-list';
+import {
+  removeWithUndo,
+  useSongPages,
+  type ChangeOutcome,
+  type SongPage,
+  type SongQuery,
+  type SortSet,
+  type TakeOutOutcome,
+} from './use-song-pages';
+
+import { Command } from '@/components/dashboard/page-header';
+import { Badge } from '@/components/ui/badge';
+import { toast } from '@/components/ui/toast';
+import { TrackRow } from '@/components/ui/track-row';
+import {
+  DEFAULT_PLAYLIST_SORT,
+  parsePlaylistQuery,
+  PLAYLIST_SORT_OPTIONS,
+  type PlaylistSort,
+} from '@/lib/playlist-sort';
+import type { PlaylistTrackView } from '@/lib/services/playlist-pages';
+
+const SORTS: SortSet<PlaylistSort> = {
+  parse: parsePlaylistQuery,
+  defaultSort: DEFAULT_PLAYLIST_SORT,
+  options: PLAYLIST_SORT_OPTIONS,
+};
+
+const keyOf = (row: PlaylistTrackView) => row.id;
+
+/**
+ * The latest removal of each playlist. Only it keeps its Undo: taking two back
+ * in the wrong order could swap neighbouring songs.
+ */
+const latestRemoval = new Map<string, { toastId?: string }>();
+
+interface Props {
+  playlistId: string;
+  /** Whether the playlist comes from Spotify. */
+  fromSpotify: boolean;
+  initial: SongPage<PlaylistTrackView>;
+  initialQuery: SongQuery<PlaylistSort>;
+  takeOut: (trackId: string) => Promise<TakeOutOutcome>;
+  restore: (undoToken: string) => Promise<ChangeOutcome>;
+}
+
+/** A re-sync changes the songs behind the list, so a new sync time starts it over. */
+export function PlaylistSongs({ syncedAt, ...props }: Props & { syncedAt: Date | string | null }) {
+  return <Songs key={syncedAt === null ? '' : new Date(syncedAt).getTime()} {...props} />;
+}
+
+function Songs({ playlistId, fromSpotify, initial, initialQuery, takeOut, restore }: Props) {
+  const pages = useSongPages({
+    endpoint: `/api/playlist/${encodeURIComponent(playlistId)}/tracks`,
+    keyOf,
+    initial,
+    initialQuery,
+    sorts: SORTS,
+  });
+  const numbered = pages.shown.sort === 'position' && pages.shown.q === '';
+
+  const removeOne = async (row: PlaylistTrackView) => {
+    const previous = latestRemoval.get(playlistId)?.toastId;
+    if (previous !== undefined) toast.dismiss(previous);
+    const mine: { toastId?: string } = {};
+    latestRemoval.set(playlistId, mine);
+
+    const comesBack = fromSpotify && row.fromSpotify;
+    const note = comesBack ? ' It comes back on the next re-sync if it is still on Spotify.' : '';
+    const id = await removeWithUndo({
+      remove: pages.remove,
+      keys: [row.id],
+      keyOf,
+      chunkSize: 1,
+      takeOut: () => takeOut(row.id),
+      restore,
+      removedMessage: () => `Removed “${row.title}”.${note}`,
+      restoredMessage: 'Back in the playlist.',
+      duration: comesBack ? 10_000 : undefined,
+    });
+    if (id === undefined) return;
+    // Another song was removed while this one was still on its way.
+    if (latestRemoval.get(playlistId) === mine) mine.toastId = id;
+    else toast.dismiss(id);
+  };
+
+  return (
+    <SongList
+      pages={pages}
+      keyOf={keyOf}
+      searchLabel="Search this playlist"
+      empty={{
+        icon: ListMusic,
+        title: 'No tracks yet',
+        children: (
+          <>
+            While a song is playing in Discord, add it here with <Command>/playlist add</Command>.
+          </>
+        ),
+      }}
+      renderRow={(row, { rowProps, moveFocus }) => (
+        <TrackRow
+          {...rowProps}
+          // The row's place in the loaded list, so it stays right after a removal.
+          {...(numbered && { lead: rowProps['data-index'] + 1 })}
+          title={row.title}
+          author={row.author}
+          uri={row.uri}
+          cover={row.artworkUrl}
+          {...(fromSpotify &&
+            !row.fromSpotify && { meta: <Badge variant="outline">Added by you</Badge> })}
+          durationMs={row.durationMs}
+          action={
+            <RemoveSongButton
+              title={row.title}
+              onClick={(event) => {
+                if (fromKeyboard(event)) moveFocus();
+                void removeOne(row);
+              }}
+            />
+          }
+        />
+      )}
+    />
+  );
+}
