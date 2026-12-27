@@ -5,7 +5,7 @@ import { Skeleton } from './skeleton';
 
 import { Cover } from '@/components/cover';
 import { Equalizer } from '@/components/equalizer';
-import { cn, formatDuration } from '@/lib/utils';
+import { artistName, cn, formatDuration } from '@/lib/utils';
 
 // Shared with the skeleton, so loading rows have the same box and columns.
 const ROW = 'flex items-center gap-3 rounded-lg px-2 py-1.5';
@@ -126,7 +126,7 @@ export function TrackRow({
               <span className="block truncate">{title}</span>
             )}
           </span>
-          <span className="text-muted-foreground block truncate text-sm">{author}</span>
+          <span className="text-muted-foreground block truncate text-sm">{artistName(author)}</span>
         </span>
         {hasDetails && (
           <span className={DETAILS}>

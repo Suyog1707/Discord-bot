@@ -39,3 +39,8 @@ export function formatCompactNumber(value: number): string {
 export function truncate(value: string, maxLength: number): string {
   return value.length <= maxLength ? value : `${value.slice(0, maxLength - 1).trimEnd()}…`;
 }
+
+/** An artist without the " - Topic" of YouTube's automatic channels; display only. */
+export function artistName(author: string): string {
+  return author.replace(/\s+-\s+topic\s*$/iu, '');
+}

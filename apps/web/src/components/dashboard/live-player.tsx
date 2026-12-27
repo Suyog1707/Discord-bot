@@ -23,7 +23,7 @@ import { TrackRow } from '@/components/ui/track-row';
 import { artworkFor } from '@/lib/artwork';
 import { useRoom, type Room } from '@/lib/player/room-stream';
 import { setTone } from '@/lib/song-tone';
-import { formatDuration } from '@/lib/utils';
+import { artistName, formatDuration } from '@/lib/utils';
 
 export function LivePlayer({
   guildId,
@@ -91,7 +91,7 @@ export function LivePlayer({
                 <span className="line-clamp-3 break-words">{track.title}</span>
               )}
             </h2>
-            <p className="text-muted-foreground truncate">{track.author}</p>
+            <p className="text-muted-foreground truncate">{artistName(track.author)}</p>
           </div>
         </div>
 

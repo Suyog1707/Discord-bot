@@ -14,6 +14,7 @@ import { data } from '@/lib/data';
 import { loadPage } from '@/lib/load-page';
 import type { OverviewPage } from '@/lib/services/overview';
 import type { LiveRoom } from '@/lib/services/rooms';
+import { artistName } from '@/lib/utils';
 
 export const metadata: Metadata = { title: 'Overview' };
 export const dynamic = 'force-dynamic';
@@ -57,7 +58,9 @@ function PlayingNow({ rooms }: { rooms: readonly LiveRoom[] }) {
           <span className="line-clamp-3 text-xl font-semibold leading-tight tracking-tight sm:text-3xl">
             {track?.title}
           </span>
-          <span className="text-muted-foreground truncate">{track?.author}</span>
+          <span className="text-muted-foreground truncate">
+            {track && artistName(track.author)}
+          </span>
           <span className="mt-2 flex items-center gap-1.5 text-sm font-semibold">
             Open room <ArrowRight aria-hidden className="size-4" />
           </span>

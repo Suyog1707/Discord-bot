@@ -22,6 +22,7 @@ import { artworkFor } from '@/lib/artwork';
 import { useRoom } from '@/lib/player/room-stream';
 import type { LiveRoom } from '@/lib/services/rooms';
 import { setTone } from '@/lib/song-tone';
+import { artistName } from '@/lib/utils';
 
 export function MiniPlayer() {
   const pathname = usePathname();
@@ -111,7 +112,7 @@ function MiniPlayerBar({
         <span className="min-w-0">
           <span className="block truncate font-semibold">{track.title}</span>
           <span className="text-muted-foreground block truncate text-sm">
-            {track.author}, {room.name}
+            {artistName(track.author)}, {room.name}
           </span>
         </span>
       </AppLink>

@@ -20,6 +20,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { TrackRow } from '@/components/ui/track-row';
 import type { DislikeView } from '@/lib/services/dislikes';
+import { artistName } from '@/lib/utils';
 
 export type DislikeRow = Omit<DislikeView, 'createdAt'> & { readonly createdAt: Date | string };
 
@@ -156,7 +157,7 @@ export function DislikesManager({
                 onChange={() => {
                   toggle(row.trackKey);
                 }}
-                aria-label={`Select ${row.title} by ${row.author}`}
+                aria-label={`Select ${row.title} by ${artistName(row.author)}`}
               />
             </label>
           }

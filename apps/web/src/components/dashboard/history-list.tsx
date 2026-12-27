@@ -18,6 +18,7 @@ import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { toast } from '@/components/ui/toast';
 import { TrackRow } from '@/components/ui/track-row';
 import type { HistoryEntry } from '@/lib/services/history';
+import { artistName } from '@/lib/utils';
 
 export type HistoryRow = Omit<HistoryEntry, 'playedAt'> & { readonly playedAt: Date | string };
 
@@ -118,7 +119,7 @@ export function HistoryList({
         description={
           asked === null
             ? undefined
-            : `This deletes all your plays of "${asked.row.title}" by ${asked.row.author}, which also lowers the server's play counts. It cannot be undone.`
+            : `This deletes all your plays of "${asked.row.title}" by ${artistName(asked.row.author)}, which also lowers the server's play counts. It cannot be undone.`
         }
         confirmLabel="Remove"
         open={asked?.open === true}

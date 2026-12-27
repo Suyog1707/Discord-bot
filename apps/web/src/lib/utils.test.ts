@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { cn, formatCompactNumber, formatDuration, truncate } from './utils';
+import { artistName, cn, formatCompactNumber, formatDuration, truncate } from './utils';
 
 describe('cn', () => {
   it('merges conditional class names', () => {
@@ -11,6 +11,17 @@ describe('cn', () => {
   it('lets a later Tailwind utility win over an earlier one in the same group', () => {
     expect(cn('p-2', 'p-4')).toBe('p-4');
     expect(cn('text-muted-foreground text-sm', 'text-lg')).toBe('text-muted-foreground text-lg');
+  });
+});
+
+describe('artistName', () => {
+  it.each([
+    ['M83 - Topic', 'M83'],
+    ['A-ha - topic ', 'A-ha'],
+    ['Hot Topic', 'Hot Topic'],
+    ['Topic', 'Topic'],
+  ])('shows %s as %s', (author, shown) => {
+    expect(artistName(author)).toBe(shown);
   });
 });
 
