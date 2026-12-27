@@ -42,6 +42,18 @@ const EXPIRY_SKEW_MS = 60_000;
 /** All the Spotify requests of one import or sync end inside this. */
 const SYNC_DEADLINE_MS = 35_000;
 
+/**
+ * The Spotify list has a bucket of its own: playlist edits don't change it, and
+ * asking Spotify again is slow.
+ */
+const spotifyBucket = (userId: string) => `spotify:${userId}`;
+
+/** The link changed: forget what was read through it. */
+function forgetLink(userId: string): void {
+  clearUserCache(userId);
+  clearUserCache(spotifyBucket(userId));
+}
+
 /* ------------------------------------------------------------------ linking */
 
 export async function completeLink(userId: string, code: string): Promise<void> {
@@ -72,7 +84,7 @@ export async function completeLink(userId: string, code: string): Promise<void> 
       },
     });
   } finally {
-    clearUserCache(userId);
+    forgetLink(userId);
   }
 }
 
@@ -81,7 +93,7 @@ export async function disconnectSpotify(userId: string): Promise<void> {
   try {
     ({ count } = await getDb().spotifyAccount.deleteMany({ where: { userId } }));
   } finally {
-    clearUserCache(userId);
+    forgetLink(userId);
   }
   if (count === 0) throw new NotFoundError('No Spotify account is linked.');
 }
@@ -144,7 +156,7 @@ export async function getValidAccessToken(userId: string): Promise<string> {
   if (accessToken === null || refreshToken === null) {
     // Encryption key rotated since linking — stored tokens are unreadable.
     await db.spotifyAccount.delete({ where: { id: account.id } }).catch(() => undefined);
-    clearUserCache(userId);
+    forgetLink(userId);
     throw new UpstreamError('Your Spotify link expired. Please connect it again.');
   }
 
@@ -207,8 +219,10 @@ export function findSpotifyLink(userId: string): Promise<SpotifyLink | null> {
 
 /** The linked account's playlists on Spotify, cached. */
 function spotifyPlaylists(userId: string, accountId: string) {
-  return cachedForUser(userId, JSON.stringify(['spotify-playlists', accountId]), async () =>
-    listPlaylists(await getValidAccessToken(userId)),
+  return cachedForUser(
+    spotifyBucket(userId),
+    JSON.stringify(['spotify-playlists', accountId]),
+    async () => listPlaylists(await getValidAccessToken(userId)),
   );
 }
 

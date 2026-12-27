@@ -71,7 +71,10 @@ const ids = (page: { items: readonly { id: string }[] }) => page.items.map((item
 
 beforeEach(() => {
   vi.resetAllMocks();
-  for (const user of ['u', 'other']) clearUserCache(user);
+  for (const user of ['u', 'other']) {
+    clearUserCache(user);
+    clearUserCache(`spotify:${user}`);
+  }
   mocks.account.mockResolvedValue(account);
   mocks.findMany.mockResolvedValue([]);
   mocks.listPlaylists.mockResolvedValue([]);
@@ -259,7 +262,7 @@ describe('the playlists page', () => {
     });
 
     vi.useFakeTimers();
-    clearUserCache('u');
+    clearUserCache('spotify:u');
     mocks.listPlaylists.mockImplementation(
       () =>
         new Promise((_resolve, reject) => setTimeout(reject, 5_000, new UpstreamError('Late.'))),

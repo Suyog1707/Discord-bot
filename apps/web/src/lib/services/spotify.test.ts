@@ -6,12 +6,19 @@ const findUnique = vi.fn();
 const updateMany = vi.fn();
 const refreshTokens = vi.fn();
 const findFirst = vi.fn();
+const findMany = vi.fn();
+const upsert = vi.fn();
+const deleteMany = vi.fn();
+const deleteOne = vi.fn();
 const getPlaylistMeta = vi.fn();
 const spotifyGet = vi.fn();
 const syncedPlaylistIfCurrent = vi.fn();
 const syncPlaylistFromSpotify = vi.fn();
 vi.mock('@/lib/spotify/client', () => ({
   listPlaylists: (t: string): Promise<unknown> => listPlaylists(t),
+  exchangeCode: () =>
+    Promise.resolve({ accessToken: 'a', refreshToken: 'r', expiresAt: new Date(), scopes: 'x' }),
+  getProfile: () => Promise.resolve({ id: 'me', display_name: 'Me' }),
   getPlaylistMeta: (...args: unknown[]): unknown => getPlaylistMeta(...args),
   refreshTokens: (...args: unknown[]): unknown => refreshTokens(...args),
   spotifyGet: (...args: unknown[]): unknown => spotifyGet(...args),
@@ -20,16 +27,21 @@ vi.mock('@discord-music/database', () => ({
   syncedPlaylistIfCurrent: (...args: unknown[]): unknown => syncedPlaylistIfCurrent(...args),
   syncPlaylistFromSpotify: (...args: unknown[]): unknown => syncPlaylistFromSpotify(...args),
 }));
-vi.mock('@/lib/crypto', () => ({ decryptToken: (v: string) => v, encryptToken: (v: string) => v }));
+vi.mock('@/lib/crypto', () => ({
+  decryptToken: (v: string) => (v === 'unreadable' ? null : v),
+  encryptToken: (v: string) => v,
+}));
 vi.mock('@/lib/logger', () => ({ getLogger: () => ({ child: () => ({ info: vi.fn() }) }) }));
 vi.mock('@/lib/db', () => ({
   getDb: () => ({
-    spotifyAccount: { findUnique, updateMany },
-    playlist: { findMany: () => Promise.resolve([]), findFirst },
+    spotifyAccount: { findUnique, updateMany, upsert, deleteMany, delete: deleteOne },
+    playlist: { findMany, findFirst },
   }),
 }));
 
 import {
+  completeLink,
+  disconnectSpotify,
   getValidAccessToken,
   importSpotifyItem,
   listImportable,
@@ -50,6 +62,10 @@ const summary = (id: string, owner: string | undefined, collaborative?: boolean)
 beforeEach(() => {
   vi.clearAllMocks();
   clearUserCache('user');
+  clearUserCache('spotify:user');
+  findMany.mockResolvedValue([]);
+  deleteMany.mockResolvedValue({ count: 1 });
+  deleteOne.mockResolvedValue({});
   findUnique.mockResolvedValue({
     id: 'a',
     spotifyId: 'me',
@@ -182,14 +198,34 @@ describe('import and sync', () => {
     await expect(importSpotifyItem('user', 'sp')).rejects.toThrow(/^Try again\.$/u);
   });
 
-  it('forgets the cached list after a sync, however it ended', async () => {
-    listPlaylists.mockResolvedValue([]);
+  it('keeps the Spotify list after a sync, with fresh saved copies', async () => {
+    listPlaylists.mockResolvedValue([summary('sp', 'me')]);
     await listImportable('user');
-    await listImportable('user');
-    expect(listPlaylists).toHaveBeenCalledTimes(1);
 
     syncPlaylistFromSpotify.mockRejectedValueOnce(new Error('down'));
     await expect(importSpotifyItem('user', 'sp')).rejects.toThrow('down');
+    await importSpotifyItem('user', 'sp');
+    findMany.mockResolvedValue([{ id: 'p', spotifyId: 'sp' }]);
+    const items = await listImportable('user');
+
+    expect(items.find((i) => i.spotifyId === 'sp')?.importedPlaylistId).toBe('p');
+    expect(listPlaylists).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['linking', () => completeLink('user', 'code')],
+    ['disconnecting', () => disconnectSpotify('user')],
+    [
+      'a refused token',
+      async () => {
+        findUnique.mockResolvedValueOnce({ id: 'a', accessToken: 'unreadable', refreshToken: 'r' });
+        await expect(getValidAccessToken('user')).rejects.toThrow('connect it again');
+      },
+    ],
+  ])('asks Spotify again after %s', async (_name, change) => {
+    listPlaylists.mockResolvedValue([]);
+    await listImportable('user');
+    await change();
     await listImportable('user');
     expect(listPlaylists).toHaveBeenCalledTimes(2);
   });

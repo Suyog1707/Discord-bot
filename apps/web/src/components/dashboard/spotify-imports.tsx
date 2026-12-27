@@ -1,7 +1,7 @@
 'use client';
 
 import { useRouter } from 'next/navigation';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type FocusEvent } from 'react';
 
 import type { ApiResponse } from '@discord-music/shared';
 
@@ -26,16 +26,21 @@ type Asked =
   | { status: 'done'; items: readonly Item[] }
   | { status: 'failed'; message: string };
 
-/** Asks Spotify from the browser when the server did not wait for the answer. */
-function useAskedImports(slow: boolean) {
+/**
+ * Asks Spotify from the browser when the server did not wait for the answer, and
+ * again whenever the server sends a new `imports` that is still slow. The rows
+ * of the last answer stay until the next one arrives.
+ */
+function useAskedImports(imports: NonNullable<Spotify['imports']>) {
   const [asked, setAsked] = useState<Asked>({ status: 'loading' });
   const [round, setRound] = useState(0);
-  const have = asked.status === 'done';
 
   useEffect(() => {
-    if (!slow || have) return;
+    // Kept for when a later render finds Spotify slow.
+    if (imports.status === 'ready') setAsked({ status: 'done', items: imports.items });
+    if (imports.status !== 'slow') return;
     const abort = new AbortController();
-    setAsked({ status: 'loading' });
+    setAsked((old) => (old.status === 'done' ? old : { status: 'loading' }));
     void (async () => {
       let next: Asked = { status: 'failed', message: LOAD_FAILED };
       try {
@@ -47,17 +52,74 @@ function useAskedImports(slow: boolean) {
       } catch {
         // Offline, or an answer that is not JSON.
       }
-      if (!abort.signal.aborted) setAsked(next);
+      if (abort.signal.aborted) return;
+      setAsked((old) => (next.status === 'failed' && old.status === 'done' ? old : next));
     })();
     return () => {
       abort.abort();
     };
-  }, [slow, have, round]);
+  }, [imports, round]);
 
   const retry = () => {
     setRound((n) => n + 1);
   };
-  return [asked, retry] as const;
+  /** An imported row goes at once; the next answer replaces the list anyway. */
+  const drop = (spotifyId: string) => {
+    setAsked((old) =>
+      old.status === 'done'
+        ? { status: 'done', items: old.items.filter((item) => item.spotifyId !== spotifyId) }
+        : old,
+    );
+  };
+  return { asked, retry, drop };
+}
+
+const rowButtons = (root: HTMLElement | null) => [
+  ...(root?.querySelectorAll<HTMLButtonElement>('[data-import]') ?? []),
+];
+
+/**
+ * Rows and buttons here come and go with the answers. When the one with keyboard
+ * focus goes, focus moves to the row now in its place, or else to the list.
+ */
+function useKeptFocus() {
+  const root = useRef<HTMLDivElement>(null);
+  const held = useRef<{ element: HTMLElement; row: number } | null>(null);
+
+  useLayoutEffect(() => {
+    const last = held.current;
+    if (last === null) return;
+    const buttons = rowButtons(root.current);
+    if (last.element.isConnected) {
+      // Rows above may have gone since it was focused.
+      last.row = buttons.indexOf(last.element as HTMLButtonElement);
+      return;
+    }
+    held.current = null;
+    if (document.activeElement !== document.body) return;
+    const near =
+      last.row < 0
+        ? undefined
+        : [...buttons.slice(last.row), ...buttons.slice(0, last.row).reverse()].find(
+            (button) => !button.disabled,
+          );
+    // Somebody may have scrolled on while the import ran.
+    (near ?? root.current)?.focus({ preventScroll: true });
+  });
+
+  return {
+    ref: root,
+    onFocus: ({ target }: FocusEvent<HTMLElement>) => {
+      held.current = {
+        element: target,
+        row: rowButtons(root.current).indexOf(target as HTMLButtonElement),
+      };
+    },
+    onBlur: ({ currentTarget, relatedTarget }: FocusEvent<HTMLElement>) => {
+      // No target can mean the element was removed, so only a move away counts.
+      if (relatedTarget !== null && !currentTarget.contains(relatedTarget)) held.current = null;
+    },
+  };
 }
 
 function Row({
@@ -131,92 +193,80 @@ function ImportList({
   action: ImportAction;
 }) {
   const router = useRouter();
-  const [asked, retry] = useAskedImports(imports.status === 'slow');
-  const [imported, setImported] = useState<ReadonlySet<string>>(new Set());
+  const { asked, retry, drop } = useAskedImports(imports);
   const [all, setAll] = useState(false);
-  const list = useRef<HTMLDivElement>(null);
+  const kept = useKeptFocus();
   const showedAll = useRef(false);
 
   // The "Show all" button goes away, so move on to the first row it revealed.
   useEffect(() => {
     if (!all || showedAll.current) return;
     showedAll.current = true;
-    list.current?.querySelectorAll<HTMLElement>('[data-import]').item(FIRST).focus();
-  }, [all]);
+    rowButtons(kept.ref.current)[FIRST]?.focus();
+  }, [all, kept.ref]);
 
-  if (imports.status === 'failed') {
+  const content = () => {
+    if (imports.status === 'failed') {
+      return (
+        <Failed
+          message={imports.message}
+          retry={() => {
+            router.refresh();
+          }}
+        />
+      );
+    }
+    if (imports.status === 'slow' && asked.status === 'failed') {
+      return <Failed message={asked.message} retry={retry} />;
+    }
+    if (imports.status === 'slow' && asked.status !== 'done') {
+      return (
+        <div role="status" className="flex w-full flex-col gap-3">
+          <span className="sr-only">Loading your Spotify playlists…</span>
+          <Skeleton className="h-11 w-full" />
+          <Skeleton className="h-11 w-full" />
+        </div>
+      );
+    }
+    const source =
+      imports.status === 'ready' ? imports.items : asked.status === 'done' ? asked.items : [];
+    const items = source.filter((item) => item.importedPlaylistId === null);
     return (
-      <Failed
-        message={imports.message}
-        retry={() => {
-          router.refresh();
-        }}
-      />
+      <>
+        {items.length === 0 ? (
+          <p className="text-muted-foreground">All your Spotify playlists are already imported.</p>
+        ) : (
+          <ul className="grid w-full grid-cols-1 gap-x-10 gap-y-3 lg:grid-cols-2">
+            {(all ? items : items.slice(0, FIRST)).map((item) => (
+              <Row
+                key={item.spotifyId}
+                item={item}
+                action={action}
+                onImported={() => {
+                  drop(item.spotifyId);
+                }}
+              />
+            ))}
+          </ul>
+        )}
+        {!all && items.length > FIRST && (
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => {
+              setAll(true);
+            }}
+          >
+            Show all {String(items.length)}
+          </Button>
+        )}
+      </>
     );
-  }
-
-  let items: readonly Item[];
-  if (imports.status === 'ready') {
-    items = imports.items;
-  } else if (asked.status === 'done') {
-    // This copy is not refreshed by the server, so imported rows are dropped here.
-    items = asked.items.filter((item) => !imported.has(item.spotifyId));
-  } else if (asked.status === 'failed') {
-    return <Failed message={asked.message} retry={retry} />;
-  } else {
-    return (
-      <div role="status" className="flex flex-col gap-3">
-        <span className="sr-only">Loading your Spotify playlists…</span>
-        <Skeleton className="h-11 w-full" />
-        <Skeleton className="h-11 w-full" />
-      </div>
-    );
-  }
-  items = items.filter((item) => item.importedPlaylistId === null);
-  const shown = all ? items : items.slice(0, FIRST);
-
-  /** Keep keyboard focus nearby when the row with it is about to go. */
-  const moveOn = (spotifyId: string) => {
-    setImported((old) => new Set(old).add(spotifyId));
-    const active = document.activeElement;
-    const buttons = [...(list.current?.querySelectorAll<HTMLButtonElement>('[data-import]') ?? [])];
-    const at = shown.findIndex((item) => item.spotifyId === spotifyId);
-    if (active !== document.body && active !== buttons[at]) return;
-    const next = [...buttons.slice(at + 1), ...buttons.slice(0, at).reverse()].find(
-      (button) => !button.disabled,
-    );
-    (next ?? list.current)?.focus();
   };
 
   return (
-    <div ref={list} tabIndex={-1} className="flex flex-col items-start gap-3">
-      {items.length === 0 ? (
-        <p className="text-muted-foreground">All your Spotify playlists are already imported.</p>
-      ) : (
-        <ul className="grid w-full grid-cols-1 gap-x-10 gap-y-3 lg:grid-cols-2">
-          {shown.map((item) => (
-            <Row
-              key={item.spotifyId}
-              item={item}
-              action={action}
-              onImported={() => {
-                moveOn(item.spotifyId);
-              }}
-            />
-          ))}
-        </ul>
-      )}
-      {!all && items.length > FIRST && (
-        <Button
-          type="button"
-          variant="outline"
-          onClick={() => {
-            setAll(true);
-          }}
-        >
-          Show all {String(items.length)}
-        </Button>
-      )}
+    <div {...kept} tabIndex={-1} className="flex flex-col items-start gap-3">
+      {content()}
     </div>
   );
 }
