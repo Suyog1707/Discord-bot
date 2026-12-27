@@ -18,7 +18,6 @@ import { IconButton, TransportButtons } from '@/components/dashboard/player-butt
 import { AppLink } from '@/components/navigation/app-link';
 import { ProgressBar } from '@/components/progress-bar';
 import { Select } from '@/components/ui/select';
-import { toast } from '@/components/ui/toast';
 import { artworkFor } from '@/lib/artwork';
 import { useRoom } from '@/lib/player/room-stream';
 import type { LiveRoom } from '@/lib/services/rooms';
@@ -75,18 +74,14 @@ function MiniPlayerBar({
   rooms: readonly LiveRoom[];
   choose: (voiceChannelId: string) => void;
 }) {
-  const { state, positionMs, error, send, dislike } = useRoom(
+  const { state, positionMs, send, dislike } = useRoom(
     room.guildId,
     room.voiceChannelId,
     room.state,
+    room.name,
   );
   const track = state?.current ?? null;
   const cover = track === null ? null : artworkFor(track);
-
-  // Only the player that sent a command gets its error, so none is told twice.
-  useEffect(() => {
-    if (error !== null) toast.error(error);
-  }, [error]);
 
   useEffect(() => {
     setTone('player', cover);

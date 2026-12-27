@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { PlayerSnapshot } from '@discord-music/shared';
@@ -6,9 +6,8 @@ import type { PlayerSnapshot } from '@discord-music/shared';
 import { MiniPlayer } from './mini-player';
 
 const mocks = vi.hoisted(() => ({
-  error: null as string | null,
   dislike: vi.fn(),
-  toastError: vi.fn(),
+  useRoomName: vi.fn(),
 }));
 
 vi.mock('next/navigation', () => ({
@@ -16,16 +15,11 @@ vi.mock('next/navigation', () => ({
   useSearchParams: () => new URLSearchParams(),
 }));
 vi.mock('@/lib/player/room-stream', () => ({
-  useRoom: (_guild: string, _room: string, state: PlayerSnapshot) => ({
-    state,
-    live: true,
-    positionMs: 0,
-    error: mocks.error,
-    send: vi.fn(),
-    dislike: mocks.dislike,
-  }),
+  useRoom: (_guild: string, _room: string, state: PlayerSnapshot, name: string) => {
+    mocks.useRoomName(name);
+    return { state, live: true, positionMs: 0, send: vi.fn(), dislike: mocks.dislike };
+  },
 }));
-vi.mock('@/components/ui/toast', () => ({ toast: { error: mocks.toastError } }));
 
 const track = (title: string) => ({
   title,
@@ -58,9 +52,7 @@ beforeAll(() => {
 });
 
 beforeEach(() => {
-  mocks.error = null;
   mocks.dislike.mockClear();
-  mocks.toastError.mockClear();
   vi.stubGlobal(
     'ResizeObserver',
     class {
@@ -120,13 +112,10 @@ describe('MiniPlayer', () => {
     );
   });
 
-  it('toasts a failed command and keeps the artist and room', async () => {
-    mocks.error = 'No bot answered';
+  it('tells the room which name to use when a command fails', async () => {
     serve([lounge]);
     render(<MiniPlayer />);
     expect(await screen.findByText('M83, Lounge')).toBeInTheDocument();
-    await waitFor(() => {
-      expect(mocks.toastError).toHaveBeenCalledExactlyOnceWith('No bot answered');
-    });
+    expect(mocks.useRoomName).toHaveBeenLastCalledWith('Lounge');
   });
 });

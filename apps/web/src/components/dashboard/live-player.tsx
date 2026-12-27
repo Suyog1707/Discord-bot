@@ -12,12 +12,14 @@ import { useEffect, useState } from 'react';
 import type { PlayerSnapshot } from '@discord-music/shared';
 
 import { Cover } from '@/components/cover';
-import { Command, EmptyState } from '@/components/dashboard/page-header';
+import { Command } from '@/components/dashboard/page-header';
 import { IconButton, QueueButtons, TransportButtons } from '@/components/dashboard/player-buttons';
-import { TrackRow } from '@/components/dashboard/track-row';
 import { Equalizer } from '@/components/equalizer';
 import { ProgressBar } from '@/components/progress-bar';
 import { Badge } from '@/components/ui/badge';
+import { EmptyState } from '@/components/ui/empty-state';
+import { Slider } from '@/components/ui/slider';
+import { TrackRow } from '@/components/ui/track-row';
 import { artworkFor } from '@/lib/artwork';
 import { useRoom, type Room } from '@/lib/player/room-stream';
 import { setTone } from '@/lib/song-tone';
@@ -35,8 +37,8 @@ export function LivePlayer({
   name: string;
   initial: PlayerSnapshot | null;
 }) {
-  const room = useRoom(guildId, voiceChannelId, initial);
-  const { state, live, positionMs, error, send } = room;
+  const room = useRoom(guildId, voiceChannelId, initial, name);
+  const { state, live, positionMs, send } = room;
   const track = state?.current ?? null;
   const cover = track === null ? null : artworkFor(track);
 
@@ -62,24 +64,31 @@ export function LivePlayer({
     <div className="flex flex-col gap-8">
       <section aria-label="Now playing" className="flex flex-col gap-5">
         <div className="grid grid-cols-[6.5rem_minmax(0,1fr)] items-end gap-5 md:grid-cols-[minmax(9rem,16rem)_minmax(0,1fr)] md:gap-8">
-          <Cover url={cover} className="h-auto w-full rounded-xl shadow-2xl shadow-black/25" />
+          <Cover
+            url={cover}
+            uri={track.uri}
+            className="h-auto w-full rounded-xl shadow-2xl shadow-black/25"
+          />
           <div className="flex min-w-0 flex-col gap-2">
-            <p className="text-muted-foreground flex items-center gap-2">
+            <p className="text-muted-foreground flex min-w-0 items-center gap-2">
               <Equalizer playing={live && !state.paused} />
-              {!live ? 'Connecting to' : state.paused ? 'Paused in' : 'Live in'} {name}
+              <span className="min-w-0 break-words">
+                {!live ? 'Connecting to' : state.paused ? 'Paused in' : 'Live in'} {name}
+              </span>
             </p>
-            <h2 className="line-clamp-3 break-words text-2xl font-semibold leading-tight tracking-tight md:text-4xl">
+            <h2 className="relative flex min-h-11 flex-col justify-center text-2xl font-semibold leading-tight tracking-tight md:text-4xl">
               {track.uri !== null ? (
+                // The link clips itself and is not positioned, so its touch area is not clipped.
                 <a
                   href={track.uri}
                   target="_blank"
                   rel="noreferrer noopener"
-                  className="underline-offset-4 hover:underline"
+                  className="md:pointer-fine:after:hidden line-clamp-3 w-fit max-w-full break-words underline-offset-4 after:absolute after:inset-0 hover:underline"
                 >
                   {track.title}
                 </a>
               ) : (
-                track.title
+                <span className="line-clamp-3 break-words">{track.title}</span>
               )}
             </h2>
             <p className="text-muted-foreground truncate">{track.author}</p>
@@ -103,12 +112,6 @@ export function LivePlayer({
           <QueueButtons state={state} send={send} dislike={room.dislike} />
           <VolumeSlider volume={state.volume} send={send} />
         </div>
-
-        {error !== null && (
-          <p role="alert" className="text-destructive text-sm">
-            {error}
-          </p>
-        )}
 
         <div className="flex flex-wrap gap-1.5">
           <Badge variant="outline" className="capitalize">
@@ -146,12 +149,9 @@ export function LivePlayer({
                 author={upcoming.author}
                 uri={upcoming.uri}
                 cover={artworkFor(upcoming)}
-                meta={
-                  <>
-                    <span>{upcoming.requestedByName}</span>
-                    <span>{upcoming.isStream ? 'Live' : formatDuration(upcoming.durationMs)}</span>
-                  </>
-                }
+                meta={<span>{upcoming.requestedByName}</span>}
+                durationMs={upcoming.durationMs}
+                isStream={upcoming.isStream}
                 action={
                   <>
                     <IconButton
@@ -188,28 +188,20 @@ function VolumeSlider({ volume, send }: { volume: number; send: Room['send'] }) 
     setDraft(null);
   }, [volume]);
 
-  const shown = draft ?? volume;
-  const commit = () => {
-    if (draft !== null && draft !== volume) send({ action: 'volume', volume: draft });
-  };
   return (
-    <label className="text-muted-foreground flex w-full items-center gap-3 md:ml-auto md:w-56">
+    <div className="text-muted-foreground flex min-h-11 w-full items-center gap-3 md:ml-auto md:w-56">
       <Volume2 aria-hidden className="size-5 shrink-0" />
-      <input
-        type="range"
-        min={0}
-        max={200}
-        value={shown}
+      <Slider
         aria-label="Volume percent"
-        className="accent-song h-11 min-w-0 flex-1 cursor-pointer"
-        onChange={(event) => {
-          setDraft(event.target.valueAsNumber);
+        className="min-w-0 flex-1"
+        max={200}
+        suffix="%"
+        value={draft ?? volume}
+        onValueChange={setDraft}
+        onValueCommit={(next) => {
+          if (next !== volume) send({ action: 'volume', volume: next });
         }}
-        onPointerUp={commit}
-        onKeyUp={commit}
-        onBlur={commit}
       />
-      <span className="w-11 text-right text-sm tabular-nums">{String(shown)}%</span>
-    </label>
+    </div>
   );
 }

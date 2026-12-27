@@ -1,0 +1,90 @@
+import { fireEvent, render, screen } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { LivePlayer } from './live-player';
+
+const mocks = vi.hoisted(() => ({
+  send: vi.fn(),
+  volume: 150,
+  uri: null as string | null,
+}));
+
+vi.mock('@/lib/player/room-stream', () => ({
+  useRoom: () => ({
+    state: {
+      current: {
+        title: 'Song',
+        author: 'Artist',
+        uri: mocks.uri,
+        artworkUrl: null,
+        isStream: false,
+        durationMs: 1000,
+        source: 'queue',
+        requestedByName: 'me',
+      },
+      volume: mocks.volume,
+      paused: false,
+      loopMode: 'off',
+      upcoming: [],
+      upcomingTotal: 0,
+    },
+    live: true,
+    positionMs: 0,
+    send: mocks.send,
+    dislike: vi.fn(),
+  }),
+}));
+vi.mock('@/lib/song-tone', () => ({ setTone: vi.fn() }));
+
+const player = () => <LivePlayer guildId="g" voiceChannelId="v" name="Room 1" initial={null} />;
+const slider = () => screen.getByRole('slider', { name: 'Volume percent' });
+
+beforeEach(() => {
+  mocks.send.mockReset();
+  mocks.volume = 150;
+  mocks.uri = null;
+});
+
+describe('LivePlayer', () => {
+  it('sends the volume once, when let go, and follows the bot afterwards', () => {
+    const { rerender } = render(player());
+    expect(slider()).toHaveAttribute('max', '200');
+    fireEvent.change(slider(), { target: { value: '120' } });
+    fireEvent.change(slider(), { target: { value: '90' } });
+    expect(mocks.send).not.toHaveBeenCalled();
+    fireEvent.pointerUp(slider());
+    fireEvent.blur(slider());
+    expect(mocks.send.mock.calls).toEqual([[{ action: 'volume', volume: 90 }]]);
+    mocks.volume = 40;
+    rerender(player());
+    expect(slider()).toHaveValue('40');
+  });
+
+  it('shows the YouTube thumbnail of a song without artwork', () => {
+    mocks.uri = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
+    const { container } = render(player());
+    expect(container.querySelector('img')?.getAttribute('src')).toContain('dQw4w9WgXcQ');
+  });
+
+  it('gives the title link a touch area the clamp cannot cut', () => {
+    mocks.uri = 'https://open.spotify.com/track/1';
+    render(player());
+    const link = screen.getByRole('link', { name: 'Song' });
+    expect(link).toHaveClass('after:absolute', 'after:inset-0', 'line-clamp-3');
+    expect(link).not.toHaveClass('relative');
+    expect(link.parentElement).toHaveClass('relative', 'min-h-11');
+    expect(link.parentElement).not.toHaveClass('line-clamp-3');
+  });
+
+  it('names the dislike button as the mini player does', () => {
+    render(player());
+    expect(
+      screen.getByRole('button', { name: 'Dislike: never recommend this song to me again' }),
+    ).toBeInTheDocument();
+  });
+
+  it('lets a long room name wrap', () => {
+    render(<LivePlayer guildId="g" voiceChannelId="v" name={'x'.repeat(100)} initial={null} />);
+    expect(screen.getByText(/Live in x+/)).toHaveClass('min-w-0', 'break-words');
+  });
+});

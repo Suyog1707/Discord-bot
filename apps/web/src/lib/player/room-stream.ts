@@ -12,7 +12,7 @@
  * room, and each open stream costs the server a Redis connection. A hidden tab
  * closes its stream, since nobody is looking.
  */
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import type {
   ApiResponse,
@@ -20,6 +20,8 @@ import type {
   PlayerSnapshot,
   TrackSnapshot,
 } from '@discord-music/shared';
+
+import { toast } from '@/components/ui/toast';
 
 export type PlayerCommandInput =
   | { action: 'pause' | 'resume' | 'skip' | 'stop' | 'shuffle' | 'previous' }
@@ -114,7 +116,6 @@ export interface Room {
   readonly state: PlayerSnapshot | null;
   readonly live: boolean;
   readonly positionMs: number;
-  readonly error: string | null;
   readonly send: (command: PlayerCommandInput) => void;
   /**
    * "Not like this song": a listener preference rather than server control, so
@@ -129,24 +130,42 @@ export function useRoom(
   guildId: string,
   voiceChannelId: string,
   initial: PlayerSnapshot | null,
+  /** Used to say which room failed once this player has moved on or gone. */
+  name?: string,
 ): Room {
-  const [snapshot, setSnapshot] = useState(() => ({ state: initial, receivedAt: Date.now() }));
+  const url = `/api/server/${guildId}/events?room=${encodeURIComponent(voiceChannelId)}`;
+  const [snapshot, setSnapshot] = useState(() => ({
+    url,
+    state: initial,
+    receivedAt: Date.now(),
+  }));
   const [live, setLive] = useState(false);
   const [now, setNow] = useState(() => Date.now());
-  const [error, setError] = useState<string | null>(null);
+  /** The room on screen; null once unmounted. */
+  const shown = useRef<string | null>(null);
+
+  // Another room starts from its own seed, never from the last room's state.
+  if (snapshot.url !== url) {
+    setSnapshot({ url, state: initial, receivedAt: Date.now() });
+    setLive(false);
+  }
+
+  useEffect(() => {
+    shown.current = url;
+    return () => {
+      shown.current = null;
+    };
+  }, [url]);
 
   useEffect(
     () =>
-      follow(
-        `/api/server/${guildId}/events?room=${encodeURIComponent(voiceChannelId)}`,
-        (update) => {
-          setLive(update.live);
-          if (update.snapshot === undefined) return;
-          setSnapshot(update.snapshot);
-          setNow(update.snapshot.receivedAt);
-        },
-      ),
-    [guildId, voiceChannelId],
+      follow(url, (update) => {
+        setLive(update.live);
+        if (update.snapshot === undefined) return;
+        setSnapshot({ url, ...update.snapshot });
+        setNow(update.snapshot.receivedAt);
+      }),
+    [url],
   );
 
   const { state, receivedAt } = snapshot;
@@ -161,32 +180,42 @@ export function useRoom(
     };
   }, [ticking]);
 
+  /** Every failed command is told here, once, whichever players show the room. */
+  const run = useCallback(
+    (path: string, body: unknown) => {
+      void post(path, body).then((message) => {
+        if (message === null) return;
+        const gone = shown.current !== url;
+        toast.error(gone && name !== undefined ? `${name}: ${message}` : message);
+      });
+    },
+    [url, name],
+  );
+
   const send = useCallback(
     (command: PlayerCommandInput) => {
-      setError(null);
       // The room travels with every command; the bot routes on it.
-      void post(`/api/player/${guildId}`, { ...command, voiceChannelId }).then(setError);
+      run(`/api/player/${guildId}`, { ...command, voiceChannelId });
     },
-    [guildId, voiceChannelId],
+    [run, guildId, voiceChannelId],
   );
 
   const dislike = useCallback(
     (track: TrackSnapshot) => {
-      setError(null);
-      void post('/api/user/dislikes', {
+      run('/api/user/dislikes', {
         title: track.title,
         author: track.author,
         trackKey: track.trackKey,
         guildId,
         voiceChannelId,
         skipIfPlaying: true,
-      }).then(setError);
+      });
     },
-    [guildId, voiceChannelId],
+    [run, guildId, voiceChannelId],
   );
 
   const elapsed = (state?.positionMs ?? 0) + (ticking ? Math.max(now - receivedAt, 0) : 0);
   const positionMs = Math.min(elapsed, state?.current?.durationMs ?? 0);
 
-  return { state, live, positionMs, error, send, dislike };
+  return { state, live, positionMs, send, dislike };
 }

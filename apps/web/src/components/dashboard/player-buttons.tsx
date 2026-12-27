@@ -115,7 +115,7 @@ export function QueueButtons({
       {current !== null && (
         <IconButton
           icon={ThumbsDown}
-          label="Not like: never recommend this song to me again"
+          label="Dislike: never recommend this song to me again"
           onClick={() => {
             dislike(current);
           }}
