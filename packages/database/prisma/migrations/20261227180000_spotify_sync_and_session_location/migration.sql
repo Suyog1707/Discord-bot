@@ -12,5 +12,9 @@ WHERE playlist."id" = track."playlistId"
   AND track."identifier" LIKE 'spotify:track:%'
   AND track."encoded" = '';
 
+-- Songs removed by hand before this release come back on the next sync only if
+-- that sync compares the songs, so forget which version was seen last.
+UPDATE "playlists" SET "spotifySnapshotId" = NULL WHERE "spotifySnapshotId" IS NOT NULL;
+
 -- Rough place of a sign-in. Sessions from before this stay unknown.
 ALTER TABLE "sessions" ADD COLUMN "location" TEXT;
