@@ -63,20 +63,20 @@ bots="bot-main bot-player-2 bot-player-3 bot-player-4 bot-player-5"
 ```
 
 Leave out of `bots` any player that `COMPOSE_PROFILES` in `.env` does not turn
-on, and leave out `scaler` below if that profile is off. `dc config --services`
+on, and leave out `scaler` everywhere below if that profile is off. `dc config --services`
 lists what is on.
 
 ### 2. Back up the database
 
 ```bash
-umask 077
-mkdir -p /root/tesseract-backups
-backup() {
+mkdir -p -m 700 /root/tesseract-backups
+backup() (
+  umask 077   # only in here: other files must stay readable for the containers
   dc exec -T postgres sh -c 'exec pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
     --format=custom --no-owner --no-acl' > "/root/tesseract-backups/$1.dump" &&
     dc exec -T postgres pg_restore --list < "/root/tesseract-backups/$1.dump" > /dev/null &&
     echo "backup $1 is readable"
-}
+)
 backup "$release-before"
 ```
 
@@ -86,12 +86,28 @@ well as the data, so it can be restored in place; the dump of
 
 ### 3. Keep the old images and build the new ones
 
-The bots keep playing during this step.
+The bots keep playing during this step. The image each container really runs is
+the one to keep; `:latest` can already be a newer one after an attempt that was
+given up.
 
 ```bash
-for service in web-backend postgres-migrate scaler $bots; do
-  docker tag "discord-music-$service:latest" "discord-music-$service:before-$release"
+container_of() {   # the service's own container, not one left by "dc run"
+  docker ps -aq --filter label=com.docker.compose.project=discord-music \
+    --filter "label=com.docker.compose.service=$1" \
+    --filter label=com.docker.compose.oneoff=False
+}
+for service in web-backend scaler $bots; do
+  docker tag "$(docker inspect -f '{{.Image}}' "$(container_of "$service")")" \
+    "discord-music-$service:before-$release"
 done
+docker images --filter "reference=discord-music-*:before-$release"
+```
+
+Go on only when there was no error and the list has seven lines, one for each
+service. Building moves `:latest`, so an image without a `before-` tag can be
+lost for a rollback.
+
+```bash
 dc build web-backend postgres-migrate scaler $bots
 ```
 
@@ -120,16 +136,36 @@ It must end with "All migrations have been successfully applied" or "No pending
 migrations to apply".
 
 **If it fails**, nothing was changed, but Prisma refuses every later migration
-until the failed one is cleared. Find out what held the tables, then clear it
-and run the migration again:
+until the failed one is cleared. "Lock timeout" means something still used the
+tables for about half a minute: a container that was not stopped, or a backup
+that was still running. This lists what is connected:
+
+```bash
+dc exec -T postgres sh -c 'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "
+  SELECT pid, client_addr, state, xact_start, left(query, 80) AS query
+  FROM pg_stat_activity
+  WHERE datname = current_database() AND pid <> pg_backend_pid()
+  ORDER BY xact_start"'
+```
+
+Stop what holds them, clear the failed migration, and run it again:
 
 ```bash
 dc run --rm --no-deps postgres-migrate pnpm --filter @discord-music/database \
-  exec prisma migrate resolve --rolled-back <name of the failed migration>
+  exec prisma migrate resolve --rolled-back 20261227180000_spotify_sync_and_session_location
+dc run --rm --no-deps postgres-migrate
 ```
 
-To give up instead, clear it the same way and start the old containers, which
-still exist: `dc start web-backend $bots`, then `dc start scaler`.
+To give up instead, clear the failed migration with the first of those two
+commands, then start the old containers, which still exist:
+
+```bash
+for service in web-backend scaler $bots; do
+  docker tag "discord-music-$service:before-$release" "discord-music-$service:latest"
+done
+dc start web-backend $bots
+dc start scaler
+```
 
 **After a rollback only:** if old containers have run since the database was
 migrated, run the [repair](#repairing-playlists-after-a-rollback) now, while
@@ -183,7 +219,7 @@ new server until then, because operations were only added.
    ```bash
    dc stop scaler
    dc stop web-backend $bots
-   for service in web-backend postgres-migrate scaler $bots; do
+   for service in web-backend scaler $bots; do
      docker tag "discord-music-$service:before-$release" "discord-music-$service:latest"
    done
    dc up -d --no-build
@@ -192,7 +228,7 @@ new server until then, because operations were only added.
 3. If the description of a command changed, register the old ones with step 7.
 
 Leave the database migrated. The old code works on it, because the migration
-only adds columns, and an old `postgres-migrate` finds nothing to do.
+only adds columns, and `postgres-migrate` finds nothing to do.
 
 While the old code runs, **do not import or re-sync Spotify playlists**, on the
 website or with `/spotify`: the old sync deletes the songs people added
