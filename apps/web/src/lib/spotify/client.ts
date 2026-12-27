@@ -8,7 +8,7 @@ import 'server-only';
  */
 import {
   UpstreamError,
-  spotifyTrack,
+  fetchSpotify,
   spotifyApiUrl,
   spotifyRequestError,
 } from '@discord-music/shared';
@@ -17,6 +17,11 @@ import { getEnv } from '@/lib/env';
 import { publicUrl } from '@/lib/public-origin';
 
 const ACCOUNTS_BASE = 'https://accounts.spotify.com';
+
+/** Reads for a page: its data call has to end inside 15 seconds. */
+const READ_DEADLINE_MS = 8_000;
+/** The longest one request may take, however far off the deadline is. */
+const ATTEMPT_TIMEOUT_MS = 10_000;
 
 /** Read-only scopes: playlists plus (optional at use) the user's library. */
 export const SPOTIFY_SCOPES = 'playlist-read-private playlist-read-collaborative user-library-read';
@@ -78,16 +83,22 @@ async function tokenRequest(body: URLSearchParams): Promise<{
   scope?: string;
 }> {
   const { id, secret } = credentials();
-  const response = await fetch(`${ACCOUNTS_BASE}/api/token`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Basic ${Buffer.from(`${id}:${secret}`).toString('base64')}`,
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
-    body,
-    signal: AbortSignal.timeout(10_000),
-  });
-  const responseText = await response.text();
+  let response: Response;
+  let responseText: string;
+  try {
+    response = await fetch(`${ACCOUNTS_BASE}/api/token`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${Buffer.from(`${id}:${secret}`).toString('base64')}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body,
+      signal: AbortSignal.timeout(ATTEMPT_TIMEOUT_MS),
+    });
+    responseText = await response.text();
+  } catch (error) {
+    throw unanswered(error);
+  }
 
   if (!response.ok) {
     console.error('Spotify token request failed:', {
@@ -133,14 +144,47 @@ export async function refreshTokens(refreshToken: string): Promise<SpotifyTokens
   };
 }
 
+const tooSlow = (cause?: unknown): UpstreamError =>
+  new UpstreamError('Spotify took too long to answer. Try again shortly.', { cause });
+
+/** A request that got no answer: timed out, or never reached Spotify. */
+function unanswered(error: unknown): UpstreamError {
+  if (error instanceof UpstreamError) return error;
+  return (error as { name?: unknown } | null)?.name === 'TimeoutError'
+    ? tooSlow(error)
+    : new UpstreamError('Could not reach Spotify. Try again shortly.', { cause: error });
+}
+
 /* ------------------------------------------------------------- API reads */
 
-async function apiGet<T>(accessToken: string, path: string): Promise<T> {
-  const response = await fetch(spotifyApiUrl(path.startsWith('/') ? `/v1${path}` : path), {
-    headers: { Authorization: `Bearer ${accessToken}` },
-    signal: AbortSignal.timeout(10_000),
-  });
-  const responseText = await response.text();
+/**
+ * An authorised GET of an API path or a `next` URL, waiting out rate limits.
+ *
+ * @param deadline - Epoch ms. No request starts after it, and none runs past it.
+ */
+export async function spotifyGet<T>(
+  accessToken: string,
+  path: string,
+  deadline: number = Date.now() + READ_DEADLINE_MS,
+): Promise<T> {
+  const url = spotifyApiUrl(path.startsWith('/') ? `/v1${path}` : path);
+  const send = (): Promise<Response> => {
+    const left = deadline - Date.now();
+    if (left <= 0) throw tooSlow();
+    return fetch(url, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(Math.min(left, ATTEMPT_TIMEOUT_MS)),
+    });
+  };
+
+  let response: Response;
+  let responseText: string;
+  try {
+    response = await fetchSpotify(send, deadline);
+    responseText = await response.text();
+  } catch (error) {
+    throw unanswered(error);
+  }
 
   if (!response.ok) {
     console.error('Spotify API request failed:', {
@@ -150,7 +194,12 @@ async function apiGet<T>(accessToken: string, path: string): Promise<T> {
     throw spotifyRequestError(response.status, response.headers.get('retry-after'));
   }
 
-  return JSON.parse(responseText) as T;
+  try {
+    return JSON.parse(responseText) as T;
+  } catch {
+    // The parse error quotes the body, so it is not kept as the cause.
+    throw new UpstreamError('Spotify sent an unreadable answer. Try again shortly.');
+  }
 }
 
 export interface SpotifyProfile {
@@ -160,7 +209,7 @@ export interface SpotifyProfile {
 }
 
 export function getProfile(accessToken: string): Promise<SpotifyProfile> {
-  return apiGet(accessToken, '/me');
+  return spotifyGet(accessToken, '/me');
 }
 
 export interface SpotifyPlaylistSummary {
@@ -181,100 +230,23 @@ export async function listPlaylists(
   const collected: SpotifyPlaylistSummary[] = [];
   let url: string | null = '/me/playlists?limit=50';
   const seen = new Set<string>();
+  // One deadline for all the pages together.
+  const deadline = Date.now() + READ_DEADLINE_MS;
   while (url !== null && collected.length < 200) {
     if (seen.has(url)) throw new UpstreamError('Spotify returned repeated playlist pages.');
     seen.add(url);
-    const page: { items: (SpotifyPlaylistSummary | null)[]; next: string | null } = await apiGet(
-      accessToken,
-      url,
-    );
+    const page: { items: (SpotifyPlaylistSummary | null)[]; next: string | null } =
+      await spotifyGet(accessToken, url, deadline);
     collected.push(...page.items.filter((item): item is SpotifyPlaylistSummary => item !== null));
     url = page.next;
   }
   return collected.slice(0, 200);
 }
 
-export interface SpotifyTrack {
-  readonly id: string | null;
-  readonly name: string;
-  readonly duration_ms: number;
-  readonly artists: readonly { readonly name: string }[];
-  readonly album?: { readonly images?: readonly { readonly url: string }[] };
-  readonly external_urls?: { readonly spotify?: string };
-  readonly is_local?: boolean;
-}
-
-/** Fetch every track of a playlist (paginated), skipping local files. */
-export async function getPlaylistTracks(
-  accessToken: string,
-  playlistId: string,
-  limit: number,
-): Promise<readonly SpotifyTrack[]> {
-  const collected: SpotifyTrack[] = [];
-  let url: string | null = `/playlists/${encodeURIComponent(playlistId)}/items?limit=50`;
-  const seen = new Set<string>();
-  while (url !== null && collected.length < limit) {
-    if (seen.has(url)) throw new UpstreamError('Spotify returned repeated track pages.');
-    seen.add(url);
-    const page: {
-      items: ({ track?: SpotifyTrack | null; item?: SpotifyTrack | null } | null)[];
-      next: string | null;
-    } = await apiGet(accessToken, url);
-    if (!Array.isArray(page.items))
-      throw new UpstreamError(
-        'Spotify did not provide playlist tracks. You may need to own or collaborate on this playlist.',
-      );
-    for (const item of page.items) {
-      const track = spotifyTrack(item);
-      if (
-        track !== null &&
-        track.is_local !== true &&
-        track.id !== null &&
-        Array.isArray(track.artists) &&
-        typeof track.duration_ms === 'number'
-      ) {
-        collected.push(track);
-      }
-    }
-    url = page.next;
-  }
-  return collected.slice(0, limit);
-}
-
 export async function getPlaylistMeta(
   accessToken: string,
   playlistId: string,
+  deadline?: number,
 ): Promise<SpotifyPlaylistSummary> {
-  return apiGet(accessToken, `/playlists/${encodeURIComponent(playlistId)}`);
-}
-
-/** The user's Liked Songs (requires user-library-read). */
-export async function getSavedTracks(
-  accessToken: string,
-  limit: number,
-): Promise<readonly SpotifyTrack[]> {
-  const collected: SpotifyTrack[] = [];
-  let url: string | null = '/me/tracks?limit=50';
-  const seen = new Set<string>();
-  while (url !== null && collected.length < limit) {
-    if (seen.has(url)) throw new UpstreamError('Spotify returned repeated saved-track pages.');
-    seen.add(url);
-    const page: {
-      items: ({ track?: SpotifyTrack | null; item?: SpotifyTrack | null } | null)[];
-      next: string | null;
-    } = await apiGet(accessToken, url);
-    for (const entry of page.items) {
-      const track = spotifyTrack(entry);
-      if (
-        track !== null &&
-        track.is_local !== true &&
-        track.id !== null &&
-        Array.isArray(track.artists) &&
-        typeof track.duration_ms === 'number'
-      )
-        collected.push(track);
-    }
-    url = page.next;
-  }
-  return collected.slice(0, limit);
+  return spotifyGet(accessToken, `/playlists/${encodeURIComponent(playlistId)}`, deadline);
 }

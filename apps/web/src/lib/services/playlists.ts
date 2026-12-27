@@ -19,7 +19,13 @@ import {
   z,
   type PlaylistExport,
 } from '@discord-music/shared';
-import { isUniqueConstraintError, MusicSource, type Playlist } from '@discord-music/database';
+import {
+  closePlaylistGap,
+  editPlaylistTracks,
+  isUniqueConstraintError,
+  MusicSource,
+  type Playlist,
+} from '@discord-music/database';
 
 import { getDb } from '@/lib/db';
 import { omitUndefined } from '@/lib/object';
@@ -170,16 +176,9 @@ export async function addTrackToPlaylist(userId: string, playlistId: string, inp
   const db = getDb();
 
   try {
-    // Interactive transaction: the position is derived from the *actual* max
-    // inside the transaction, not a value read earlier — two concurrent adds
-    // would otherwise both compute the same position and hit the
-    // (playlistId, position) unique index.
-    return await db.$transaction(async (tx) => {
-      const playlist = await tx.playlist.findFirst({
-        where: { id: playlistId, ownerId: userId },
-        select: { id: true, trackCount: true },
-      });
-      if (playlist === null) throw new NotFoundError('Playlist not found.');
+    // The count and position are read with the playlist locked, so neither a
+    // second add nor a Spotify sync can change them before the write.
+    return await editPlaylistTracks(db, { playlistId, ownerId: userId }, async (tx, playlist) => {
       if (playlist.trackCount >= LIMITS.PLAYLIST_MAX_TRACKS) {
         throw new ConflictError(
           `This playlist is full (${String(LIMITS.PLAYLIST_MAX_TRACKS)} tracks).`,
@@ -212,8 +211,8 @@ export async function addTrackToPlaylist(userId: string, playlistId: string, inp
       return created;
     });
   } catch (error) {
-    // A racer can still win the position between our read and write; surface
-    // it as a retryable conflict instead of an opaque 500.
+    // Surface a lost race for the position as a retryable conflict instead of
+    // an opaque 500.
     if (isUniqueConstraintError(error)) {
       throw new ConflictError('The playlist changed while adding. Try again.');
     }
@@ -226,43 +225,20 @@ export async function removeTrackFromPlaylist(
   playlistId: string,
   trackId: string,
 ): Promise<void> {
-  const db = getDb();
+  await editPlaylistTracks(getDb(), { playlistId, ownerId: userId }, async (tx) => {
+    const track = await tx.playlistTrack.findFirst({
+      where: { id: trackId, playlistId },
+      select: { id: true, position: true },
+    });
+    if (track === null) throw new NotFoundError('Track not found in that playlist.');
 
-  const playlist = await db.playlist.findFirst({
-    where: { id: playlistId, ownerId: userId },
-    select: { id: true },
-  });
-  if (playlist === null) throw new NotFoundError('Playlist not found.');
-
-  const track = await db.playlistTrack.findFirst({
-    where: { id: trackId, playlistId },
-    select: { id: true, position: true },
-  });
-  if (track === null) throw new NotFoundError('Track not found in that playlist.');
-
-  /**
-   * Two-phase gap close. A single `position - 1` updateMany can transiently
-   * collide with the (playlistId, position) unique index depending on row
-   * visit order, since Postgres validates non-deferrable uniques per row.
-   * Moving the tail far above the live range first makes every intermediate
-   * state collision-free regardless of order.
-   */
-  const SHIFT_OFFSET = 1_000_000;
-  await db.$transaction([
-    db.playlistTrack.delete({ where: { id: track.id } }),
-    db.playlistTrack.updateMany({
-      where: { playlistId, position: { gt: track.position } },
-      data: { position: { increment: SHIFT_OFFSET } },
-    }),
-    db.playlistTrack.updateMany({
-      where: { playlistId, position: { gt: SHIFT_OFFSET } },
-      data: { position: { decrement: SHIFT_OFFSET + 1 } },
-    }),
-    db.playlist.update({
+    await tx.playlistTrack.delete({ where: { id: track.id } });
+    await closePlaylistGap(tx, playlistId, track.position);
+    await tx.playlist.update({
       where: { id: playlistId },
       data: { trackCount: { decrement: 1 } },
-    }),
-  ]);
+    });
+  });
 }
 
 /* ------------------------------------------------- export / import / copy */

@@ -89,6 +89,18 @@ describe('page data on the website', () => {
     expect(headers.get('cookie')).toBe(`${COOKIE}=token-1`);
   });
 
+  it.each([
+    ['importSpotifyItem', 55_000],
+    ['syncSpotifyPlaylist', 55_000],
+    ['listPlaylists', 15_000],
+  ] as const)('gives %s %i ms to answer', async (operation, ms) => {
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('{"success":true,"data":null}')));
+    await (operation === 'listPlaylists' ? data(operation) : data(operation, 'id'));
+    expect(timeout).toHaveBeenCalledExactlyOnceWith(ms);
+    timeout.mockRestore();
+  });
+
   it('runs the service directly beside the database', async () => {
     vi.stubEnv('BACKEND_PROXY_ENABLED', '');
     const sent = connectToBackend();

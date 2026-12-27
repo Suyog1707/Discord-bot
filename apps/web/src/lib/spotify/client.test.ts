@@ -8,7 +8,9 @@ vi.mock('@/lib/env', () => ({
     SPOTIFY_REDIRECT_URI: 'https://music.example.com/api/spotify/callback',
   }),
 }));
-import { authorizeUrl, getPlaylistTracks, getSavedTracks, listPlaylists } from './client';
+import { readSpotifySongs } from '@discord-music/shared';
+
+import { authorizeUrl, listPlaylists, spotifyGet } from './client';
 
 const track = { id: 'song', name: 'Song', duration_ms: 200_000, artists: [{ name: 'Artist' }] };
 function responses(...bodies: unknown[]) {
@@ -17,7 +19,16 @@ function responses(...bodies: unknown[]) {
   vi.stubGlobal('fetch', fetch);
   return fetch;
 }
-afterEach(() => vi.unstubAllGlobals());
+const json = (body: unknown) => new Response(JSON.stringify(body));
+const limited = (retryAfter: string) =>
+  new Response('', { status: 429, headers: { 'Retry-After': retryAfter } });
+const readPlaylist = (maxEntries?: number) =>
+  readSpotifySongs((url) => spotifyGet('private-token', url), 'playlist', maxEntries);
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 describe('dashboard Spotify client', () => {
   it.each([
     [401, 'Reconnect Spotify'],
@@ -35,7 +46,7 @@ describe('dashboard Spotify client', () => {
     );
     const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     try {
-      await expect(getPlaylistTracks('private-token', 'playlist', 20)).rejects.toThrow(message);
+      await expect(spotifyGet('private-token', '/me')).rejects.toThrow(message);
       expect(JSON.stringify(log.mock.calls)).not.toContain('private-token-secret');
     } finally {
       log.mockRestore();
@@ -48,57 +59,77 @@ describe('dashboard Spotify client', () => {
     );
     expect(url.searchParams.get('state')).toBe('random-state');
   });
-  it('uses the current endpoint and skips unavailable, local and episode items', async () => {
-    const fetch = responses({
-      items: [
-        null,
-        { item: null },
-        { item: { ...track, is_local: true } },
-        { item: { id: 'episode', name: 'Podcast' } },
-        { item: track },
-        { track },
-      ],
-      next: null,
-    });
-    expect(await getPlaylistTracks('private-token', 'playlist', 20)).toHaveLength(2);
+  it('reads a playlist from the current endpoint', async () => {
+    const fetch = responses({ items: [{ item: track }, { track }], next: null });
+    expect((await readPlaylist()).songs).toHaveLength(2);
     expect(fetch.mock.calls[0]?.[0]).toBe(
       'https://api.spotify.com/v1/playlists/playlist/items?limit=50',
     );
   });
-  it('follows pagination and respects the track limit', async () => {
-    responses(
-      { items: [{ item: track }], next: 'https://api.spotify.com/v1/next' },
-      { items: [{ item: track }, { item: track }], next: null },
-    );
-    expect(await getPlaylistTracks('token', 'playlist', 2)).toHaveLength(2);
-  });
   it('never sends bearer credentials to an external pagination host', async () => {
-    const fetch = responses({ items: [], next: 'https://attacker.example/steal' });
-    await expect(getPlaylistTracks('token', 'playlist', 2)).rejects.toThrow(
-      'Invalid Spotify pagination origin',
+    const fetch = responses({ items: [{ item: track }], next: 'https://attacker.example/steal' });
+    await expect(readPlaylist()).rejects.toThrow('Invalid Spotify pagination origin');
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+  it('filters null playlists', async () => {
+    responses({ items: [null, { id: 'p', name: 'Playlist', items: { total: 42 } }], next: null });
+    expect(await listPlaylists('token')).toHaveLength(1);
+  });
+  it('waits out a rate limit, giving each attempt its own timeout', async () => {
+    vi.useFakeTimers();
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(limited('2'))
+      .mockResolvedValueOnce(json({ ok: true }));
+    vi.stubGlobal('fetch', fetch);
+    const answer = spotifyGet('token', '/me', Date.now() + 35_000);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await expect(answer).resolves.toEqual({ ok: true });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(timeout.mock.calls).toEqual([[10_000], [10_000]]);
+  });
+  it('reports a rate limit it cannot wait out', async () => {
+    const fetch = vi.fn().mockResolvedValue(limited('600'));
+    vi.stubGlobal('fetch', fetch);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await expect(spotifyGet('token', '/me', Date.now() + 35_000)).rejects.toThrow(
+      'Retry in 600 seconds',
     );
     expect(fetch).toHaveBeenCalledOnce();
   });
-  it('filters null playlists and tolerates unavailable saved tracks', async () => {
-    responses({ items: [null, { id: 'p', name: 'Playlist', items: { total: 42 } }], next: null });
-    expect(await listPlaylists('token')).toHaveLength(1);
-    responses({ items: [null, { track: null }, { track }], next: null });
-    expect(await getSavedTracks('token', 20)).toHaveLength(1);
-  });
-  it('does not fetch anything for a zero queue capacity', async () => {
+  it('starts no request once the deadline has passed', async () => {
     const fetch = responses();
-    expect(await getPlaylistTracks('token', 'playlist', 0)).toEqual([]);
+    await expect(spotifyGet('token', '/me', Date.now())).rejects.toThrow('took too long');
     expect(fetch).not.toHaveBeenCalled();
   });
-  it('refuses missing contents with an actionable error', async () => {
-    responses({ next: null });
-    await expect(getPlaylistTracks('token', 'playlist', 20)).rejects.toThrow('own or collaborate');
+  it('gives a page read eight seconds, shared by the pages of a listing', async () => {
+    vi.useFakeTimers();
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    const fetch = vi.fn().mockImplementationOnce(() => {
+      vi.advanceTimersByTime(8_000);
+      return Promise.resolve(json({ items: [], next: 'https://api.spotify.com/v1/next' }));
+    });
+    vi.stubGlobal('fetch', fetch);
+    await expect(listPlaylists('token')).rejects.toThrow('took too long');
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(timeout.mock.calls).toEqual([[8_000]]);
   });
-  it('stops malformed repeated pagination rather than looping forever', async () => {
-    const next = 'https://api.spotify.com/v1/repeated';
-    responses({ items: [], next }, { items: [], next });
-    await expect(getPlaylistTracks('token', 'playlist', 20)).rejects.toThrow(
-      'repeated track pages',
-    );
+  it.each([
+    [new DOMException('aborted', 'TimeoutError'), 'took too long'],
+    [new TypeError('fetch failed'), 'Could not reach Spotify'],
+  ])('turns a request with no answer into an upstream error', async (failure, message) => {
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(failure));
+    await expect(spotifyGet('token', '/me')).rejects.toMatchObject({
+      statusCode: 502,
+      message: expect.stringContaining(message) as string,
+    });
+  });
+  it('keeps an unreadable body out of the error', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('private-token-secret')));
+    const error = await spotifyGet('token', '/me').catch((e: unknown) => e as Error);
+    expect(error).toMatchObject({ statusCode: 502 });
+    expect((error as Error).cause).toBeUndefined();
+    expect((error as Error).message).not.toContain('private-token');
   });
 });

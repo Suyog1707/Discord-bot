@@ -2,19 +2,30 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const listPlaylists = vi.fn<(token: string) => Promise<unknown>>();
 const findUnique = vi.fn();
+const findFirst = vi.fn();
+const getPlaylistMeta = vi.fn();
+const spotifyGet = vi.fn();
+const syncedPlaylistIfCurrent = vi.fn();
+const syncPlaylistFromSpotify = vi.fn();
 vi.mock('@/lib/spotify/client', () => ({
   listPlaylists: (t: string): Promise<unknown> => listPlaylists(t),
+  getPlaylistMeta: (...args: unknown[]): unknown => getPlaylistMeta(...args),
+  spotifyGet: (...args: unknown[]): unknown => spotifyGet(...args),
+}));
+vi.mock('@discord-music/database', () => ({
+  syncedPlaylistIfCurrent: (...args: unknown[]): unknown => syncedPlaylistIfCurrent(...args),
+  syncPlaylistFromSpotify: (...args: unknown[]): unknown => syncPlaylistFromSpotify(...args),
 }));
 vi.mock('@/lib/crypto', () => ({ decryptToken: (v: string) => v, encryptToken: (v: string) => v }));
 vi.mock('@/lib/logger', () => ({ getLogger: () => ({ child: () => ({ info: vi.fn() }) }) }));
 vi.mock('@/lib/db', () => ({
   getDb: () => ({
     spotifyAccount: { findUnique },
-    playlist: { findMany: () => Promise.resolve([]) },
+    playlist: { findMany: () => Promise.resolve([]), findFirst },
   }),
 }));
 
-import { listImportable } from './spotify';
+import { importSpotifyItem, listImportable, syncSpotifyPlaylist } from './spotify';
 
 const summary = (id: string, owner: string | undefined, collaborative?: boolean) => ({
   id,
@@ -65,5 +76,92 @@ describe('listImportable ownership flag', () => {
     listPlaylists.mockResolvedValue([summary('mystery', undefined)]);
     const items = await listImportable('user');
     expect(items.find((i) => i.spotifyId === 'mystery')?.importBlocked).toBe(false);
+  });
+});
+
+const result = (status: string) => ({
+  playlistId: 'p',
+  name: 'Mix',
+  status,
+  added: 2,
+  removed: 1,
+  total: 7,
+  skipped: [{ title: 'Home file', artist: 'Me', reason: 'local_file' }],
+  notRead: 3,
+});
+const song = { id: 's1', name: 'Song', duration_ms: 1000, artists: [{ name: 'Artist' }] };
+
+describe('import and sync', () => {
+  beforeEach(() => {
+    getPlaylistMeta.mockResolvedValue({ name: 'Mix', snapshot_id: 'snap' });
+    syncedPlaylistIfCurrent.mockResolvedValue(null);
+    spotifyGet.mockResolvedValue({ items: [{ item: song }], total: 1, next: null });
+    syncPlaylistFromSpotify.mockResolvedValue(result('updated'));
+    findFirst.mockResolvedValue({ spotifyId: 'sp' });
+  });
+
+  it('does not read the songs when the snapshot is the saved one', async () => {
+    syncedPlaylistIfCurrent.mockResolvedValue(result('up_to_date'));
+
+    await expect(syncSpotifyPlaylist('user', 'p')).resolves.toEqual({
+      ...result('up_to_date'),
+      trackCount: 7,
+      changed: false,
+    });
+    expect(syncedPlaylistIfCurrent).toHaveBeenCalledWith(expect.anything(), {
+      ownerId: 'user',
+      spotifyId: 'sp',
+      playlistId: 'p',
+      snapshotId: 'snap',
+    });
+    expect(spotifyGet).not.toHaveBeenCalled();
+    expect(syncPlaylistFromSpotify).not.toHaveBeenCalled();
+  });
+
+  it('reads the snapshot, then the songs, and returns the whole result', async () => {
+    await expect(importSpotifyItem('user', 'sp')).resolves.toEqual({
+      ...result('updated'),
+      trackCount: 7,
+      changed: true,
+    });
+    expect(getPlaylistMeta.mock.invocationCallOrder[0]).toBeLessThan(
+      spotifyGet.mock.invocationCallOrder[0] ?? 0,
+    );
+    expect(syncPlaylistFromSpotify.mock.calls[0]?.[1]).toMatchObject({
+      ownerId: 'user',
+      spotifyId: 'sp',
+      name: 'Mix',
+      snapshotId: 'snap',
+      list: { complete: true, songs: [{ spotifyId: 's1' }] },
+    });
+    expect(syncPlaylistFromSpotify.mock.calls[0]?.[1]).not.toHaveProperty('playlistId');
+    // One deadline covers every Spotify request.
+    expect(spotifyGet.mock.calls[0]?.[2]).toBe(getPlaylistMeta.mock.calls[0]?.[2]);
+  });
+
+  it('always reads Liked Songs, which has no snapshot', async () => {
+    await importSpotifyItem('user', 'liked-songs');
+
+    expect(getPlaylistMeta).not.toHaveBeenCalled();
+    expect(spotifyGet.mock.calls[0]?.[1]).toBe('/me/tracks?limit=50');
+    expect(syncPlaylistFromSpotify.mock.calls[0]?.[1]).toMatchObject({
+      name: 'Liked Songs',
+      snapshotId: null,
+    });
+  });
+
+  it('changes nothing when Spotify sends no songs for a playlist that has some', async () => {
+    spotifyGet.mockResolvedValue({ items: [], total: 5, next: null });
+
+    await expect(syncSpotifyPlaylist('user', 'p')).rejects.toThrow('sent no songs');
+    expect(syncPlaylistFromSpotify).not.toHaveBeenCalled();
+  });
+
+  it('refuses a playlist that is not the user\u2019s or not from Spotify', async () => {
+    findFirst.mockResolvedValueOnce(null);
+    await expect(syncSpotifyPlaylist('user', 'p')).rejects.toThrow('Playlist not found.');
+    findFirst.mockResolvedValueOnce({ spotifyId: null });
+    await expect(syncSpotifyPlaylist('user', 'p')).rejects.toThrow('not imported from Spotify');
+    expect(getPlaylistMeta).not.toHaveBeenCalled();
   });
 });

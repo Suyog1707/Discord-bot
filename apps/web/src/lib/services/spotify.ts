@@ -9,10 +9,16 @@ import 'server-only';
  * "relink required" instead of a 500.
  */
 import {
+  syncPlaylistFromSpotify,
+  syncedPlaylistIfCurrent,
+  type PlaylistSyncResult,
+} from '@discord-music/database';
+import {
   ConflictError,
-  LIMITS,
+  LIKED_SONGS_ID,
   NotFoundError,
   UpstreamError,
+  readSpotifySongs,
   spotifyPlaylistCount,
 } from '@discord-music/shared';
 
@@ -22,17 +28,15 @@ import { getLogger } from '@/lib/logger';
 import {
   exchangeCode,
   getPlaylistMeta,
-  getPlaylistTracks,
   getProfile,
-  getSavedTracks,
   listPlaylists,
   refreshTokens,
-  type SpotifyTrack,
+  spotifyGet,
 } from '@/lib/spotify/client';
 
 const EXPIRY_SKEW_MS = 60_000;
-/** Sentinel spotifyId marking a playlist imported from Liked Songs. */
-const LIKED_SONGS_ID = 'liked-songs';
+/** All the Spotify requests of one import or sync end inside this. */
+const SYNC_DEADLINE_MS = 35_000;
 
 /* ------------------------------------------------------------------ linking */
 
@@ -202,120 +206,72 @@ export async function listImportable(userId: string): Promise<readonly Importabl
   return items;
 }
 
-function toInternalTrack(track: SpotifyTrack, position: number) {
-  return {
-    position,
-    encoded: '', // re-resolved by URI at play time — Spotify audio is never streamed
-    identifier: `spotify:track:${track.id ?? String(position)}`,
-    title: track.name,
-    author: track.artists.map((artist) => artist.name).join(', '),
-    durationMs: track.duration_ms,
-    uri: track.external_urls?.spotify ?? null,
-    artworkUrl: track.album?.images?.[0]?.url ?? null,
-    source: 'SPOTIFY' as const,
+/** `trackCount` and `changed` repeat `total` and `status` for the pages. */
+export type SpotifySyncResult = PlaylistSyncResult & {
+  readonly trackCount: number;
+  readonly changed: boolean;
+};
+
+/** @param playlistId - The saved copy to re-sync; without it, import. */
+async function syncFromSpotify(
+  userId: string,
+  spotifyId: string,
+  playlistId?: string,
+): Promise<SpotifySyncResult> {
+  const deadline = Date.now() + SYNC_DEADLINE_MS;
+  const db = getDb();
+  const accessToken = await getValidAccessToken(userId);
+
+  // The snapshot is read before the songs: a change made while they are being
+  // read then differs from the saved snapshot, so the next sync sees it.
+  // Spotify exposes no snapshot for Liked Songs, which is read every time.
+  const meta =
+    spotifyId === LIKED_SONGS_ID
+      ? { name: 'Liked Songs', snapshot_id: null }
+      : await getPlaylistMeta(accessToken, spotifyId, deadline);
+
+  const target = {
+    ownerId: userId,
+    spotifyId,
+    ...(playlistId === undefined ? {} : { playlistId }),
+    snapshotId: meta.snapshot_id ?? null,
   };
+  const result =
+    (await syncedPlaylistIfCurrent(db, target)) ??
+    (await syncPlaylistFromSpotify(db, {
+      ...target,
+      name: meta.name,
+      list: await readSpotifySongs((url) => spotifyGet(accessToken, url, deadline), spotifyId),
+    }));
+
+  getLogger('spotify-import').child({ userId, spotifyId }).info(
+    {
+      playlistId: result.playlistId,
+      status: result.status,
+      added: result.added,
+      removed: result.removed,
+      total: result.total,
+      skipped: result.skipped.length,
+      notRead: result.notRead,
+    },
+    'Spotify sync complete',
+  );
+  return { ...result, trackCount: result.total, changed: result.status !== 'up_to_date' };
 }
 
 /**
  * Import a Spotify playlist (or Liked Songs) as a local playlist, or
- * re-synchronise the existing mirror. Sync replaces the track list only when
- * Spotify's snapshot changed, so repeated syncs are cheap and idempotent.
+ * re-synchronise the copy the user already has.
  */
-export async function importSpotifyItem(
-  userId: string,
-  spotifyId: string,
-): Promise<{ playlistId: string; name: string; trackCount: number; changed: boolean }> {
-  const db = getDb();
-  const accessToken = await getValidAccessToken(userId);
-  const logger = getLogger('spotify-import').child({ userId, spotifyId });
-
-  let name: string;
-  let snapshotId: string | null;
-  let tracks: readonly SpotifyTrack[];
-
-  if (spotifyId === LIKED_SONGS_ID) {
-    name = 'Liked Songs';
-    snapshotId = null; // Spotify exposes no snapshot for the library — always refresh.
-    tracks = await getSavedTracks(accessToken, LIMITS.PLAYLIST_MAX_TRACKS);
-  } else {
-    const meta = await getPlaylistMeta(accessToken, spotifyId);
-    name = meta.name;
-    snapshotId = meta.snapshot_id;
-
-    const existing = await db.playlist.findFirst({
-      where: { ownerId: userId, spotifyId },
-      select: { id: true, spotifySnapshotId: true, trackCount: true, name: true },
-    });
-    if (existing !== null && snapshotId === existing.spotifySnapshotId) {
-      return {
-        playlistId: existing.id,
-        name: existing.name,
-        trackCount: existing.trackCount,
-        changed: false,
-      };
-    }
-    tracks = await getPlaylistTracks(accessToken, spotifyId, LIMITS.PLAYLIST_MAX_TRACKS);
-  }
-
-  const existing = await db.playlist.findFirst({
-    where: { ownerId: userId, spotifyId },
-    select: { id: true },
-  });
-
-  if (existing === null) {
-    const count = await db.playlist.count({ where: { ownerId: userId } });
-    if (count >= LIMITS.PLAYLIST_MAX_PER_USER) {
-      throw new ConflictError(
-        `You have reached the limit of ${String(LIMITS.PLAYLIST_MAX_PER_USER)} playlists.`,
-      );
-    }
-  }
-
-  const data = tracks.map((track, position) => toInternalTrack(track, position));
-  const playlistId = await db.$transaction(async (tx) => {
-    if (existing !== null) {
-      await tx.playlistTrack.deleteMany({ where: { playlistId: existing.id } });
-      await tx.playlist.update({
-        where: { id: existing.id },
-        data: {
-          spotifySnapshotId: snapshotId,
-          syncedAt: new Date(),
-          trackCount: data.length,
-          tracks: { create: data },
-        },
-      });
-      return existing.id;
-    }
-
-    const nameClash = await tx.playlist.findUnique({
-      where: { ownerId_name: { ownerId: userId, name } },
-      select: { id: true },
-    });
-    const created = await tx.playlist.create({
-      data: {
-        ownerId: userId,
-        name: nameClash === null ? name : `${name} (Spotify)`.slice(0, 100),
-        folder: 'Spotify',
-        spotifyId,
-        spotifySnapshotId: snapshotId,
-        syncedAt: new Date(),
-        trackCount: data.length,
-        tracks: { create: data },
-      },
-      select: { id: true },
-    });
-    return created.id;
-  });
-
-  logger.info({ playlistId, tracks: data.length }, 'Spotify import complete');
-  return { playlistId, name, trackCount: data.length, changed: true };
+export function importSpotifyItem(userId: string, spotifyId: string): Promise<SpotifySyncResult> {
+  return syncFromSpotify(userId, spotifyId);
 }
 
 /** Re-sync one previously imported playlist by its local id. */
 export async function syncSpotifyPlaylist(
   userId: string,
   playlistId: string,
-): Promise<{ trackCount: number; changed: boolean }> {
+): Promise<SpotifySyncResult> {
   const playlist = await getDb().playlist.findFirst({
     where: { id: playlistId, ownerId: userId },
     select: { spotifyId: true },
@@ -324,8 +280,7 @@ export async function syncSpotifyPlaylist(
   if (playlist.spotifyId === null) {
     throw new ConflictError('This playlist was not imported from Spotify.');
   }
-  const result = await importSpotifyItem(userId, playlist.spotifyId);
-  return { trackCount: result.trackCount, changed: result.changed };
+  return syncFromSpotify(userId, playlist.spotifyId, playlistId);
 }
 
 /**

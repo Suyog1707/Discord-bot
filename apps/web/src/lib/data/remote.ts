@@ -20,8 +20,15 @@ import { readSessionCookie } from '@/lib/auth/session-cookie';
 import { DATA_CALL_HEADER, resolveBackend } from '@/lib/backend';
 
 import { decodeData } from './codec';
+import type { Operations } from './operations';
 
 const TIMEOUT_MS = 15_000;
+/** Operations that wait on Spotify for longer than the rest may take. */
+const SLOW_OPERATIONS: ReadonlySet<string> = new Set<keyof Operations>([
+  'importSpotifyItem',
+  'syncSpotifyPlaylist',
+]);
+const SLOW_TIMEOUT_MS = 55_000;
 
 function toError(status: number, error: Extract<ApiResponse<never>, { success: false }>['error']) {
   if (error.code === 'UNAUTHENTICATED') return new UnauthenticatedError(error.message);
@@ -61,7 +68,7 @@ export async function callBackend(
       ...(body === undefined ? {} : { body }),
       cache: 'no-store',
       redirect: 'error',
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: AbortSignal.timeout(SLOW_OPERATIONS.has(path) ? SLOW_TIMEOUT_MS : TIMEOUT_MS),
     });
     text = await response.text();
   } catch (error) {
