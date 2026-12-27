@@ -14,30 +14,32 @@ Every route is rate-limited per user; 429 responses include `Retry-After`.
 
 ## Endpoints
 
-| Method           | Path                                | Description                                                                                         |
-| ---------------- | ----------------------------------- | --------------------------------------------------------------------------------------------------- |
-| GET              | `/api/user`                         | Profile and playlist count                                                                          |
-| GET              | `/api/server`                       | Manageable servers with bot presence, `plays30d` and `lastViewed`                                   |
-| GET              | `/api/server/:guildId`              | Settings + persisted queue snapshot                                                                 |
-| PATCH            | `/api/server/:guildId/settings`     | Update guild settings                                                                               |
-| GET              | `/api/server/:guildId/analytics`    | Listening analytics, `?days=7\|30\|90` (default 30); recent plays list each song once               |
-| GET              | `/api/server/:guildId/events`       | Live player state (SSE stream)                                                                      |
-| POST             | `/api/player/:guildId`              | Live control: `{action: pause\|resume\|skip\|stop\|shuffle}` or `{action: "volume", volume: 0-200}` |
-| GET              | `/api/music/:guildId/history`       | Recent plays, each song once                                                                        |
-| GET/DELETE       | `/api/user/history`                 | Own history, each song once (paged, see below) / clear it                                           |
-| DELETE           | `/api/user/history/:historyId`      | Remove that song: every play of it                                                                  |
-| GET              | `/api/user/favorites`               | Own favorite tracks (paged, see below)                                                              |
-| DELETE           | `/api/user/favorites/:favoriteId`   | Remove one favorite                                                                                 |
-| GET/POST         | `/api/user/dislikes`                | List (paged, see below) / add disliked songs                                                        |
-| POST             | `/api/user/dislikes/remove`         | Un-reject many tracks at once                                                                       |
-| DELETE           | `/api/user/dislikes/:trackKey`      | Un-reject one track (key URL-encoded)                                                               |
-| GET/POST         | `/api/playlist`                     | List / create playlists                                                                             |
-| GET/PATCH/DELETE | `/api/playlist/:id`                 | Read / rename+visibility / delete                                                                   |
-| POST             | `/api/playlist/:id/tracks`          | Append a track                                                                                      |
-| DELETE           | `/api/playlist/:id/tracks/:trackId` | Remove a track                                                                                      |
-| GET/DELETE       | `/api/settings/sessions`            | List sessions / revoke all others                                                                   |
-| DELETE           | `/api/settings/sessions/:id`        | Revoke one session                                                                                  |
-| GET              | `/api/health`                       | Liveness + dependency status (no auth)                                                              |
+| Method           | Path                                | Description                                                                                          |
+| ---------------- | ----------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| GET              | `/api/user`                         | Profile and playlist count                                                                           |
+| GET              | `/api/server`                       | Manageable servers with bot presence, `plays30d` and `lastViewed`                                    |
+| GET              | `/api/server/:guildId`              | Settings, named DJs and saved rooms: each room's current track, up to 100 after it, and `trackCount` |
+| PATCH            | `/api/server/:guildId/settings`     | Update only the settings sent; `defaultVolume` is 0 to 100, unknown fields are refused               |
+| GET              | `/api/server/:guildId/roles`        | Roles as `{id, name, color}`, for the DJ role picker                                                 |
+| GET              | `/api/server/:guildId/members`      | People whose name starts with `?q=` (1 to 32 characters), at most 10, as `{id, name, avatar}`        |
+| GET              | `/api/server/:guildId/analytics`    | Listening analytics, `?days=7\|30\|90` (default 30); recent plays list each song once                |
+| GET              | `/api/server/:guildId/events`       | Live player state (SSE stream)                                                                       |
+| POST             | `/api/player/:guildId`              | Live control: `{action: pause\|resume\|skip\|stop\|shuffle}` or `{action: "volume", volume: 0-200}`  |
+| GET              | `/api/music/:guildId/history`       | Recent plays, each song once                                                                         |
+| GET/DELETE       | `/api/user/history`                 | Own history, each song once (paged, see below) / clear it                                            |
+| DELETE           | `/api/user/history/:historyId`      | Remove that song: every play of it                                                                   |
+| GET              | `/api/user/favorites`               | Own favorite tracks (paged, see below)                                                               |
+| DELETE           | `/api/user/favorites/:favoriteId`   | Remove one favorite                                                                                  |
+| GET/POST         | `/api/user/dislikes`                | List (paged, see below) / add disliked songs                                                         |
+| POST             | `/api/user/dislikes/remove`         | Un-reject many tracks at once                                                                        |
+| DELETE           | `/api/user/dislikes/:trackKey`      | Un-reject one track (key URL-encoded)                                                                |
+| GET/POST         | `/api/playlist`                     | List / create playlists                                                                              |
+| GET/PATCH/DELETE | `/api/playlist/:id`                 | Read / rename+visibility / delete                                                                    |
+| POST             | `/api/playlist/:id/tracks`          | Append a track                                                                                       |
+| DELETE           | `/api/playlist/:id/tracks/:trackId` | Remove a track                                                                                       |
+| GET/DELETE       | `/api/settings/sessions`            | List sessions / revoke all others                                                                    |
+| DELETE           | `/api/settings/sessions/:id`        | Revoke one session                                                                                   |
+| GET              | `/api/health`                       | Liveness + dependency status (no auth)                                                               |
 
 Guild-scoped routes require the caller to have Manage Server on that guild
 (verified against Discord) _and_ the bot to be present.
