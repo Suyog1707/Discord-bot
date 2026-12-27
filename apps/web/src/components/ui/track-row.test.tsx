@@ -65,6 +65,16 @@ describe('TrackRow', () => {
     expect(screen.getByRole('checkbox', { name: 'Select' })).toBeInTheDocument();
   });
 
+  it('uses the YouTube thumbnail for a song without artwork', () => {
+    const { container } = render(
+      <TrackRow title="Song" author="Artist" uri="https://youtu.be/dQw4w9WgXcQ" cover={null} />,
+    );
+    expect(container.querySelector('img')).toHaveAttribute(
+      'src',
+      'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
+    );
+  });
+
   it('can be a measured div that forwards its props', () => {
     const ref = createRef<HTMLElement>();
     render(

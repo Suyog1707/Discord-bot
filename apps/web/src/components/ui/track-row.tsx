@@ -91,7 +91,7 @@ export function TrackRow({
       )}
       {cover !== undefined && (
         <span className="relative flex shrink-0">
-          <Cover url={cover} />
+          <Cover url={cover} uri={uri} size="small" />
           {state !== undefined && (
             <span
               className={cn(
