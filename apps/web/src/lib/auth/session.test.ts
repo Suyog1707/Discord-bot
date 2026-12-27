@@ -11,10 +11,16 @@ const redirect = vi.hoisted(() =>
   }),
 );
 
+const request = vi.hoisted(() => ({ headers: new Headers() }));
+
 vi.mock('next/navigation', () => ({ redirect }));
+vi.mock('next/headers', () => ({
+  cookies: () => Promise.resolve(new Map()),
+  headers: () => Promise.resolve(request.headers),
+}));
 vi.mock('./index', () => ({ auth: vi.fn() }));
 
-const { withDiscordLink } = await import('./session');
+const { requireUserOrRedirect, withDiscordLink } = await import('./session');
 
 describe('withDiscordLink', () => {
   beforeEach(() => {
@@ -67,5 +73,19 @@ describe('withDiscordLink', () => {
       withDiscordLink('/dashboard', () => Promise.reject(new ForbiddenError('nope'))),
     ).rejects.toBeInstanceOf(ForbiddenError);
     expect(redirect).not.toHaveBeenCalled();
+  });
+});
+
+describe('requireUserOrRedirect', () => {
+  it.each([
+    ['/dashboard/playlists/p1?tab=2', '%2Fdashboard%2Fplaylists%2Fp1%3Ftab%3D2'],
+    [null, '%2Fdashboard'],
+    ['//evil.com', '%2Fdashboard'],
+    ['/\\evil.com', '%2Fdashboard'],
+    ['https://evil.com', '%2Fdashboard'],
+  ])('returns to the page the middleware saw (%s)', async (page, target) => {
+    request.headers = new Headers(page === null ? {} : { 'x-page-path': page });
+    await expect(requireUserOrRedirect('/dashboard')).rejects.toThrow('NEXT_REDIRECT');
+    expect(redirect).toHaveBeenLastCalledWith(`/login?callbackUrl=${target}`);
   });
 });

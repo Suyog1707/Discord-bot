@@ -8,7 +8,9 @@ import { PlayerDemo } from '@/components/home/player-demo';
 import { Logo } from '@/components/logo';
 import { ThemeToggle } from '@/components/theme/theme-toggle';
 import { Button } from '@/components/ui/button';
-import { getVisitor } from '@/lib/auth/session';
+
+// Fail the build if something here starts reading the request again.
+export const dynamic = 'error';
 
 /** Everywhere the bot can take a link or a search from. */
 const SOURCES = ['Spotify', 'YouTube', 'SoundCloud', 'Deezer'] as const;
@@ -24,11 +26,10 @@ function AddToDiscord() {
 /**
  * Home page.
  *
- * The header reflects the server-verified session, not merely cookie presence.
- * Signed-out visitors can start Discord OAuth without an intermediate page.
+ * The same static page for everyone: the middleware sends signed-in visitors to
+ * the dashboard. Discord sign-in starts here without an intermediate page.
  */
-export default async function HomePage() {
-  const user = await getVisitor();
+export default function HomePage() {
   return (
     <div className="mx-auto w-full max-w-7xl px-4 sm:px-8">
       <header className="flex h-20 items-center justify-between gap-3">
@@ -38,15 +39,9 @@ export default async function HomePage() {
         </Link>
         <div className="flex items-center gap-1.5">
           <ThemeToggle />
-          {user !== null ? (
-            <Button variant="secondary" asChild>
-              <Link href="/dashboard">Open dashboard</Link>
-            </Button>
-          ) : (
-            <DiscordSignInButton redirectTo="/dashboard" size="default" variant="secondary">
-              Continue with Discord
-            </DiscordSignInButton>
-          )}
+          <DiscordSignInButton redirectTo="/dashboard" size="default" variant="secondary">
+            Continue with Discord
+          </DiscordSignInButton>
         </div>
       </header>
 

@@ -6,6 +6,9 @@
 /** The secure prefix is used behind HTTPS, so it wins when both are present. */
 export const SESSION_COOKIES = ['__Secure-authjs.session-token', 'authjs.session-token'] as const;
 
+/** The dashboard page being rendered, set by the middleware for `requireUserOrRedirect`. */
+export const PAGE_PATH_HEADER = 'x-page-path';
+
 interface CookieReader {
   get(name: string): { readonly value: string } | undefined;
 }

@@ -10,7 +10,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@/lib/auth/session', () => ({ getVisitor: mocks.user }));
 vi.mock('next-auth/react', () => ({ signIn: mocks.signIn }));
 vi.mock('next/navigation', () => ({ redirect: mocks.redirect }));
-import HomePage from './page';
+import HomePage, { dynamic } from './page';
 import LoginPage from './login/page';
 beforeEach(() => {
   mocks.user.mockReset();
@@ -32,25 +32,17 @@ describe('session-aware entry pages', () => {
   it('shows a safe retry error when sign-in cannot start', async () => {
     mocks.user.mockResolvedValue(null);
     mocks.signIn.mockRejectedValue(new Error('private-token'));
-    render(await HomePage());
+    render(<HomePage />);
     fireEvent.click(screen.getByRole('button', { name: 'Continue with Discord' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Could not start Discord sign-in');
     expect(document.body.textContent).not.toContain('private-token');
   });
-  it('offers dashboard directly to an authenticated visitor', async () => {
-    mocks.user.mockResolvedValue({ id: 'user' });
-    render(await HomePage());
-    expect(screen.getByRole('link', { name: 'Open dashboard' })).toHaveAttribute(
-      'href',
-      '/dashboard',
-    );
-    expect(screen.queryByRole('button', { name: 'Continue with Discord' })).toBeNull();
-  });
-  it('offers Discord sign-in directly on the home page without another login page', async () => {
-    mocks.user.mockResolvedValue(null);
-    render(await HomePage());
+  it('offers Discord sign-in on a static home page without looking up the session', () => {
+    render(<HomePage />);
     expect(screen.getByRole('button', { name: 'Continue with Discord' })).toBeVisible();
-    expect(screen.queryByRole('link', { name: /sign in/i })).toBeNull();
+    expect(screen.queryByRole('link', { name: /sign in|dashboard/i })).toBeNull();
+    expect(mocks.user).not.toHaveBeenCalled();
+    expect(dynamic).toBe('error');
   });
   it.each([undefined, '/login', '/login/', '/login?callbackUrl=/login', '/api/auth/signin'])(
     'never loops a signed-in user back to login (%s)',

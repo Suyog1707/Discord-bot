@@ -10,13 +10,14 @@ import 'server-only';
  * - `requireUserOrRedirect`: for pages, redirecting to /login with a callback.
  */
 import { isAppError, UnauthenticatedError } from '@discord-music/shared';
-import { cookies } from 'next/headers';
+import { cookies, headers } from 'next/headers';
 import { redirect } from 'next/navigation';
 import { cache } from 'react';
 import { usesRemoteBackend } from '@/lib/backend';
 import { callBackend } from '@/lib/data/remote';
+import { safeCallbackUrl } from '@/lib/safe-redirect';
 
-import { readSessionCookie } from './session-cookie';
+import { PAGE_PATH_HEADER, readSessionCookie } from './session-cookie';
 
 export interface SessionUser {
   readonly id: string;
@@ -80,11 +81,17 @@ export async function requireUser(): Promise<SessionUser> {
   return user;
 }
 
-/** For pages: bounce unauthenticated visitors to /login, preserving the target. */
+/**
+ * For pages: bounce unauthenticated visitors to /login, preserving the target.
+ * The page the middleware saw wins over `callbackUrl`: a layout cannot know
+ * which page it wraps, and it redirects first.
+ */
 export async function requireUserOrRedirect(callbackUrl: string): Promise<SessionUser> {
   const user = await getCurrentUser();
   if (user === null) {
-    redirect(`/login?callbackUrl=${encodeURIComponent(callbackUrl)}`);
+    const page = (await headers()).get(PAGE_PATH_HEADER) ?? undefined;
+    const target = safeCallbackUrl(page, callbackUrl);
+    redirect(`/login?callbackUrl=${encodeURIComponent(target)}`);
   }
   return user;
 }

@@ -23,6 +23,7 @@ import { getLogger } from '@/lib/logger';
 import { omitUndefined } from '@/lib/object';
 import { discordAdapter } from './adapter';
 import { authDiagnostics } from './diagnostics';
+import { signInDevice } from './sign-in-device';
 
 /** OAuth scopes: identity + email for the profile, guilds for the server list. */
 const DISCORD_SCOPES = ['identify', 'email', 'guilds'].join(' ');
@@ -31,13 +32,19 @@ const DISCORD_SCOPES = ['identify', 'email', 'guilds'].join(' ');
  * Config is built lazily (NextAuth accepts a factory) so importing this module
  * never validates env — the same constraint every server module here follows,
  * because `next build` imports route modules to collect page data.
+ *
+ * Route handlers pass their request, which is how a new session learns the
+ * device it was started on; `auth()` passes nothing.
  */
-export function buildAuthConfig(): NextAuthConfig {
+export function buildAuthConfig(request?: Pick<Request, 'headers'>): NextAuthConfig {
   const env = getEnv();
   const logger = getLogger('auth');
 
   return {
-    adapter: discordAdapter(getDb()),
+    adapter: discordAdapter(
+      getDb(),
+      request === undefined ? undefined : signInDevice(request.headers),
+    ),
     session: {
       strategy: 'database',
       maxAge: 30 * 24 * 60 * 60, // 30 days

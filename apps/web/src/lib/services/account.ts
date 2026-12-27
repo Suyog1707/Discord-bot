@@ -7,6 +7,7 @@ import 'server-only';
 import { NotFoundError } from '@discord-music/shared';
 
 import { getDb } from '@/lib/db';
+import { detectDevice } from '@/lib/device';
 
 export async function getProfile(userId: string) {
   const db = getDb();
@@ -39,6 +40,11 @@ export interface SessionView {
   readonly userAgent: string | null;
   readonly createdAt: Date;
   readonly expires: Date;
+  readonly browser: string | null;
+  readonly system: string | null;
+  /** "City, CC" at sign-in; `null` when it was not known. */
+  readonly location: string | null;
+  readonly signedInAt: Date;
 }
 
 export async function listSessions(
@@ -53,6 +59,7 @@ export async function listSessions(
       sessionToken: true,
       ipAddress: true,
       userAgent: true,
+      location: true,
       createdAt: true,
       expires: true,
     },
@@ -65,6 +72,9 @@ export async function listSessions(
     userAgent: session.userAgent,
     createdAt: session.createdAt,
     expires: session.expires,
+    ...detectDevice(session.userAgent),
+    location: session.location,
+    signedInAt: session.createdAt,
   }));
 }
 

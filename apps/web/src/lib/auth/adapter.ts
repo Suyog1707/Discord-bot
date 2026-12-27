@@ -4,11 +4,19 @@ import { PrismaAdapter } from '@auth/prisma-adapter';
 import type { PrismaClient } from '@discord-music/database';
 import type { Adapter, AdapterUser } from 'next-auth/adapters';
 
+import type { SignInDevice } from './sign-in-device';
+
 /** Bot-side favorites/history can create an identity before its first OAuth
  * sign-in. Reuse only the verified Discord profile ID, never an email match. */
-export function discordAdapter(db: PrismaClient): Adapter {
+export function discordAdapter(db: PrismaClient, device?: SignInDevice): Adapter {
   return {
     ...PrismaAdapter(db),
+    // Stored in the one insert, so recording adds no step that could fail.
+    ...(device === undefined
+      ? {}
+      : {
+          createSession: (session) => db.session.create({ data: { ...session, ...device } }),
+        }),
     async createUser(profile) {
       const discord = profile as typeof profile & {
         discordId?: string;

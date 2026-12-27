@@ -7,9 +7,14 @@ interface AccountUpdate {
 
 const updateMany = vi.hoisted(() => vi.fn((_args: AccountUpdate) => Promise.resolve({ count: 1 })));
 const userUpdate = vi.hoisted(() => vi.fn(() => Promise.resolve({})));
+const createSession = vi.hoisted(() => vi.fn((_args: unknown) => Promise.resolve({})));
 
 vi.mock('@/lib/db', () => ({
-  getDb: () => ({ account: { updateMany }, user: { update: userUpdate } }),
+  getDb: () => ({
+    account: { updateMany },
+    user: { update: userUpdate },
+    session: { create: createSession },
+  }),
 }));
 vi.mock('@auth/prisma-adapter', () => ({ PrismaAdapter: () => ({}) }));
 vi.mock('@/lib/env', () => ({
@@ -97,5 +102,22 @@ describe('signIn event: Discord token persistence', () => {
 
     await expect(fireSignIn(discordAccount)).resolves.toBeUndefined();
     expect(userUpdate).toHaveBeenCalled();
+  });
+});
+
+describe('sign-in device', () => {
+  it('records the device of the request that creates the session', async () => {
+    const request = new Request('https://music.example.com/api/auth/callback/discord', {
+      headers: {
+        'user-agent': 'agent',
+        'x-visitor-city': 'Mumbai',
+        'x-visitor-country': 'IN',
+      },
+    });
+    const session = { sessionToken: 't', userId: 'u', expires: new Date() };
+    await buildAuthConfig(request).adapter?.createSession?.(session);
+    expect(createSession).toHaveBeenCalledWith({
+      data: { ...session, userAgent: 'agent', location: 'Mumbai, IN' },
+    });
   });
 });

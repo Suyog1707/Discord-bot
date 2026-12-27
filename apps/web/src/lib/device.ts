@@ -16,10 +16,19 @@ const SYSTEMS = [
   ['Linux', /Linux/u],
 ] as const;
 
+/** The browser and operating system a user agent names, `null` when it does not say. */
+export function detectDevice(userAgent: string | null): {
+  readonly browser: string | null;
+  readonly system: string | null;
+} {
+  const find = (patterns: typeof BROWSERS | typeof SYSTEMS) =>
+    patterns.find(([, pattern]) => pattern.test(userAgent ?? ''))?.[0] ?? null;
+  return { browser: find(BROWSERS), system: find(SYSTEMS) };
+}
+
 export function describeDevice(userAgent: string | null): string {
   if (userAgent === null) return 'Unknown device';
-  const browser = BROWSERS.find(([, pattern]) => pattern.test(userAgent))?.[0];
-  const system = SYSTEMS.find(([, pattern]) => pattern.test(userAgent))?.[0];
-  if (browser === undefined) return system ?? userAgent;
-  return system === undefined ? browser : `${browser} on ${system}`;
+  const { browser, system } = detectDevice(userAgent);
+  if (browser === null) return system ?? userAgent;
+  return system === null ? browser : `${browser} on ${system}`;
 }
