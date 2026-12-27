@@ -29,6 +29,8 @@ import {
 
 import { getDb } from '@/lib/db';
 import { omitUndefined } from '@/lib/object';
+import { withSync } from '@/lib/services/spotify';
+import { cachedForUser, clearUserCache } from '@/lib/services/user-cache';
 
 /* ----------------------------------------------------------------- schemas */
 
@@ -72,29 +74,51 @@ const SOURCE_TO_DB = {
 
 /* ---------------------------------------------------------------- queries */
 
-export async function listPlaylists(userId: string) {
-  return getDb().playlist.findMany({
-    where: { ownerId: userId },
-    orderBy: { updatedAt: 'desc' },
-    select: {
-      id: true,
-      name: true,
-      description: true,
-      visibility: true,
-      folder: true,
-      spotifyId: true,
-      syncedAt: true,
-      trackCount: true,
-      playCount: true,
-      updatedAt: true,
-      // The first covers make the playlist's picture.
-      tracks: {
-        orderBy: { position: 'asc' },
-        take: 4,
-        select: { artworkUrl: true, uri: true },
+export interface PlaylistSyncInfo {
+  readonly lastSyncedAt: Date | null;
+  readonly allowed: boolean;
+  /** Why a re-sync is not allowed. */
+  readonly reason: string | null;
+}
+
+/** The user's playlists as the database has them, newest change first. Cached. */
+export function playlistRows(userId: string) {
+  return cachedForUser(userId, JSON.stringify(['playlists']), () =>
+    getDb().playlist.findMany({
+      where: { ownerId: userId },
+      orderBy: { updatedAt: 'desc' },
+      select: {
+        id: true,
+        name: true,
+        description: true,
+        visibility: true,
+        folder: true,
+        spotifyId: true,
+        syncedAt: true,
+        trackCount: true,
+        playCount: true,
+        updatedAt: true,
+        // The first covers make the playlist's picture.
+        tracks: {
+          orderBy: { position: 'asc' },
+          take: 4,
+          select: { artworkUrl: true, uri: true },
+        },
       },
-    },
-  });
+    }),
+  );
+}
+
+export type PlaylistCard = Awaited<ReturnType<typeof playlistRows>>[number] & {
+  /** Null when the playlist is not from Spotify. */
+  readonly sync: PlaylistSyncInfo | null;
+};
+
+/** How long a list waits to learn which playlists Spotify lets the user re-sync. */
+export const SYNC_WAIT_MS = 300;
+
+export async function listPlaylists(userId: string): Promise<readonly PlaylistCard[]> {
+  return withSync(userId, await playlistRows(userId), SYNC_WAIT_MS);
 }
 
 export async function getPlaylist(
@@ -119,6 +143,21 @@ export async function getPlaylist(
 
 /* -------------------------------------------------------------- mutations */
 
+/** Run a write, then forget what was cached for the user, however it ended. */
+async function writing<T>(userId: string, write: () => Promise<T>): Promise<T> {
+  try {
+    return await write();
+  } finally {
+    clearUserCache(userId);
+  }
+}
+
+const nameTaken = (name: string | undefined) =>
+  new ConflictError(`You already have a playlist called “${name ?? ''}”.`);
+
+export const playlistFull = () =>
+  new ConflictError(`This playlist is full (${String(LIMITS.PLAYLIST_MAX_TRACKS)} tracks).`);
+
 export async function createPlaylist(userId: string, input: unknown): Promise<Playlist> {
   const data = parseOrThrow(createPlaylistSchema, input);
   const db = getDb();
@@ -131,18 +170,18 @@ export async function createPlaylist(userId: string, input: unknown): Promise<Pl
   }
 
   try {
-    return await db.playlist.create({
-      data: {
-        ownerId: userId,
-        name: data.name,
-        description: data.description ?? null,
-        folder: data.folder ?? null,
-      },
-    });
+    return await writing(userId, () =>
+      db.playlist.create({
+        data: {
+          ownerId: userId,
+          name: data.name,
+          description: data.description ?? null,
+          folder: data.folder ?? null,
+        },
+      }),
+    );
   } catch (error) {
-    if (isUniqueConstraintError(error)) {
-      throw new ConflictError(`You already have a playlist called “${data.name}”.`);
-    }
+    if (isUniqueConstraintError(error)) throw nameTaken(data.name);
     throw error;
   }
 }
@@ -155,19 +194,27 @@ export async function updatePlaylist(
   const data = omitUndefined(parseOrThrow(updatePlaylistSchema, input));
   const db = getDb();
 
-  const { count } = await db.playlist.updateMany({
-    where: { id: playlistId, ownerId: userId },
-    data,
-  });
+  let count: number;
+  try {
+    ({ count } = await writing(userId, () =>
+      db.playlist.updateMany({ where: { id: playlistId, ownerId: userId }, data }),
+    ));
+  } catch (error) {
+    if (isUniqueConstraintError(error)) throw nameTaken(data.name);
+    throw error;
+  }
   if (count === 0) throw new NotFoundError('Playlist not found.');
 
-  return db.playlist.findUniqueOrThrow({ where: { id: playlistId } });
+  const updated = await db.playlist.findUnique({ where: { id: playlistId } });
+  // Deleted between the two.
+  if (updated === null) throw new NotFoundError('Playlist not found.');
+  return updated;
 }
 
 export async function deletePlaylist(userId: string, playlistId: string): Promise<void> {
-  const { count } = await getDb().playlist.deleteMany({
-    where: { id: playlistId, ownerId: userId },
-  });
+  const { count } = await writing(userId, () =>
+    getDb().playlist.deleteMany({ where: { id: playlistId, ownerId: userId } }),
+  );
   if (count === 0) throw new NotFoundError('Playlist not found.');
 }
 
@@ -178,38 +225,38 @@ export async function addTrackToPlaylist(userId: string, playlistId: string, inp
   try {
     // The count and position are read with the playlist locked, so neither a
     // second add nor a Spotify sync can change them before the write.
-    return await editPlaylistTracks(db, { playlistId, ownerId: userId }, async (tx, playlist) => {
-      if (playlist.trackCount >= LIMITS.PLAYLIST_MAX_TRACKS) {
-        throw new ConflictError(
-          `This playlist is full (${String(LIMITS.PLAYLIST_MAX_TRACKS)} tracks).`,
-        );
-      }
+    return await writing(userId, () =>
+      editPlaylistTracks(db, { playlistId, ownerId: userId }, async (tx, playlist) => {
+        if (playlist.trackCount >= LIMITS.PLAYLIST_MAX_TRACKS) {
+          throw playlistFull();
+        }
 
-      const maxPosition = await tx.playlistTrack.aggregate({
-        where: { playlistId },
-        _max: { position: true },
-      });
+        const maxPosition = await tx.playlistTrack.aggregate({
+          where: { playlistId },
+          _max: { position: true },
+        });
 
-      const created = await tx.playlistTrack.create({
-        data: {
-          playlistId,
-          position: (maxPosition._max.position ?? -1) + 1,
-          encoded: track.encoded,
-          identifier: track.identifier,
-          title: track.title,
-          author: track.author,
-          durationMs: track.durationMs,
-          uri: track.uri ?? null,
-          artworkUrl: track.artworkUrl ?? null,
-          source: SOURCE_TO_DB[track.source],
-        },
-      });
-      await tx.playlist.update({
-        where: { id: playlistId },
-        data: { trackCount: { increment: 1 } },
-      });
-      return created;
-    });
+        const created = await tx.playlistTrack.create({
+          data: {
+            playlistId,
+            position: (maxPosition._max.position ?? -1) + 1,
+            encoded: track.encoded,
+            identifier: track.identifier,
+            title: track.title,
+            author: track.author,
+            durationMs: track.durationMs,
+            uri: track.uri ?? null,
+            artworkUrl: track.artworkUrl ?? null,
+            source: SOURCE_TO_DB[track.source],
+          },
+        });
+        await tx.playlist.update({
+          where: { id: playlistId },
+          data: { trackCount: { increment: 1 } },
+        });
+        return created;
+      }),
+    );
   } catch (error) {
     // Surface a lost race for the position as a retryable conflict instead of
     // an opaque 500.
@@ -220,25 +267,35 @@ export async function addTrackToPlaylist(userId: string, playlistId: string, inp
   }
 }
 
+/** Delete one song inside a locked edit, keeping positions and the count right. */
+export async function dropTrack(
+  tx: Prisma.TransactionClient,
+  playlistId: string,
+  track: { readonly id: string; readonly position: number },
+): Promise<void> {
+  await tx.playlistTrack.delete({ where: { id: track.id } });
+  await closePlaylistGap(tx, playlistId, track.position);
+  await tx.playlist.update({
+    where: { id: playlistId },
+    data: { trackCount: { decrement: 1 } },
+  });
+}
+
 export async function removeTrackFromPlaylist(
   userId: string,
   playlistId: string,
   trackId: string,
 ): Promise<void> {
-  await editPlaylistTracks(getDb(), { playlistId, ownerId: userId }, async (tx) => {
-    const track = await tx.playlistTrack.findFirst({
-      where: { id: trackId, playlistId },
-      select: { id: true, position: true },
-    });
-    if (track === null) throw new NotFoundError('Track not found in that playlist.');
-
-    await tx.playlistTrack.delete({ where: { id: track.id } });
-    await closePlaylistGap(tx, playlistId, track.position);
-    await tx.playlist.update({
-      where: { id: playlistId },
-      data: { trackCount: { decrement: 1 } },
-    });
-  });
+  await writing(userId, () =>
+    editPlaylistTracks(getDb(), { playlistId, ownerId: userId }, async (tx) => {
+      const track = await tx.playlistTrack.findFirst({
+        where: { id: trackId, playlistId },
+        select: { id: true, position: true },
+      });
+      if (track === null) throw new NotFoundError('Track not found in that playlist.');
+      await dropTrack(tx, playlistId, track);
+    }),
+  );
 }
 
 /* ------------------------------------------------- export / import / copy */
@@ -297,28 +354,30 @@ export async function importPlaylist(userId: string, input: unknown) {
   const name = existing === null ? data.name : `${data.name} (imported)`.slice(0, 100);
 
   try {
-    return await db.playlist.create({
-      data: {
-        ownerId: userId,
-        name,
-        description: data.description,
-        folder: data.folder,
-        trackCount: data.tracks.length,
-        tracks: {
-          create: data.tracks.map((track, position) => ({
-            position,
-            encoded: track.encoded ?? '',
-            identifier: track.identifier,
-            title: track.title,
-            author: track.author,
-            durationMs: track.durationMs,
-            uri: track.uri ?? null,
-            artworkUrl: track.artworkUrl ?? null,
-            source: SOURCE_TO_DB[track.source],
-          })),
+    return await writing(userId, () =>
+      db.playlist.create({
+        data: {
+          ownerId: userId,
+          name,
+          description: data.description,
+          folder: data.folder,
+          trackCount: data.tracks.length,
+          tracks: {
+            create: data.tracks.map((track, position) => ({
+              position,
+              encoded: track.encoded ?? '',
+              identifier: track.identifier,
+              title: track.title,
+              author: track.author,
+              durationMs: track.durationMs,
+              uri: track.uri ?? null,
+              artworkUrl: track.artworkUrl ?? null,
+              source: SOURCE_TO_DB[track.source],
+            })),
+          },
         },
-      },
-    });
+      }),
+    );
   } catch (error) {
     if (isUniqueConstraintError(error)) {
       throw new ConflictError('A playlist with that name appeared just now. Try again.');

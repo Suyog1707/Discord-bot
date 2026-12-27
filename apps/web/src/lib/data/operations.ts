@@ -35,6 +35,12 @@ import {
 } from '@/lib/services/history';
 import { getOverviewPage } from '@/lib/services/overview';
 import {
+  getPlaylistPage,
+  getPlaylistsPage,
+  playlistPageQuerySchema,
+} from '@/lib/services/playlist-pages';
+import { restorePlaylistTrack, takeOutPlaylistTrack } from '@/lib/services/playlist-undo';
+import {
   createPlaylist,
   deletePlaylist,
   duplicatePlaylist,
@@ -74,6 +80,8 @@ const historyPage = z.tuple([historyPageQuerySchema]);
 // The dislikes page takes the same query as the other lists.
 const songPage = z.tuple([dislikePageQuerySchema]);
 const trackKeys = z.tuple([z.array(z.string().min(1).max(600)).min(1).max(100)]);
+const twoIds = z.tuple([z.string(), z.string()]);
+const playlistPage = z.tuple([z.string(), playlistPageQuerySchema]);
 const analyticsPage = z.tuple([
   z.object({ guild: z.string().optional(), days: analyticsDaysSchema.optional() }),
 ]);
@@ -114,6 +122,14 @@ export const operations = {
   clearHistory: operation(none, ({ userId }) => clearHistory(userId)),
 
   // Playlists
+  getPlaylistsPage: operation(none, ({ userId }) => getPlaylistsPage(userId)),
+  getPlaylistPage: operation(playlistPage, ({ userId }, playlistId, page) =>
+    getPlaylistPage(userId, playlistId, page),
+  ),
+  takeOutPlaylistTrack: operation(twoIds, ({ userId }, playlistId, trackId) =>
+    takeOutPlaylistTrack(userId, playlistId, trackId),
+  ),
+  restorePlaylistTrack: operation(id, ({ userId }, token) => restorePlaylistTrack(userId, token)),
   listPlaylists: operation(none, ({ userId }) => listPlaylists(userId)),
   getPlaylist: operation(id, ({ userId }, playlistId) => getPlaylist(userId, playlistId)),
   createPlaylist: operation(input, ({ userId }, values) => createPlaylist(userId, values)),

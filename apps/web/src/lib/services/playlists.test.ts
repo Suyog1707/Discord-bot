@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => {
     playlist: { trackCount: 1 },
     editPlaylistTracks: vi.fn(),
     closePlaylistGap: vi.fn(),
+    db: { playlist: { updateMany: vi.fn(), findUnique: vi.fn() } },
   };
 });
 vi.mock('@discord-music/database', async (original) => ({
@@ -17,10 +18,10 @@ vi.mock('@discord-music/database', async (original) => ({
   editPlaylistTracks: mocks.editPlaylistTracks,
   closePlaylistGap: mocks.closePlaylistGap,
 }));
-// Nothing outside the locked edit may touch the database.
-vi.mock('@/lib/db', () => ({ getDb: () => ({}) }));
+// Changing songs may not touch the database outside the locked edit.
+vi.mock('@/lib/db', () => ({ getDb: () => mocks.db }));
 
-import { addTrackToPlaylist, removeTrackFromPlaylist } from './playlists';
+import { addTrackToPlaylist, removeTrackFromPlaylist, updatePlaylist } from './playlists';
 
 const track = {
   encoded: 'e',
@@ -77,5 +78,16 @@ describe('changing the songs of a playlist by hand', () => {
       'Track not found in that playlist.',
     );
     expect(mocks.tx.playlistTrack.delete).not.toHaveBeenCalled();
+  });
+});
+
+describe('renaming a playlist', () => {
+  it('says it is gone when it was deleted before being read back', async () => {
+    mocks.db.playlist.updateMany.mockResolvedValue({ count: 1 });
+    mocks.db.playlist.findUnique.mockResolvedValue(null);
+    await expect(updatePlaylist('u', 'p', { name: 'New' })).rejects.toMatchObject({
+      statusCode: 404,
+      message: 'Playlist not found.',
+    });
   });
 });

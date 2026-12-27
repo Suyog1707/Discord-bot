@@ -35,7 +35,7 @@ Every route is rate-limited per user; 429 responses include `Retry-After`.
 | DELETE           | `/api/user/dislikes/:trackKey`      | Un-reject one track (key URL-encoded)                                                                |
 | GET/POST         | `/api/playlist`                     | List / create playlists                                                                              |
 | GET/PATCH/DELETE | `/api/playlist/:id`                 | Read / rename+visibility / delete                                                                    |
-| POST             | `/api/playlist/:id/tracks`          | Append a track                                                                                       |
+| GET/POST         | `/api/playlist/:id/tracks`          | List the songs (paged, see below) / append a track                                                   |
 | DELETE           | `/api/playlist/:id/tracks/:trackId` | Remove a track                                                                                       |
 | GET/DELETE       | `/api/settings/sessions`            | List sessions / revoke all others                                                                    |
 | DELETE           | `/api/settings/sessions/:id`        | Revoke one session                                                                                   |
@@ -63,6 +63,24 @@ only the first 8 words count. `?sort=` is `newest` (default), `oldest`, `title` 
 made under. An empty parameter means an absent one. `total` counts every song
 matching `q`. Pages can be up to 45 seconds behind songs played or added from
 Discord.
+
+`GET /api/playlist/:id/tracks` answers `{ items, nextCursor, total }`. Each item
+is `{ id, title, author, durationMs, uri, artworkUrl, fromSpotify }`. `?q=` keeps
+songs whose title or artist contains every word (up to 8), ignoring case.
+`?sort=` is `position` (default, the playlist's order), `title`, `artist` or
+`newest` (recently added). `?limit=` and `?cursor=` work as for the song lists
+above. If the playlist has been synced since, or the last song of a page is gone,
+the next page starts over from the first song: drop the ones you already have and
+keep following `nextCursor`. Another user's playlist
+is `NOT_FOUND`.
+
+Each playlist in `GET /api/playlist` has `sync`: `null` when it is not from
+Spotify, else `{ lastSyncedAt, allowed, reason }`. `reason` says why a re-sync is
+not allowed. When Spotify has not answered yet, `allowed` is `true`.
+
+Playlists, their songs and the list of Spotify playlists are cached for up to 45
+seconds. Changes made on the website show at once; songs changed from Discord can
+show up to 45 seconds late.
 
 `POST /api/user/dislikes/remove` takes `{ trackKeys: string[] (1..100),
 guildId? }` and answers `{ removed }` — how many of the caller's own rows went

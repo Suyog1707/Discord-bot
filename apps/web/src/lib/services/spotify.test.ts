@@ -1,7 +1,10 @@
+import { ConflictError } from '@discord-music/shared';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const listPlaylists = vi.fn<(token: string) => Promise<unknown>>();
 const findUnique = vi.fn();
+const updateMany = vi.fn();
+const refreshTokens = vi.fn();
 const findFirst = vi.fn();
 const getPlaylistMeta = vi.fn();
 const spotifyGet = vi.fn();
@@ -10,6 +13,7 @@ const syncPlaylistFromSpotify = vi.fn();
 vi.mock('@/lib/spotify/client', () => ({
   listPlaylists: (t: string): Promise<unknown> => listPlaylists(t),
   getPlaylistMeta: (...args: unknown[]): unknown => getPlaylistMeta(...args),
+  refreshTokens: (...args: unknown[]): unknown => refreshTokens(...args),
   spotifyGet: (...args: unknown[]): unknown => spotifyGet(...args),
 }));
 vi.mock('@discord-music/database', () => ({
@@ -20,12 +24,18 @@ vi.mock('@/lib/crypto', () => ({ decryptToken: (v: string) => v, encryptToken: (
 vi.mock('@/lib/logger', () => ({ getLogger: () => ({ child: () => ({ info: vi.fn() }) }) }));
 vi.mock('@/lib/db', () => ({
   getDb: () => ({
-    spotifyAccount: { findUnique },
+    spotifyAccount: { findUnique, updateMany },
     playlist: { findMany: () => Promise.resolve([]), findFirst },
   }),
 }));
 
-import { importSpotifyItem, listImportable, syncSpotifyPlaylist } from './spotify';
+import {
+  getValidAccessToken,
+  importSpotifyItem,
+  listImportable,
+  syncSpotifyPlaylist,
+} from './spotify';
+import { clearUserCache } from './user-cache';
 
 const summary = (id: string, owner: string | undefined, collaborative?: boolean) => ({
   id,
@@ -39,6 +49,7 @@ const summary = (id: string, owner: string | undefined, collaborative?: boolean)
 
 beforeEach(() => {
   vi.clearAllMocks();
+  clearUserCache('user');
   findUnique.mockResolvedValue({
     id: 'a',
     spotifyId: 'me',
@@ -157,11 +168,75 @@ describe('import and sync', () => {
     expect(syncPlaylistFromSpotify).not.toHaveBeenCalled();
   });
 
+  it('says a failed sync changed nothing, keeping the kind of error', async () => {
+    syncPlaylistFromSpotify.mockImplementation(() =>
+      Promise.reject(new ConflictError('Try again.', { details: { a: 1 } })),
+    );
+
+    await expect(syncSpotifyPlaylist('user', 'p')).rejects.toMatchObject({
+      name: 'ConflictError',
+      statusCode: 409,
+      details: { a: 1 },
+      message: 'Try again. Your playlist was not changed.',
+    });
+    await expect(importSpotifyItem('user', 'sp')).rejects.toThrow(/^Try again\.$/u);
+  });
+
+  it('forgets the cached list after a sync, however it ended', async () => {
+    listPlaylists.mockResolvedValue([]);
+    await listImportable('user');
+    await listImportable('user');
+    expect(listPlaylists).toHaveBeenCalledTimes(1);
+
+    syncPlaylistFromSpotify.mockRejectedValueOnce(new Error('down'));
+    await expect(importSpotifyItem('user', 'sp')).rejects.toThrow('down');
+    await listImportable('user');
+    expect(listPlaylists).toHaveBeenCalledTimes(2);
+  });
+
   it('refuses a playlist that is not the user\u2019s or not from Spotify', async () => {
     findFirst.mockResolvedValueOnce(null);
     await expect(syncSpotifyPlaylist('user', 'p')).rejects.toThrow('Playlist not found.');
     findFirst.mockResolvedValueOnce({ spotifyId: null });
     await expect(syncSpotifyPlaylist('user', 'p')).rejects.toThrow('not imported from Spotify');
     expect(getPlaylistMeta).not.toHaveBeenCalled();
+  });
+});
+
+describe('refreshing an expired token', () => {
+  beforeEach(() => {
+    findUnique.mockResolvedValue({
+      id: 'a',
+      spotifyId: 'me',
+      accessToken: 'old',
+      refreshToken: 'ref-a',
+      expiresAt: new Date(0),
+    });
+    refreshTokens.mockResolvedValue({
+      accessToken: 'new',
+      refreshToken: 'ref-a2',
+      expiresAt: new Date(),
+    });
+  });
+
+  it('writes only over the refresh token it read', async () => {
+    updateMany.mockResolvedValue({ count: 1 });
+    await expect(getValidAccessToken('user')).resolves.toBe('new');
+    expect(updateMany.mock.calls[0]?.[0]).toMatchObject({
+      where: { id: 'a', refreshToken: 'ref-a' },
+    });
+  });
+
+  it('gives no token when another account was linked meanwhile', async () => {
+    updateMany.mockImplementation(() => {
+      findUnique.mockResolvedValue({ spotifyId: 'other' });
+      return Promise.resolve({ count: 0 });
+    });
+    await expect(getValidAccessToken('user')).rejects.toThrow('Please try again.');
+  });
+
+  it('still answers when another request refreshed the same account first', async () => {
+    updateMany.mockResolvedValue({ count: 0 });
+    await expect(getValidAccessToken('user')).resolves.toBe('new');
   });
 });

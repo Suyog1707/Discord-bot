@@ -18,6 +18,7 @@ import {
   LIKED_SONGS_ID,
   NotFoundError,
   UpstreamError,
+  isAppError,
   readSpotifySongs,
   spotifyPlaylistCount,
 } from '@discord-music/shared';
@@ -25,6 +26,8 @@ import {
 import { decryptToken, encryptToken } from '@/lib/crypto';
 import { getDb } from '@/lib/db';
 import { getLogger } from '@/lib/logger';
+import type { PlaylistSyncInfo } from '@/lib/services/playlists';
+import { cachedForUser, clearUserCache } from '@/lib/services/user-cache';
 import {
   exchangeCode,
   getPlaylistMeta,
@@ -32,6 +35,7 @@ import {
   listPlaylists,
   refreshTokens,
   spotifyGet,
+  type SpotifyPlaylistSummary,
 } from '@/lib/spotify/client';
 
 const EXPIRY_SKEW_MS = 60_000;
@@ -44,32 +48,41 @@ export async function completeLink(userId: string, code: string): Promise<void> 
   const tokens = await exchangeCode(code);
   const profile = await getProfile(tokens.accessToken);
 
-  await getDb().spotifyAccount.upsert({
-    where: { userId },
-    update: {
-      spotifyId: profile.id,
-      displayName: profile.display_name,
-      country: profile.country ?? null,
-      accessToken: encryptToken(tokens.accessToken),
-      refreshToken: encryptToken(tokens.refreshToken),
-      expiresAt: tokens.expiresAt,
-      scopes: tokens.scopes,
-    },
-    create: {
-      userId,
-      spotifyId: profile.id,
-      displayName: profile.display_name,
-      country: profile.country ?? null,
-      accessToken: encryptToken(tokens.accessToken),
-      refreshToken: encryptToken(tokens.refreshToken),
-      expiresAt: tokens.expiresAt,
-      scopes: tokens.scopes,
-    },
-  });
+  try {
+    await getDb().spotifyAccount.upsert({
+      where: { userId },
+      update: {
+        spotifyId: profile.id,
+        displayName: profile.display_name,
+        country: profile.country ?? null,
+        accessToken: encryptToken(tokens.accessToken),
+        refreshToken: encryptToken(tokens.refreshToken),
+        expiresAt: tokens.expiresAt,
+        scopes: tokens.scopes,
+      },
+      create: {
+        userId,
+        spotifyId: profile.id,
+        displayName: profile.display_name,
+        country: profile.country ?? null,
+        accessToken: encryptToken(tokens.accessToken),
+        refreshToken: encryptToken(tokens.refreshToken),
+        expiresAt: tokens.expiresAt,
+        scopes: tokens.scopes,
+      },
+    });
+  } finally {
+    clearUserCache(userId);
+  }
 }
 
 export async function disconnectSpotify(userId: string): Promise<void> {
-  const { count } = await getDb().spotifyAccount.deleteMany({ where: { userId } });
+  let count: number;
+  try {
+    ({ count } = await getDb().spotifyAccount.deleteMany({ where: { userId } }));
+  } finally {
+    clearUserCache(userId);
+  }
   if (count === 0) throw new NotFoundError('No Spotify account is linked.');
 }
 
@@ -131,6 +144,7 @@ export async function getValidAccessToken(userId: string): Promise<string> {
   if (accessToken === null || refreshToken === null) {
     // Encryption key rotated since linking — stored tokens are unreadable.
     await db.spotifyAccount.delete({ where: { id: account.id } }).catch(() => undefined);
+    clearUserCache(userId);
     throw new UpstreamError('Your Spotify link expired. Please connect it again.');
   }
 
@@ -139,14 +153,25 @@ export async function getValidAccessToken(userId: string): Promise<string> {
   }
 
   const refreshed = await refreshTokens(refreshToken);
-  await db.spotifyAccount.update({
-    where: { id: account.id },
+  // Linking another account reuses the row, so write only over the token read.
+  const { count } = await db.spotifyAccount.updateMany({
+    where: { id: account.id, refreshToken: account.refreshToken },
     data: {
       accessToken: encryptToken(refreshed.accessToken),
       refreshToken: encryptToken(refreshed.refreshToken),
       expiresAt: refreshed.expiresAt,
     },
   });
+  if (count === 0) {
+    // Another request refreshed the same account first: this token works too.
+    const now = await db.spotifyAccount.findUnique({
+      where: { userId },
+      select: { spotifyId: true },
+    });
+    if (now?.spotifyId !== account.spotifyId) {
+      throw new UpstreamError('Your Spotify link changed just now. Please try again.');
+    }
+  }
   return refreshed.accessToken;
 }
 
@@ -168,25 +193,111 @@ export interface ImportableItem {
   readonly importBlocked: boolean;
 }
 
-export async function listImportable(userId: string): Promise<readonly ImportableItem[]> {
-  const accessToken = await getValidAccessToken(userId);
-  const [playlists, existing, status] = await Promise.all([
-    listPlaylists(accessToken),
-    getDb().playlist.findMany({
-      where: { ownerId: userId, spotifyId: { not: null } },
-      select: { id: true, spotifyId: true },
-    }),
-    getSpotifyStatus(userId),
-  ]);
-  const bytSpotifyId = new Map(existing.map((row) => [row.spotifyId, row.id]));
+export interface SpotifyLink {
+  readonly spotifyId: string;
+  readonly displayName: string | null;
+}
 
-  const items: ImportableItem[] = [
+export function findSpotifyLink(userId: string): Promise<SpotifyLink | null> {
+  return getDb().spotifyAccount.findUnique({
+    where: { userId },
+    select: { spotifyId: true, displayName: true },
+  });
+}
+
+/** The linked account's playlists on Spotify, cached. */
+function spotifyPlaylists(userId: string, accountId: string) {
+  return cachedForUser(userId, JSON.stringify(['spotify-playlists', accountId]), async () =>
+    listPlaylists(await getValidAccessToken(userId)),
+  );
+}
+
+export type SpotifyPlaylists =
+  | { readonly status: 'ready'; readonly playlists: readonly SpotifyPlaylistSummary[] }
+  | { readonly status: 'slow' }
+  | { readonly status: 'failed'; readonly error: unknown };
+
+/**
+ * The list, if Spotify answers within `waitMs`. Never rejects; a slow load goes
+ * on into the cache.
+ */
+export async function waitForSpotifyPlaylists(
+  userId: string,
+  accountId: string,
+  waitMs: number,
+): Promise<SpotifyPlaylists> {
+  let timer: NodeJS.Timeout | undefined;
+  const slow = new Promise<SpotifyPlaylists>((resolve) => {
+    timer = setTimeout(() => {
+      resolve({ status: 'slow' });
+    }, waitMs);
+  });
+  const loaded = spotifyPlaylists(userId, accountId).then(
+    (playlists): SpotifyPlaylists => ({ status: 'ready', playlists }),
+    (error: unknown): SpotifyPlaylists => ({ status: 'failed', error }),
+  );
+  try {
+    return await Promise.race([loaded, slow]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * True when Spotify's Development Mode will probably refuse this playlist. An
+ * unknown owner id is not evidence of a block, so it is allowed.
+ */
+const isBlocked = (playlist: SpotifyPlaylistSummary, accountId: string): boolean =>
+  playlist.collaborative !== true &&
+  playlist.owner?.id !== undefined &&
+  playlist.owner.id !== accountId;
+
+/** What a saved playlist can do about Spotify; `list` null when nobody asked. */
+export function syncInfo(
+  row: { readonly spotifyId: string | null; readonly syncedAt: Date | null },
+  account: SpotifyLink | null,
+  list: SpotifyPlaylists | null,
+): PlaylistSyncInfo | null {
+  if (row.spotifyId === null) return null;
+  const lastSyncedAt = row.syncedAt;
+  if (account === null) {
+    return { lastSyncedAt, allowed: false, reason: 'Connect Spotify in Settings to re-sync.' };
+  }
+  const found =
+    list?.status === 'ready' ? list.playlists.find((one) => one.id === row.spotifyId) : undefined;
+  return found !== undefined && isBlocked(found, account.spotifyId)
+    ? {
+        lastSyncedAt,
+        allowed: false,
+        reason: 'Spotify only lets you re-sync playlists you own or collaborate on.',
+      }
+    : { lastSyncedAt, allowed: true, reason: null };
+}
+
+/** `rows` with their `sync`, asking Spotify only when one of them is from there. */
+export async function withSync<
+  TRow extends { readonly spotifyId: string | null; readonly syncedAt: Date | null },
+>(userId: string, rows: readonly TRow[], waitMs: number) {
+  const account = rows.some((row) => row.spotifyId !== null) ? await findSpotifyLink(userId) : null;
+  const list =
+    account === null ? null : await waitForSpotifyPlaylists(userId, account.spotifyId, waitMs);
+  return rows.map((row) => ({ ...row, sync: syncInfo(row, account, list) }));
+}
+
+/** Liked Songs and every playlist, marked with the saved copy of each. */
+export function toImportable(
+  playlists: readonly SpotifyPlaylistSummary[],
+  saved: readonly { readonly id: string; readonly spotifyId: string | null }[],
+  accountId: string,
+): readonly ImportableItem[] {
+  const bySpotifyId = new Map(saved.map((row) => [row.spotifyId, row.id]));
+  return [
     {
       spotifyId: LIKED_SONGS_ID,
       name: 'Liked Songs',
       trackCount: 0,
       owner: null,
-      importedPlaylistId: bytSpotifyId.get(LIKED_SONGS_ID) ?? null,
+      importedPlaylistId: bySpotifyId.get(LIKED_SONGS_ID) ?? null,
       importBlocked: false, // the library endpoint is always allowed
     },
     ...playlists.map((playlist) => ({
@@ -194,16 +305,23 @@ export async function listImportable(userId: string): Promise<readonly Importabl
       name: playlist.name,
       trackCount: spotifyPlaylistCount(playlist),
       owner: playlist.owner?.display_name ?? null,
-      importedPlaylistId: bytSpotifyId.get(playlist.id) ?? null,
-      // Unknown owner id (either side) is not evidence of a block, so allow it.
-      importBlocked:
-        playlist.collaborative !== true &&
-        playlist.owner?.id !== undefined &&
-        status.spotifyId !== null &&
-        playlist.owner.id !== status.spotifyId,
+      importedPlaylistId: bySpotifyId.get(playlist.id) ?? null,
+      importBlocked: isBlocked(playlist, accountId),
     })),
   ];
-  return items;
+}
+
+export async function listImportable(userId: string): Promise<readonly ImportableItem[]> {
+  const account = await findSpotifyLink(userId);
+  if (account === null) throw new NotFoundError('Link your Spotify account first.');
+  const [playlists, saved] = await Promise.all([
+    spotifyPlaylists(userId, account.spotifyId),
+    getDb().playlist.findMany({
+      where: { ownerId: userId, spotifyId: { not: null } },
+      select: { id: true, spotifyId: true },
+    }),
+  ]);
+  return toImportable(playlists, saved, account.spotifyId);
 }
 
 /** `trackCount` and `changed` repeat `total` and `status` for the pages. */
@@ -236,13 +354,18 @@ async function syncFromSpotify(
     ...(playlistId === undefined ? {} : { playlistId }),
     snapshotId: meta.snapshot_id ?? null,
   };
-  const result =
-    (await syncedPlaylistIfCurrent(db, target)) ??
-    (await syncPlaylistFromSpotify(db, {
-      ...target,
-      name: meta.name,
-      list: await readSpotifySongs((url) => spotifyGet(accessToken, url, deadline), spotifyId),
-    }));
+  let result: PlaylistSyncResult;
+  try {
+    result =
+      (await syncedPlaylistIfCurrent(db, target)) ??
+      (await syncPlaylistFromSpotify(db, {
+        ...target,
+        name: meta.name,
+        list: await readSpotifySongs((url) => spotifyGet(accessToken, url, deadline), spotifyId),
+      }));
+  } finally {
+    clearUserCache(userId);
+  }
 
   getLogger('spotify-import').child({ userId, spotifyId }).info(
     {
@@ -280,7 +403,15 @@ export async function syncSpotifyPlaylist(
   if (playlist.spotifyId === null) {
     throw new ConflictError('This playlist was not imported from Spotify.');
   }
-  return syncFromSpotify(userId, playlist.spotifyId, playlistId);
+  try {
+    return await syncFromSpotify(userId, playlist.spotifyId, playlistId);
+  } catch (error) {
+    // A sync is one transaction, so this holds. The error keeps its kind.
+    if (isAppError(error) && error.message !== 'Playlist not found.') {
+      error.message = `${error.message} Your playlist was not changed.`;
+    }
+    throw error;
+  }
 }
 
 /**
