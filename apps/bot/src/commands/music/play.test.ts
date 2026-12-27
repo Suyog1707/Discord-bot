@@ -89,11 +89,16 @@ async function playPlaylist(options: {
   rest?: string[];
   restError?: Error;
   capacity?: number;
+  next?: boolean;
+  /** Songs the source could not use. */
+  unplayable?: string[];
+  /** The room was silent, and adding to it started playback. */
+  silent?: boolean;
   editReply?: (call: number) => Promise<void>;
 }) {
   const upcoming = (options.waiting ?? []).map(track);
   const player = {
-    isPlaying: true,
+    isPlaying: options.silent !== true,
     queue: {
       capacity: options.capacity ?? 100,
       loopMode: 'off',
@@ -108,7 +113,7 @@ async function playPlaylist(options: {
     },
     enqueue: (tracks: QueuedTrack[]) => {
       upcoming.push(...tracks);
-      return Promise.resolve({ position: 0, startedPlayback: false });
+      return Promise.resolve({ position: 0, startedPlayback: options.silent === true });
     },
     whenTrackStarts: () => undefined,
   };
@@ -126,6 +131,11 @@ async function playPlaylist(options: {
           tracks: options.head.map(track),
           playlistName: 'Mix',
           truncated: true,
+          leftOut: (options.unplayable ?? []).map((title) => ({
+            title,
+            artist: 'Artist',
+            reason: 'No match found to play',
+          })),
           ...(options.rest === undefined
             ? {}
             : {
@@ -169,7 +179,7 @@ async function playPlaylist(options: {
     id: 'interaction',
     options: {
       getString: (name: string) => (name === 'query' ? 'link' : null),
-      getBoolean: () => null,
+      getBoolean: () => options.next ?? null,
     },
     editReply,
     followUp,
@@ -270,5 +280,41 @@ describe('/play playlist card', () => {
     expect(run.cards[0]?.description).toBe(
       '**Mix** — no songs were added because the queue is full.',
     );
+  });
+
+  it('says "up next" only for songs that were all queued that way', async () => {
+    const whole = await playPlaylist({ head: ['a', 'b'], next: true });
+    await whole.done;
+    expect(whole.cards[0]?.description).toBe('**Mix** — 2 track(s) (up next)');
+
+    const split = await playPlaylist({ head: ['a'], rest: ['b'], next: true });
+    await split.done;
+    await settled();
+    expect(split.cards[1]?.description).toBe('**Mix** — 2 track(s)');
+  });
+
+  it.each([{ rest: undefined }, { rest: ['b'] }])(
+    'speaks only of playable songs when some could not be used (background: $rest)',
+    async ({ rest }) => {
+      const run = await playPlaylist({
+        head: ['a'],
+        ...(rest === undefined ? {} : { rest }),
+        waiting: ['a', 'b'],
+        unplayable: ['local file'],
+      });
+      await run.done;
+      await settled();
+
+      expect(run.cards.at(-1)?.description).toBe(
+        '**Mix** — every playable song in it is already in the queue.',
+      );
+    },
+  );
+
+  it('does not say the playlist is playing when only a restored queue started', async () => {
+    const run = await playPlaylist({ head: ['a'], waiting: ['a'], silent: true });
+    await run.done;
+
+    expect(run.cards[0]?.author?.name).toBe('Already in the queue');
   });
 });

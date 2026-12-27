@@ -103,36 +103,37 @@ function playlistCard(state: {
   readonly queuer: CollectionQueuer;
   readonly startedPlayback: boolean;
   readonly insertNext: boolean;
+  /** Only the first songs honour `insertNext` when more are added afterwards. */
+  readonly hasBackground: boolean;
+  /** Some songs of the playlist could not be used at all. */
+  readonly unplayable: boolean;
   /** `adding` while background work runs; `failed` when it could not finish. */
   readonly progress: 'adding' | 'done' | 'failed';
 }): { author: string; description: string } {
   const { queued, duplicates, leftOut } = state.queuer;
   const count = `${String(queued)} track(s)`;
-  const upNext = state.insertNext ? ' (up next)' : '';
+  const upNext = state.insertNext && !state.hasBackground ? ' (up next)' : '';
 
   let detail: string;
   let emptyAuthor = 'Playlist not queued';
   if (state.progress === 'adding') {
     emptyAuthor = 'Adding playlist';
-    detail = `the rest is being added to the queue…${upNext}`;
+    detail = 'the rest is being added to the queue…';
   } else if (state.progress === 'failed') {
-    detail = `${count} queued${upNext}. Not all of the songs could be queued.`;
+    detail = `${count} queued. Not all of the songs could be queued.`;
   } else if (queued > 0) {
     detail = `${count}${upNext}`;
   } else if (leftOut.length > 0) {
     detail = 'no songs were added because the queue is full.';
   } else if (duplicates > 0) {
     emptyAuthor = 'Already in the queue';
-    detail = 'every song in it is already in the queue.';
+    detail = `every ${state.unplayable ? 'playable ' : ''}song in it is already in the queue.`;
   } else {
     detail = count;
   }
 
-  const author = state.startedPlayback
-    ? 'Now playing playlist'
-    : queued > 0
-      ? 'Queued playlist'
-      : emptyAuthor;
+  let author = emptyAuthor;
+  if (queued > 0) author = state.startedPlayback ? 'Now playing playlist' : 'Queued playlist';
   return { author, description: `**${state.name}** — ${detail}` };
 }
 
@@ -430,6 +431,8 @@ export default defineCommand({
               queuer,
               startedPlayback: queued.startedPlayback,
               insertNext,
+              hasBackground: result.background !== undefined,
+              unplayable: (result.leftOut?.length ?? 0) > 0,
               progress: result.background === undefined ? 'done' : 'adding',
             });
       embed.setAuthor({ name: card.author }).setDescription(card.description);
@@ -498,6 +501,9 @@ export default defineCommand({
           queuer,
           startedPlayback: queued.startedPlayback,
           insertNext,
+          hasBackground: true,
+          // Read now: the background work fills the list as it goes.
+          unplayable: (result.leftOut?.length ?? 0) > 0,
           progress,
         });
         const final = EmbedBuilder.from(embed)
