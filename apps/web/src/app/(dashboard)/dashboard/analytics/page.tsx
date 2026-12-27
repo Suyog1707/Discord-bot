@@ -133,6 +133,7 @@ export default async function AnalyticsPage({
                     key={server.discordId}
                     href={analyticsHref(server.discordId, days)}
                     active={server.discordId === selectedId}
+                    scroll={false}
                     className="max-w-56"
                   >
                     <span className="truncate">{server.name}</span>
@@ -146,6 +147,7 @@ export default async function AnalyticsPage({
                   key={period}
                   href={analyticsHref(selectedId, period)}
                   active={period === days}
+                  scroll={false}
                 >
                   {`${String(period)} days`}
                 </TabLink>

@@ -34,17 +34,21 @@ export function TabNav({
 export function TabLink({
   href,
   active,
+  scroll,
   children,
   className,
 }: {
   href: ComponentProps<typeof Link>['href'];
   active: boolean;
+  /** `false` keeps the page where it is, for tabs that change only a part of it. */
+  scroll?: boolean | undefined;
   children: ReactNode;
   className?: string | undefined;
 }) {
   return (
     <AppLink
       href={href}
+      {...(scroll !== undefined && { scroll })}
       aria-current={active ? 'page' : undefined}
       className={cn(tabStyles({ active }), className)}
     >
