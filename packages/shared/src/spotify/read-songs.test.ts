@@ -68,6 +68,30 @@ describe('readSpotifySongs', () => {
       { title: 'Gone', artist: 'One, Two', reason: 'unavailable' },
       { title: 'Episode', artist: '', reason: 'not_music' },
     ]);
+    expect(list.complete).toBe(false);
+  });
+
+  it.each([
+    ['a null entry', null],
+    ['a null item', { item: null }],
+    ['a song without an id', { item: { ...track('x'), id: null } }],
+  ])('is not complete with %s', async (_case, entry) => {
+    const page = { items: [{ item: track('1') }, entry], next: null, total: 2 };
+    expect((await readSpotifySongs(pages(page), 'p')).complete).toBe(false);
+  });
+
+  it('stays complete with local files and episodes', async () => {
+    const page = {
+      items: [
+        { item: track('1') },
+        { item: { ...track('x'), id: null, is_local: true } },
+        { item: { id: 'ep', name: 'Episode', duration_ms: 5 } },
+      ],
+      next: null,
+      total: 3,
+    };
+    const list = await readSpotifySongs(pages(page), 'p');
+    expect(list.skipped).toHaveLength(2);
     expect(list.complete).toBe(true);
   });
 

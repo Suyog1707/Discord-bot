@@ -32,7 +32,10 @@ export interface SkippedSong {
 export interface SpotifySongList {
   readonly songs: readonly SpotifySong[];
   readonly skipped: readonly SkippedSong[];
-  /** False when some of the playlist may not have been seen. */
+  /**
+   * False when some of the playlist may not have been seen, or an entry was
+   * `unavailable`: the sync then deletes nothing.
+   */
   readonly complete: boolean;
   /** Entries Spotify reports beyond the ones read. */
   readonly notRead: number;
@@ -148,7 +151,10 @@ export async function readSpotifySongs(
     url !== null ||
     (total !== null && entries < total) ||
     (total === null && entries === 0) ||
-    (entries > 0 && songs.length === 0)
+    (entries > 0 && songs.length === 0) ||
+    // Such an entry cannot be told apart from a saved song, so nothing may be
+    // deleted on its account.
+    skipped.some((entry) => entry.reason === 'unavailable')
   );
   return { songs, skipped, complete, notRead: Math.max(0, (total ?? 0) - entries) };
 }

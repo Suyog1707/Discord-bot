@@ -85,3 +85,19 @@ export function isRecordNotFoundError(error: unknown): boolean {
 export function isForeignKeyError(error: unknown): boolean {
   return error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2003';
 }
+
+/**
+ * Postgres gave up on a wait: `lock_timeout` (55P03) or `statement_timeout`
+ * (57014).
+ */
+export function isLockTimeoutError(error: unknown): boolean {
+  // Raw queries report the Postgres code; model calls only have it in the text.
+  if (error instanceof Prisma.PrismaClientKnownRequestError) {
+    const code = error.meta?.code;
+    return error.code === 'P2010' && (code === '55P03' || code === '57014');
+  }
+  return (
+    error instanceof Prisma.PrismaClientUnknownRequestError &&
+    /PostgresError \{ code: "(?:55P03|57014)"/u.test(error.message)
+  );
+}

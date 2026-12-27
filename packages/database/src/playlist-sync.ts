@@ -25,7 +25,7 @@ import {
 } from '@discord-music/shared';
 import { Prisma, type Playlist, type PrismaClient } from '@prisma/client';
 
-import { isUniqueConstraintError } from './client.js';
+import { isLockTimeoutError, isUniqueConstraintError } from './client.js';
 
 export interface SpotifyPlaylistInput {
   /** Internal user id of the owner. */
@@ -76,6 +76,18 @@ export interface SyncPlan {
 const SHIFT_OFFSET = 1_000_000;
 /** A web request has to end inside 55 seconds. */
 const TRANSACTION = { maxWait: 3_000, timeout: 15_000 } as const;
+
+/**
+ * The transaction timeout does not interrupt a query waiting for a lock, so
+ * Postgres has to give up by itself. One row lock can mean two waits in a row,
+ * each with its own `lock_timeout`; the statement timeout bounds their sum.
+ */
+const limitLockWait = (tx: Prisma.TransactionClient) =>
+  tx.$executeRaw`SELECT set_config('lock_timeout', '10s', true),
+    set_config('statement_timeout', '12s', true)`;
+
+const busy = (cause: unknown): ConflictError =>
+  new ConflictError('This playlist is being synced. Try again in a moment.', { cause });
 
 const identifierOf = (song: SpotifySong): string => `spotify:track:${song.spotifyId}`;
 
@@ -222,11 +234,11 @@ function freeName(wanted: string, taken: ReadonlySet<string>): string {
 
 /** Matches the saved copy of a Spotify playlist: the one named, else the oldest. */
 function savedCopy(input: { ownerId: string; spotifyId: string; playlistId?: string }): Prisma.Sql {
-  const which =
-    input.playlistId === undefined
-      ? Prisma.sql`"spotifyId" = ${input.spotifyId}`
-      : Prisma.sql`id = ${input.playlistId}`;
-  return Prisma.sql`SELECT id FROM playlists WHERE "ownerId" = ${input.ownerId} AND ${which}
+  // The id must belong to this Spotify playlist, or a sync would overwrite another.
+  const named =
+    input.playlistId === undefined ? Prisma.empty : Prisma.sql`AND id = ${input.playlistId}`;
+  return Prisma.sql`SELECT id FROM playlists
+    WHERE "ownerId" = ${input.ownerId} AND "spotifyId" = ${input.spotifyId} ${named}
     ORDER BY "createdAt" ASC, id ASC LIMIT 1`;
 }
 
@@ -365,6 +377,7 @@ export async function syncPlaylistFromSpotify(
 ): Promise<PlaylistSyncResult> {
   try {
     return await db.$transaction(async (tx) => {
+      await limitLockWait(tx);
       // Two syncs of one playlist run one after the other: the second then finds
       // nothing left to do. Taken before reading, so it also covers first
       // imports. Always this lock before the row lock.
@@ -381,6 +394,7 @@ export async function syncPlaylistFromSpotify(
       return importPlaylist(tx, input);
     }, TRANSACTION);
   } catch (error) {
+    if (isLockTimeoutError(error)) throw busy(error);
     if (isUniqueConstraintError(error)) {
       throw new ConflictError('The playlist changed while it was being synced. Try again.', {
         cause: error,
@@ -435,16 +449,22 @@ export async function editPlaylistTracks<T>(
   edit: (tx: Prisma.TransactionClient, playlist: Playlist) => Promise<T>,
 ): Promise<T> {
   const { playlistId, ownerId } = where;
-  return db.$transaction(async (tx) => {
-    await tx.$queryRaw(
-      Prisma.sql`SELECT id FROM playlists WHERE id = ${playlistId} AND "ownerId" = ${ownerId} FOR UPDATE`,
-    );
-    const playlist = await tx.playlist.findFirst({ where: { id: playlistId, ownerId } });
-    if (playlist === null) throw new NotFoundError('Playlist not found.');
-    const result = await edit(tx, playlist);
-    await tx.playlist.update({ where: { id: playlistId }, data: { spotifySnapshotId: null } });
-    return result;
-  }, TRANSACTION);
+  try {
+    return await db.$transaction(async (tx) => {
+      await limitLockWait(tx);
+      await tx.$queryRaw(
+        Prisma.sql`SELECT id FROM playlists WHERE id = ${playlistId} AND "ownerId" = ${ownerId} FOR UPDATE`,
+      );
+      const playlist = await tx.playlist.findFirst({ where: { id: playlistId, ownerId } });
+      if (playlist === null) throw new NotFoundError('Playlist not found.');
+      const result = await edit(tx, playlist);
+      await tx.playlist.update({ where: { id: playlistId }, data: { spotifySnapshotId: null } });
+      return result;
+    }, TRANSACTION);
+  } catch (error) {
+    if (isLockTimeoutError(error)) throw busy(error);
+    throw error;
+  }
 }
 
 /** Move every song after `position` up one place, once that one is deleted. */
