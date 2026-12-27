@@ -1,3 +1,5 @@
+import { Fragment } from 'react';
+
 import { MiniPlayer } from '@/components/dashboard/mini-player';
 import { Logo, LogoMark } from '@/components/logo';
 import { AppLink } from '@/components/navigation/app-link';
@@ -66,7 +68,7 @@ export default async function DashboardLayout({ children }: { children: React.Re
           {/* The slot can still be loading at hydration. React then replays whatever suspended,
               and replaying <main> itself loses the hydration position (error #418). A keyed
               Fragment takes that place; React unwraps an unkeyed one. */}
-          {children}
+          <Fragment key="page">{children}</Fragment>
         </main>
       </div>
       <MiniPlayer />
