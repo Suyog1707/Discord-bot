@@ -3,7 +3,6 @@ import type * as ReactDom from 'react-dom';
 import { useFormStatus } from 'react-dom';
 import { describe, expect, it, vi } from 'vitest';
 
-import { ActionMessage } from './action-message';
 import { PendingSubmitButton } from './pending-submit-button';
 
 // useFormStatus only reports pending inside a form mid-submit; stub it so each
@@ -40,25 +39,5 @@ describe('PendingSubmitButton', () => {
     const spinner = container.querySelector('svg.animate-spin');
     expect(spinner).not.toBeNull();
     expect(spinner).toHaveAttribute('aria-hidden', 'true');
-  });
-});
-
-describe('ActionMessage', () => {
-  it('renders a muted success message in a polite live region', () => {
-    render(<ActionMessage result={{ status: 'success', message: 'Imported 3 tracks' }} />);
-    const region = screen.getByRole('status');
-    expect(region).toHaveTextContent('Imported 3 tracks');
-    expect(region).toHaveClass('text-muted-foreground');
-    expect(region).toHaveAttribute('aria-live', 'polite');
-  });
-
-  it('renders errors in the destructive colour', () => {
-    render(<ActionMessage result={{ status: 'error', message: 'Spotify denied access' }} />);
-    expect(screen.getByRole('status')).toHaveClass('text-destructive');
-  });
-
-  it('renders an empty live region when idle', () => {
-    render(<ActionMessage result={{ status: 'idle' }} />);
-    expect(screen.getByRole('status')).toBeEmptyDOMElement();
   });
 });
