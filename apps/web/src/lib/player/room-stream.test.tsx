@@ -317,6 +317,20 @@ describe('useRoom accepted commands', () => {
     expect(toastError).not.toHaveBeenCalled();
   });
 
+  it.each([{ action: 'previous' }, { action: 'jump', position: 2 }] as const)(
+    'does not wait after $action, which may rightly stay silent',
+    async (command) => {
+      const { result } = player();
+      goLive();
+      act(() => {
+        void result.current.send(command);
+      });
+      await reply();
+      await pass(10_000);
+      expect(toastError).not.toHaveBeenCalled();
+    },
+  );
+
   it('does not wait when the bot reacted before the server answered', async () => {
     const { result } = player();
     goLive();

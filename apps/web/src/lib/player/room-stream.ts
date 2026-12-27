@@ -240,7 +240,10 @@ export function useRoom(
       const events = sentTo?.events ?? 0;
       // The room travels with every command; the bot routes on it.
       const accepted = await run(`/api/player/${guildId}`, { ...command, voiceChannelId });
-      if (accepted) awaitReaction(url, sentTo, events);
+      // Silence proves nothing for these: Previous on the first song sends no event,
+      // and a jump sends one only when the new song starts, which can take long.
+      const slow = command.action === 'previous' || command.action === 'jump';
+      if (accepted && !slow) awaitReaction(url, sentTo, events);
       return accepted;
     },
     [run, url, guildId, voiceChannelId],
