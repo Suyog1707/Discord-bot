@@ -47,6 +47,26 @@ describe('NumberField', () => {
     expect(change.mock.calls).toEqual([[10], [10], [9]]);
   });
 
+  it.each([
+    { from: 1.5, step: 1, min: 1, up: 2, down: 1 },
+    { from: 2, step: 1, min: 1, up: 3, down: 1 },
+    { from: 1.2, step: 1, min: undefined, up: 2, down: 1 },
+    { from: 0.3, step: 0.1, min: 0, up: 0.4, down: 0.2 },
+    { from: 7, step: 5, min: 0, up: 10, down: 5 },
+    { from: 0.5, step: 1, min: 0.5, up: 1.5, down: 0.5 },
+    { from: -1.5, step: 1, min: undefined, up: -1, down: -2 },
+  ])('goes from $from to the next step of $step', ({ from, step, min, up, down }) => {
+    const field = (key: string) => (
+      <NumberField key={key} aria-label="Minutes" defaultValue={from} step={step} min={min} />
+    );
+    const { rerender } = render(field('up'));
+    press('Increase');
+    expect(box()).toHaveValue(up);
+    rerender(field('down'));
+    press('Decrease');
+    expect(box()).toHaveValue(down);
+  });
+
   it('clamps on blur, not while typing', () => {
     const change = vi.fn();
     render(<NumberField aria-label="Minutes" min={10} max={60} onValueChange={change} />);

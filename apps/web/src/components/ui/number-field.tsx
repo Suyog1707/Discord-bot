@@ -31,9 +31,14 @@ function parse(text: string): number | null {
   return text.trim() === '' || !Number.isFinite(number) ? null : number;
 }
 
+const decimalsOf = (number: number) => String(number).split('.')[1]?.length ?? 0;
+
 /**
  * A number input with minus and plus buttons. The input itself stays
  * uncontrolled so typing is never rewritten and a form reset works natively.
+ *
+ * The buttons go to the next whole step, counted from `min`, as the browser's
+ * own stepper does: with a step of 1, "+" on 1.5 gives 2 and "-" gives 1.
  */
 export function NumberField({
   value,
@@ -98,9 +103,12 @@ export function NumberField({
       write(clamp(min ?? 0));
       return;
     }
-    // Rounded to the step's decimals so 0.1 + 0.2 stays 0.3.
-    const decimals = String(step).split('.')[1]?.length ?? 0;
-    write(clamp(Number((current + direction * step).toFixed(decimals))));
+    const base = min ?? 0;
+    // Rounded so 0.3 counts as three steps of 0.1, not as 2.9999999999999996.
+    const steps = Number(((current - base) / step).toFixed(6));
+    const next = direction === 1 ? Math.floor(steps) + 1 : Math.ceil(steps) - 1;
+    const decimals = Math.max(decimalsOf(step), decimalsOf(base));
+    write(clamp(Number((base + next * step).toFixed(decimals))));
   };
 
   return (
