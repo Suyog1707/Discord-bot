@@ -133,6 +133,18 @@ export class TrackQueue {
   }
 
   /**
+   * Put `replacement` where `track` sits, wherever that is by now: the queue
+   * may have been shuffled or trimmed since the caller picked the track up.
+   * False when it is no longer queued.
+   */
+  replace(track: QueuedTrack, replacement: QueuedTrack): boolean {
+    const index = this.#tracks.indexOf(track);
+    if (index === -1) return false;
+    this.#tracks[index] = replacement;
+    return true;
+  }
+
+  /**
    * Natural advance, called when a track finishes on its own.
    * Honours `track` loop (replays current) and `queue` loop (wraps around).
    */

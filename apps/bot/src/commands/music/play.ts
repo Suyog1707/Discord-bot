@@ -1,6 +1,6 @@
 /** `/play` — resolve a URL or search query and queue the result. */
 import { EmbedBuilder, MessageFlags, PermissionFlagsBits } from 'discord.js';
-import { toAutocompleteChoices } from '@discord-music/shared';
+import { toAutocompleteChoices, userErrorMessage, ValidationError } from '@discord-music/shared';
 import { LoadType } from 'shoukaku';
 
 import { isSoundcloudEnabled } from '../../config/env.js';
@@ -346,25 +346,27 @@ export default defineCommand({
     }
 
     if (result.background !== undefined) {
-      // Each resolved batch is queued as it lands, so the queue keeps growing
-      // while the first tracks play instead of arriving all at the end.
+      // The rest is queued by name at once; the player looks for each song's
+      // audio shortly before its turn.
       void result.background
         .run(async (tracks) => {
-          await queue(tracks, false);
+          const added = await queue(tracks, false);
+          if (added.kind === 'error') throw new ValidationError(added.message);
         })
-        .then(async (completed) => {
-          const total = result.tracks.length + completed.resolvedTrackCount;
-          const failed = completed.failedTrackCount;
+        .then(async (rest) => {
           await interaction.followUp({
-            content:
-              `Spotify playlist loading complete: queued ${String(total)} of ` +
-              `${String(result.tracks.length + completed.sourceTrackCount)} tracks.` +
-              (failed === 0 ? '' : ` ${String(failed)} could not be resolved.`),
+            content: `Queued all ${String(result.tracks.length + rest)} songs.`,
             flags: MessageFlags.Ephemeral,
           });
         })
         .catch((error: unknown) => {
-          client.logger.warn({ err: error }, 'Background Spotify playlist expansion failed');
+          client.logger.warn({ err: error }, 'Queueing the rest of a Spotify playlist failed');
+          void interaction
+            .followUp({
+              content: `Not all of the songs could be queued: ${userErrorMessage(error)}`,
+              flags: MessageFlags.Ephemeral,
+            })
+            .catch(() => undefined);
         });
     }
 
@@ -380,7 +382,7 @@ export default defineCommand({
           `**${result.playlistName}** — ` +
             (result.background === undefined
               ? `${String(result.tracks.length)} track(s)`
-              : 'starting now, the rest is being queued…') +
+              : 'the rest is being added to the queue…') +
             (insertNext ? ' (up next)' : ''),
         );
 

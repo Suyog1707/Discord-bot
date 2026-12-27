@@ -160,6 +160,8 @@ function fakePlayer(): FakePlayer {
       // Captured now, not when the microtask runs: the end names the track
       // that was stopped, exactly as Lavalink reports it.
       const stopped = lastPlayed(player);
+      // Nothing playing, nothing to end.
+      if (player.playTrack.mock.calls.length === 0) return Promise.resolve();
       queueMicrotask(() => {
         emit('end', { reason: 'stopped', track: stopped });
       });
@@ -202,6 +204,7 @@ interface HarnessOptions {
     failed: QueuedTrack,
     source: QueuedTrack['source'],
   ) => Promise<QueuedTrack | null>;
+  readonly onResolvePending?: (track: QueuedTrack) => Promise<QueuedTrack | null>;
 }
 
 interface Harness {
@@ -256,6 +259,9 @@ function harness(options: HarnessOptions = {}): Harness {
     ...(options.onFindAlternative === undefined
       ? {}
       : { onFindAlternative: options.onFindAlternative }),
+    ...(options.onResolvePending === undefined
+      ? {}
+      : { onResolvePending: options.onResolvePending }),
   });
 
   player.startQuietly = () => {
@@ -2911,5 +2917,199 @@ describe('GuildPlayer drain with autoplay: skip vs stop vs natural end', () => {
     expect(played(h.player)).not.toContain('encoded-alt1');
     expect(countNotices(channel, 'Queue finished')).toBe(0);
     await h.gp.destroy();
+  });
+});
+
+/* ---------------------------------------------------------- name-only tracks */
+
+describe('songs queued by name', () => {
+  /** A song whose audio nobody has looked for yet. */
+  const named = (id: string): QueuedTrack => ({ ...track(id, `Song ${id}`), encoded: '' });
+  const names = (count: number): QueuedTrack[] =>
+    Array.from({ length: count }, (_unused, index) => named(String(index + 1)));
+  const found = (song: QueuedTrack): QueuedTrack => ({
+    ...song,
+    encoded: `encoded-${song.identifier}`,
+  });
+
+  /** Searches that answer only when the test says so. */
+  function manualSearch() {
+    const waiting = new Map<string, (result: QueuedTrack | null) => void>();
+    const onResolvePending = vi.fn(
+      (song: QueuedTrack) =>
+        new Promise<QueuedTrack | null>((resolve) => {
+          waiting.set(song.identifier, (result) => {
+            waiting.delete(song.identifier);
+            resolve(result);
+          });
+        }),
+    );
+    const answer = async (song: QueuedTrack, result: QueuedTrack | null = found(song)) => {
+      const resolve = waiting.get(song.identifier);
+      if (resolve === undefined) throw new Error(`No search running for ${song.title}`);
+      resolve(result);
+      await settle();
+    };
+    return { onResolvePending, answer, running: () => [...waiting.keys()] };
+  }
+
+  it('queues every name at once and plays the first after one search', async () => {
+    const search = manualSearch();
+    const { gp, player } = harness({ onResolvePending: search.onResolvePending });
+    const songs = names(400);
+
+    // Resolves while the search is still running.
+    expect(await gp.enqueue(songs)).toEqual({ position: 0, startedPlayback: true });
+
+    expect(gp.queue.tracks).toHaveLength(400);
+    expect(search.running()).toEqual(['1']);
+    expect(gp.isPlaying).toBe(true);
+    expect(played(player)).toEqual([]);
+
+    await search.answer(songs[0]!);
+    expect(played(player)).toEqual(['encoded-1']);
+  });
+
+  it('prepares three songs ahead, one at a time, and no more', async () => {
+    const search = manualSearch();
+    const { gp, player } = harness({ onResolvePending: search.onResolvePending });
+    const songs = names(10);
+    await gp.enqueue(songs);
+    await search.answer(songs[0]!);
+    player.emit('start', {});
+    await settle();
+
+    for (const song of songs.slice(1, 4)) {
+      expect(search.running()).toEqual([song.identifier]);
+      await search.answer(song);
+    }
+    expect(search.running()).toEqual([]);
+
+    // The next song starts without a search, and one more is prepared.
+    endNaturally(player);
+    await settle();
+    expect(played(player)).toEqual(['encoded-1', 'encoded-2']);
+    player.emit('start', {});
+    await settle();
+    expect(search.running()).toEqual(['5']);
+  });
+
+  it('stops searching when the queue is cleared or the bot leaves', async () => {
+    const search = manualSearch();
+    const { gp, player } = harness({ onResolvePending: search.onResolvePending });
+    const songs = names(6);
+    await gp.enqueue(songs);
+    await search.answer(songs[0]!);
+    player.emit('start', {});
+    await settle();
+
+    gp.clearUpcoming();
+    await search.answer(songs[1]!);
+    expect(search.running()).toEqual([]);
+
+    await gp.enqueue([named('x'), named('y')]);
+    await settle();
+    expect(search.running()).toEqual(['x']);
+    await gp.destroy();
+    await search.answer(named('x'));
+    expect(search.running()).toEqual([]);
+  });
+
+  it('plays nothing when stopped during the search', async () => {
+    const search = manualSearch();
+    const { gp, player } = harness({ onResolvePending: search.onResolvePending });
+    const songs = names(3);
+    await gp.enqueue(songs);
+    await gp.stop();
+    await search.answer(songs[0]!);
+    expect(played(player)).toEqual([]);
+    expect(gp.isPlaying).toBe(false);
+
+    // The room still works afterwards.
+    await gp.enqueue([track('a', 'A')]);
+    expect(played(player)).toEqual(['encoded-a']);
+  });
+
+  it('skips a song that is still being searched for', async () => {
+    const search = manualSearch();
+    const { gp, player } = harness({ onResolvePending: search.onResolvePending });
+    const songs = names(3);
+    await gp.enqueue(songs);
+    expect((await gp.skip())?.identifier).toBe('2');
+    await search.answer(songs[0]!);
+    expect(played(player)).toEqual([]);
+    await search.answer(songs[1]!);
+    expect(played(player)).toEqual(['encoded-2']);
+  });
+
+  it('keeps going after a jump whose old song ended during the search', async () => {
+    const search = manualSearch();
+    const { gp, player } = harness({ onResolvePending: search.onResolvePending });
+    const target = named('target');
+    await gp.enqueue([track('a', 'A'), track('b', 'B'), track('c', 'C'), track('d', 'D')]);
+    await gp.enqueue([target, track('last', 'Last')]);
+    player.emit('start', {});
+    const oldPlay = lastPlayed(player);
+
+    await gp.jumpTo(4);
+    player.emit('end', { reason: 'finished', track: oldPlay });
+    await settle();
+    expect(played(player)).toEqual(['encoded-a']);
+
+    await search.answer(target);
+    expect(played(player)).toEqual(['encoded-a', 'encoded-target']);
+    endNaturally(player);
+    await settle();
+    expect(played(player).at(-1)).toBe('encoded-last');
+  });
+
+  it('skips a song nobody has and plays the next', async () => {
+    const { gp, player } = harness({
+      onResolvePending: (song) => Promise.resolve(song.identifier === '1' ? null : found(song)),
+    });
+    await gp.enqueue(names(3));
+    await settle();
+    expect(played(player)).toEqual(['encoded-2']);
+  });
+
+  it('searches again at its turn for a song the look-ahead missed', async () => {
+    let failing = true;
+    const { gp, player } = harness({
+      onResolvePending: (song) =>
+        failing ? Promise.reject(new Error('Read timed out')) : Promise.resolve(found(song)),
+    });
+    await gp.enqueue([track('a', 'A'), named('1')]);
+    player.emit('start', {});
+    await settle();
+    failing = false;
+    endNaturally(player);
+    await settle();
+    expect(played(player)).toEqual(['encoded-a', 'encoded-1']);
+  });
+
+  it('stops after five misses in a row and keeps the rest of the queue', async () => {
+    const onResolvePending = vi.fn(() => Promise.reject(new Error('Read timed out')));
+    const { gp, player } = harness({ onResolvePending });
+    await gp.enqueue(names(50));
+    await settle(80);
+    expect(onResolvePending).toHaveBeenCalledTimes(5);
+    expect(gp.queue.tracks).toHaveLength(50);
+    expect(gp.isPlaying).toBe(false);
+    expect(played(player)).toEqual([]);
+  });
+
+  it('puts the audio in the right place after a shuffle', async () => {
+    const search = manualSearch();
+    const { gp, player } = harness({ onResolvePending: search.onResolvePending });
+    const songs = names(8);
+    await gp.enqueue(songs);
+    await search.answer(songs[0]!);
+    player.emit('start', {});
+    await settle();
+    gp.shuffle();
+    await search.answer(songs[1]!);
+    const ready = gp.queue.tracks.find((song) => song.identifier === '2');
+    expect(ready?.encoded).toBe('encoded-2');
+    expect(new Set(gp.queue.tracks.map((song) => song.identifier)).size).toBe(8);
   });
 });

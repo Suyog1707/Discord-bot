@@ -49,6 +49,21 @@ film, and every reaction to both. Asking the quiet catalogue first means the
 noisy one is only consulted for tracks the quiet one genuinely lacks — and it is
 consulted under stricter rules when it is.
 
+## Playlists are queued by name
+
+`/playlist play`, `/spotify playlists` and Spotify playlist or album links in
+`/play` add every song to the queue at once, but only as a name (title, artist,
+length, artwork, Spotify link). Such a track has an empty `encoded`; see
+`isPending` in `apps/bot/src/music/track.ts`.
+
+The player finds the audio itself, just in time (`GuildPlayer`):
+
+- When a name-only song's turn comes, it is searched for and then played.
+- While music plays to somebody, the next 3 songs are prepared, one search at a
+  time. Clearing the queue or leaving the channel ends this.
+- A song that has no match is skipped with a message. After 5 misses in a row
+  the player stops and keeps the queue, because that is more likely an outage.
+
 ## Resolution flow
 
 ```

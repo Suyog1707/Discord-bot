@@ -17,7 +17,7 @@ import type { BotClient } from '../../core/bot-client.js';
 import { defineCommand, SlashCommandBuilder, type DeferralSpec } from '../../core/command.js';
 import type { PlaylistRef } from '../../services/playlists-service.js';
 import type { QueuedTrack } from '../../music/track.js';
-import { formatTrackDuration } from '../../music/track.js';
+import { formatTrackDuration, pendingTrack } from '../../music/track.js';
 import {
   requireActivePlayer,
   requireMusic,
@@ -25,8 +25,6 @@ import {
   requireVoiceContext,
 } from '../../music/voice-context.js';
 
-/** Max tracks that need a live re-resolve (no encoded blob) per play. */
-const RESOLVE_BUDGET = 100;
 /** Import attachments larger than this are rejected before download. */
 const IMPORT_MAX_BYTES = 5 * 1024 * 1024;
 
@@ -359,7 +357,6 @@ export default defineCommand({
 
       case 'play':
       case 'shuffle': {
-        const music = requireMusic(client);
         const router = requireRouter(client);
         const context = requireVoiceContext(interaction);
         const playlist = await playlists.resolve(ref, interaction.options.getString('name', true));
@@ -379,46 +376,34 @@ export default defineCommand({
           subcommand === 'shuffle' ? [...stored].sort(() => Math.random() - 0.5) : stored;
         const requester = { id: interaction.user.id, name: interaction.user.username };
 
-        // Tracks saved by the bot carry a Lavalink blob and enqueue directly;
-        // imports (dashboard JSON, Spotify mirrors) re-resolve by URI/search,
-        // bounded so a 500-track Spotify import cannot stall the interaction.
-        // The list is built first so the searches run in parallel batches
-        // rather than one blocking round-trip per track.
+        // Songs saved by the bot carry their audio reference and play as they
+        // are. Imported ones (Spotify, dashboard JSON) are queued by name; the
+        // player looks for each one's audio shortly before its turn.
         const capacity = Math.max(0, LIMITS.QUEUE_MAX_TRACKS - player.queue.size);
-        let resolves = 0;
-        const planned = ordered.slice(0, capacity).flatMap<string | QueuedTrack>((track) => {
-          if (track.encoded !== '') {
-            return [
-              {
-                encoded: track.encoded,
-                identifier: track.identifier,
-                title: track.title,
-                author: track.author,
-                durationMs: track.durationMs,
-                uri: track.uri,
-                artworkUrl: track.artworkUrl,
-                isStream: false,
-                source: track.source.toLowerCase() as QueuedTrack['source'],
-                requestedById: requester.id,
-                requestedByName: requester.name,
-              },
-            ];
-          }
-          if (resolves >= RESOLVE_BUDGET) return [];
-          resolves += 1;
-          return [track.uri ?? `${track.title} ${track.author}`];
-        });
-
-        const queued = await music.resolveEach(planned, requester, async (tracks) => {
-          await player.enqueue(tracks);
-        });
-
-        if (queued === 0) {
-          throw new NotFoundError(`Nothing in **${playlist.name}** could be queued right now.`);
+        const songs = ordered.slice(0, capacity).map((track): QueuedTrack => ({
+          ...pendingTrack(
+            {
+              title: track.title,
+              author: track.author,
+              durationMs: track.durationMs,
+              uri: track.uri,
+              artworkUrl: track.artworkUrl,
+              source: track.source.toLowerCase() as QueuedTrack['source'],
+            },
+            requester,
+          ),
+          ...(track.encoded === '' ? {} : { encoded: track.encoded, identifier: track.identifier }),
+        }));
+        if (songs.length === 0) {
+          throw new ValidationError('The queue is full. Clear some songs and try again.');
         }
+
+        await player.enqueue(songs);
         await playlists.recordPlay(playlist.id);
+        const left = stored.length - songs.length;
         await interaction.editReply(
-          `${subcommand === 'shuffle' ? '🔀' : '🎶'} Queued **${String(queued)}** of ${String(stored.length)} track(s) from **${playlist.name}**.`,
+          `${subcommand === 'shuffle' ? '🔀' : '🎶'} Queued **${String(songs.length)}** track(s) from **${playlist.name}**.` +
+            (left > 0 ? ` ${String(left)} did not fit in the queue.` : ''),
         );
         return;
       }

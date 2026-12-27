@@ -26,7 +26,13 @@ import {
   type PlatformLinks,
 } from './platform-links.js';
 import { identityOf } from '../ai/identity.js';
-import { formatTrackDuration, trackLink, trackOrigin, type QueuedTrack } from './track.js';
+import {
+  isPending,
+  formatTrackDuration,
+  trackLink,
+  trackOrigin,
+  type QueuedTrack,
+} from './track.js';
 import { TrackQueue } from './track-queue.js';
 
 /**
@@ -140,6 +146,13 @@ function exceptionTypeOf(cause: string | undefined): string | undefined {
   return match?.[1];
 }
 
+/** How many upcoming songs are kept ready to play; see `#prepareUpcoming`. */
+const PREPARE_AHEAD = 3;
+/** One song's audio search may take this long before it counts as not found. */
+const FIND_TIMEOUT_MS = 30_000;
+/** Songs in a row without audio before the player stops instead of skipping. */
+const MAX_MISSES_IN_ROW = 5;
+
 export interface GuildPlayerOptions {
   readonly guildId: string;
   readonly voiceChannelId: string;
@@ -204,6 +217,8 @@ export interface GuildPlayerOptions {
     failedSource: MusicSource,
   ) => Promise<QueuedTrack | null>;
   /** Cross-platform "listen on" links for the track that just started. */
+  /** Find the audio for a name-only track; null when no provider has it. */
+  readonly onResolvePending?: (track: QueuedTrack) => Promise<QueuedTrack | null>;
   readonly onResolveLinks?: (track: QueuedTrack) => Promise<PlatformLinks>;
   /**
    * Called when Discord closes the voice websocket, with the code it sent.
@@ -410,6 +425,25 @@ export class GuildPlayer {
     | undefined;
   readonly #onFindAlternative:
     ((track: QueuedTrack, failedSource: MusicSource) => Promise<QueuedTrack | null>) | undefined;
+  readonly #onResolvePending: ((track: QueuedTrack) => Promise<QueuedTrack | null>) | undefined;
+  /** Audio searches running now, so the player and the look-ahead share one. */
+  readonly #finds = new Map<QueuedTrack, Promise<QueuedTrack | null>>();
+  /**
+   * Name-only tracks the look-ahead found nothing for. It leaves them alone;
+   * each gets one more search at its turn, since the miss may have been an
+   * outage rather than a missing song.
+   */
+  readonly #missed = new WeakSet<QueuedTrack>();
+  /** Name-only tracks skipped in a row; bounds a run of failing searches. */
+  #missesInRow = 0;
+  /** The look-ahead loop is running. */
+  #preparing = false;
+  /**
+   * The play whose audio is still being searched for, or null. Lavalink has
+   * nothing to stop then and sends no `end`, so /skip and /stop settle that
+   * play themselves; see `#abandonFind`.
+   */
+  #findingPlay: number | null = null;
   readonly #onResolveLinks: ((track: QueuedTrack) => Promise<PlatformLinks>) | undefined;
   /** Links for the playing track, refreshed on every track start. */
   #currentLinks: PlatformLinks = NO_PLATFORM_LINKS;
@@ -491,6 +525,7 @@ export class GuildPlayer {
     this.#onSessionLost = options.onSessionLost;
     this.#onTrackFinished = options.onTrackFinished;
     this.#onFindAlternative = options.onFindAlternative;
+    this.#onResolvePending = options.onResolvePending;
     this.#onResolveLinks = options.onResolveLinks;
     this.#onEvent = options.onEvent;
     this.#logger = getLogger('guild-player').child({ guildId: options.guildId });
@@ -793,7 +828,7 @@ export class GuildPlayer {
       // cycle. On a fresh queue `current` is null and `advance()` is correct.
       const first = this.queue.current ?? this.queue.advance() ?? this.queue.jumpTo(position);
       if (first !== null) {
-        await this.#playTrack(first);
+        await this.#startNext(first);
         return { position, startedPlayback: true };
       }
     }
@@ -803,6 +838,14 @@ export class GuildPlayer {
 
   /** Skip the current track. Resolves to the next track, or null if drained. */
   async skip(): Promise<QueuedTrack | null> {
+    if (this.#abandonFind()) {
+      const next = this.queue.skip();
+      // A /jump keeps the old song audible while the new one is searched for.
+      await this.#player.stopTrack().catch(() => undefined);
+      await this.#startNextOrDrain(next);
+      this.#persist();
+      return this.queue.current;
+    }
     this.#advanceIntent = 'skip';
     this.#skipPlaySeq = this.#playSeq;
     // stopTrack fires the 'end' event (reason: stopped); advancement happens there.
@@ -814,7 +857,7 @@ export class GuildPlayer {
     const target = this.queue.jumpTo(index);
     if (target === null) return null;
     this.#advanceIntent = 'jump';
-    await this.#playTrack(target);
+    await this.#startNext(target);
     this.#persist();
     return target;
   }
@@ -841,7 +884,7 @@ export class GuildPlayer {
     const target = this.queue.previous();
     if (target === null) return null;
     this.#advanceIntent = 'jump';
-    await this.#playTrack(target);
+    await this.#startNext(target);
     this.#persist();
     return target;
   }
@@ -991,6 +1034,7 @@ export class GuildPlayer {
 
   /** Stop playback and clear the queue, but stay connected. */
   async stop(): Promise<void> {
+    const wasFinding = this.#abandonFind();
     // Remember what is playing before the reset erases it; only a play that
     // is genuinely live can be recorded, so a stop on an idle player leaves
     // nothing behind to be misattributed later.
@@ -1001,7 +1045,7 @@ export class GuildPlayer {
     this.queue.reset();
     // 'jump', not 'skip': ending the session says nothing bad about the song
     // that happened to be playing, and must not feed the skip penalty.
-    this.#advanceIntent = 'jump';
+    this.#advanceIntent = wasFinding ? null : 'jump';
     // Only a stop that actually ends a track produces the `end` event that
     // consumes this flag. Set it on an idle player and it would linger to
     // silently cancel autoplay at the next natural drain.
@@ -1073,6 +1117,7 @@ export class GuildPlayer {
       this.queue.reset();
     }
     this.#playing = false;
+    this.#findingPlay = null;
     this.#cancelAudioFlowWaiters();
     this.#emit('PLAYER_DISCONNECT');
 
@@ -1306,6 +1351,9 @@ export class GuildPlayer {
       // Fire-and-forget by construction — nothing here is awaited.
       // A play restarted by a session rebuild continues one already counted.
       if (this.#quietPlaySeq !== this.#playSeq) this.#onTrackStarted?.(this.guildId, track);
+
+      this.#missesInRow = 0;
+      this.#prepareUpcoming();
 
       // Keep the queue topped up while this track plays. This is the
       // low-water refill: autoplay adds music while there is still music,
@@ -1759,7 +1807,7 @@ export class GuildPlayer {
       if (this.#playSeq === endedPlay.playSeq && !this.isPlaying) {
         const first = this.queue.current ?? this.queue.advance();
         if (first !== null) {
-          await this.#playTrack(first);
+          await this.#startNext(first);
           this.#persist();
         }
       }
@@ -1810,7 +1858,7 @@ export class GuildPlayer {
       return;
     }
 
-    await this.#playTrack(next);
+    await this.#startNext(next);
     this.#persist();
   }
 
@@ -2303,6 +2351,37 @@ export class GuildPlayer {
     // Only an explicit start position is this play's own; otherwise `position`
     // still holds the previous track's until Lavalink reports a new one.
     this.#positionTrusted = startPositionMs > 0;
+    let paused = options.paused === true;
+    this.#findingPlay = null;
+    if (isPending(track)) {
+      // Counts as playing from here on: the room is busy, the idle countdown
+      // must not run, and a /play meanwhile joins the queue behind this song.
+      this.#playing = true;
+      this.#findingPlay = playSeq;
+      // Until the search ends, `position` belongs to the previous song.
+      this.#positionTrusted = false;
+      const wasPaused = this.paused;
+      const found = await this.#find(track);
+      // Skipped, stopped, jumped away from or torn down during the search.
+      if (this.#findingPlay !== playSeq) return;
+      this.#findingPlay = null;
+      if (found === null) {
+        this.#playing = false;
+        this.#endedPlaySeq = playSeq;
+        await this.#skipMissing(track);
+        return;
+      }
+      track = found;
+      this.#currentPlay = { track, playSeq };
+      this.#positionTrusted = startPositionMs > 0;
+      // The previous song may have ended or failed during the search. That end
+      // is ignored as stale, so what it would have consumed is cleared here.
+      this.#advanceIntent = null;
+      this.#failureBeforeEnd = null;
+      // Lavalink unpauses on a new track, so a pause made during the search
+      // (the room emptied, /pause) has to travel with it.
+      paused ||= this.paused && !wasPaused;
+    }
     try {
       this.#playing = true;
       this.#logger.info(
@@ -2326,7 +2405,7 @@ export class GuildPlayer {
         // plays from the top, so the key is absent rather than zero.
         ...(startPositionMs > 0 && { position: Math.round(startPositionMs) }),
         // A rebuild of a paused room must not blip audio before pausing.
-        ...(options.paused === true && { paused: true }),
+        ...(paused && { paused: true }),
       };
       const used = this.#player;
       try {
@@ -2348,15 +2427,129 @@ export class GuildPlayer {
       this.#playing = false;
       this.#logger.error({ err: error, track: track.identifier }, 'playTrack failed');
       await this.#notify(`⚠️ Could not play **${track.title}** — skipping.`);
-      const next = this.queue.skip();
-      if (next !== null) {
-        await this.#playTrack(next);
-      } else if ((await this.#tryAutoplay()) !== 'continued') {
-        // The last track in the queue was unplayable: that is a drained
-        // queue, and autoplay gets its say before the player parks.
-        this.#syncIdleTimer();
-      }
+      await this.#startNextOrDrain(this.queue.skip());
     }
+  }
+
+  /* ------------------------------------------------------- name-only tracks */
+
+  /**
+   * Start `next` without waiting for its audio search, if it needs one. The
+   * callers handle events and commands, and a search can take seconds.
+   */
+  async #startNext(next: QueuedTrack): Promise<void> {
+    const started = this.#playTrack(next);
+    if (!isPending(next)) {
+      await started;
+      return;
+    }
+    started.catch((error: unknown) => {
+      this.#logger.error({ err: error, title: next.title }, 'Could not start the next track');
+    });
+  }
+
+  async #startNextOrDrain(next: QueuedTrack | null): Promise<void> {
+    if (next !== null) {
+      await this.#startNext(next);
+    } else if ((await this.#tryAutoplay()) !== 'continued') {
+      // The last track in the queue was unplayable: that is a drained
+      // queue, and autoplay gets its say before the player parks.
+      this.#syncIdleTimer();
+    }
+  }
+
+  /** Give up the search the current play is waiting for. False if there is none. */
+  #abandonFind(): boolean {
+    if (this.#findingPlay === null) return false;
+    this.#findingPlay = null;
+    this.#endedPlaySeq = this.#playSeq;
+    this.#playing = false;
+    return true;
+  }
+
+  /** Move past a song no provider has, unless every search seems to be failing. */
+  async #skipMissing(track: QueuedTrack): Promise<void> {
+    this.#missesInRow += 1;
+    if (this.#missesInRow >= MAX_MISSES_IN_ROW) {
+      // Far likelier an outage than five missing songs. Keep the queue rather
+      // than run through all of it.
+      this.#missesInRow = 0;
+      this.#syncIdleTimer();
+      this.#persist();
+      await this.#notify(
+        `⚠️ I couldn't find the last ${String(MAX_MISSES_IN_ROW)} songs, so I stopped here. ` +
+          'Your queue is still saved. Try `/jump` or `/play` again in a few minutes.',
+      );
+      return;
+    }
+    void this.#notify(`⚠️ Couldn't find **${track.title}** — skipping.`);
+    await this.#startNextOrDrain(this.queue.skip());
+    this.#persist();
+  }
+
+  /** Find the audio for a name-only track and put it in the track's place. */
+  #find(track: QueuedTrack): Promise<QueuedTrack | null> {
+    const running = this.#finds.get(track);
+    if (running !== undefined) return running;
+
+    const find = this.#searchAudio(track).then((found) => {
+      this.#finds.delete(track);
+      if (this.#destroyed) return null;
+      if (found === null) this.#missed.add(track);
+      else if (this.queue.replace(track, found)) this.#persist();
+      return found;
+    });
+    this.#finds.set(track, find);
+    return find;
+  }
+
+  async #searchAudio(track: QueuedTrack): Promise<QueuedTrack | null> {
+    if (this.#onResolvePending === undefined) return null;
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`No answer within ${String(FIND_TIMEOUT_MS)}ms`));
+      }, FIND_TIMEOUT_MS);
+      timer.unref();
+    });
+    try {
+      return await Promise.race([this.#onResolvePending(track), deadline]);
+    } catch (error) {
+      this.#logger.warn({ err: error, title: track.title }, 'Audio search failed');
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Have the next few songs ready before their turn, so there is no gap.
+   *
+   * One search at a time: a playlist's worth at once is what made YouTube
+   * searches time out. Runs only while music plays to somebody, and re-reads
+   * the queue every round, so a shuffle or /clear is followed at once.
+   */
+  #prepareUpcoming(): void {
+    if (this.#preparing) return;
+    this.#preparing = true;
+    void (async () => {
+      try {
+        while (
+          this.#playing &&
+          this.#findingPlay === null &&
+          this.#listenersPresent &&
+          !this.#destroyed
+        ) {
+          const next = this.queue.upcoming
+            .slice(0, PREPARE_AHEAD)
+            .find((track) => isPending(track) && !this.#missed.has(track));
+          if (next === undefined) break;
+          await this.#find(next);
+        }
+      } finally {
+        this.#preparing = false;
+      }
+    })();
   }
 
   /* ------------------------------------------------------------------- misc */
@@ -2455,6 +2648,7 @@ export class GuildPlayer {
     // A discarded queue was flushed empty by `destroy`; a late mutation must
     // not schedule a debounced save of anything else over it.
     if (this.#discarded) return;
+    this.#prepareUpcoming();
     this.#store.scheduleSave(this.guildId, this.queue, {
       volume: this.#volume,
       paused: this.paused,

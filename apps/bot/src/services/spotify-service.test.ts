@@ -160,6 +160,21 @@ describe('playlistTracks', () => {
 
     expect(tracks).toHaveLength(3);
   });
+  it('hands over each page as it arrives, within the limit', async () => {
+    const page = (next: string | null): unknown => ({
+      items: [{ track: rawTrack }, { track: rawTrack }],
+      next,
+    });
+    mockFetchSequence([page('https://api.spotify.com/v1/next-page'), page(null)]);
+    const sizes: number[] = [];
+
+    await makeService().playlistTracks('123', 'p', 3, (tracks) => {
+      sizes.push(tracks.length);
+      return Promise.resolve();
+    });
+
+    expect(sizes).toEqual([2, 1]);
+  });
   it('refuses repeated pages instead of looping forever', async () => {
     const next = 'https://api.spotify.com/v1/repeat';
     mockFetchSequence([

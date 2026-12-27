@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { canonicalTrack } from './canonical-track.js';
 import type * as PlatformLinksModule from './platform-links.js';
 import type { SpotifySearchMatch, SpotifyTrackMeta } from './spotify-resolver.js';
+import type { QueuedTrack } from './track.js';
 
 /**
  * `MusicManager` is constructed here against fakes at its three edges — the
@@ -96,7 +97,7 @@ vi.mock('../config/env.js', async (importOriginal) => {
   };
 });
 
-const { MusicManager, resolutionAdapter } = await import('./music-manager.js');
+const { MusicManager, pendingFromSpotify, resolutionAdapter } = await import('./music-manager.js');
 const { SharedCacheTier, sharedCacheKey } = await import('./shared-cache.js');
 const { resetResolutionSettings } = await import('./resolution-settings.js');
 const { resetPlatformLinksCache } = await import('./platform-links.js');
@@ -358,6 +359,71 @@ describe('MusicManager.resolve speculative search', () => {
     expect(mocks.nodeResolve.mock.calls.map(([query]) => query)).toEqual([
       `ytsearch:${spotifyTrack.isrc ?? ''}`,
     ]);
+  });
+});
+
+describe('MusicManager songs queued by name', () => {
+  const songs = Array.from({ length: 120 }, (_unused, index) => ({
+    ...spotifyTrack,
+    title: `Song ${String(index)}`,
+    isrc: null,
+    spotifyUrl: `https://open.spotify.com/track/s${String(index)}`,
+  }));
+
+  it('searches for the first song of a playlist only', async () => {
+    const resolveSpotify = vi.spyOn(await import('./spotify-resolver.js'), 'resolveSpotifyUrl');
+    resolveSpotify.mockResolvedValue({
+      tracks: [spotifyTrack, ...songs.slice(0, 49)],
+      collectionName: 'Mix',
+      more: () => Promise.resolve(songs.slice(49)),
+    });
+
+    const result = await makeManager().resolve('https://open.spotify.com/playlist/p', requestedBy);
+    expect(result.tracks.map((song) => song.encoded)).toEqual(['enc-good']);
+    const searches = mocks.nodeResolve.mock.calls.length;
+
+    const rest: QueuedTrack[] = [];
+    const count = await result.background?.run((tracks) => {
+      rest.push(...tracks);
+      return Promise.resolve();
+    });
+
+    expect(count).toBe(120);
+    expect(rest.map((song) => song.title)).toEqual(songs.map((song) => song.title));
+    expect(rest.every((song) => song.encoded === '' && song.source === 'spotify')).toBe(true);
+    expect(mocks.nodeResolve.mock.calls).toHaveLength(searches);
+  });
+
+  it('finds the audio later and keeps the Spotify identity and requester', async () => {
+    const found = await makeManager().resolvePending(pendingFromSpotify(spotifyTrack, requestedBy));
+    expect(found).toMatchObject({
+      encoded: 'enc-good',
+      title: 'Blinding Lights',
+      author: 'The Weeknd',
+      uri: spotifyTrack.spotifyUrl,
+      source: 'spotify',
+      playbackSource: 'youtube',
+      requestedById: 'u1',
+    });
+  });
+
+  it('reads the ISRC back for a song that lost it in storage', async () => {
+    const resolveSpotify = vi.spyOn(await import('./spotify-resolver.js'), 'resolveSpotifyUrl');
+    resolveSpotify.mockResolvedValue({ tracks: [spotifyTrack], collectionName: null });
+    const { match: _match, ...stored } = pendingFromSpotify(spotifyTrack, requestedBy);
+
+    await makeManager().resolvePending(stored);
+    expect(mocks.nodeResolve).toHaveBeenCalledWith(`ytsearch:${spotifyTrack.isrc ?? ''}`);
+
+    // Spotify being down is no reason not to play the song.
+    resolveSpotify.mockRejectedValue(new Error('Spotify is down'));
+    expect(await makeManager().resolvePending(stored)).toMatchObject({ encoded: 'enc-good' });
+  });
+
+  it('answers null when nothing matches', async () => {
+    mocks.nodeResolve.mockResolvedValue({ loadType: 'empty', data: {} });
+    const pending = pendingFromSpotify(spotifyTrack, requestedBy);
+    expect(await makeManager().resolvePending(pending)).toBeNull();
   });
 });
 

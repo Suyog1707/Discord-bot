@@ -129,6 +129,7 @@ import {
 import {
   buildSearchQuery,
   fromLavalinkTrack,
+  pendingTrack,
   playbackSourceOf,
   trackOrigin,
   type QueuedTrack,
@@ -214,21 +215,44 @@ export interface ResolveResult {
   readonly truncated?: boolean;
 }
 
-export interface SpotifyBackgroundResolution {
-  readonly sourceTrackCount: number;
-  readonly resolvedTrackCount: number;
-  readonly failedTrackCount: number;
-}
-
 export interface SpotifyExpansion {
   /**
-   * Resolve the rest of the collection, handing each finished batch to
-   * `onTracks` in queue order. Batches are emitted as they complete so the
-   * queue keeps filling while the first tracks are already playing.
+   * Queue the rest of the collection by name, in order, without searching for
+   * any audio: the player does that shortly before each song's turn.
+   *
+   * @returns How many songs were handed to `onTracks`.
    */
-  readonly run: (
-    onTracks: (tracks: readonly QueuedTrack[]) => Promise<void>,
-  ) => Promise<SpotifyBackgroundResolution>;
+  readonly run: (onTracks: (tracks: readonly QueuedTrack[]) => Promise<void>) => Promise<number>;
+}
+
+/**
+ * Songs handed over per step when a collection is queued by name. Small enough
+ * that a nearly full queue still takes what fits.
+ */
+const NAME_BATCH_SIZE = 50;
+
+/** Queue entry for a Spotify song whose audio has not been searched for. */
+export function pendingFromSpotify(
+  song: SpotifyTrackMeta,
+  requestedBy: { readonly id: string; readonly name: string },
+  preference?: PlaybackProvider,
+): QueuedTrack {
+  return pendingTrack(
+    {
+      title: song.title,
+      author: song.artist,
+      durationMs: song.durationMs,
+      uri: song.spotifyUrl,
+      artworkUrl: song.artworkUrl,
+      source: 'spotify',
+      match: {
+        isrc: song.isrc,
+        album: song.album,
+        ...(preference === undefined ? {} : { preference }),
+      },
+    },
+    requestedBy,
+  );
 }
 
 /**
@@ -1243,6 +1267,7 @@ export class MusicManager {
         }
       },
       onFindAlternative: (track, failedSource) => this.findAlternativeSource(track, failedSource),
+      onResolvePending: (track) => this.resolvePending(track),
       onResolveLinks: (track) => this.platformLinksFor(track),
       onEvent: (type, state) => {
         // Keep the session's queued-set mirrored on every queue mutation.
@@ -2043,10 +2068,8 @@ export class MusicManager {
      * into each of their rankings.
      */
     seed?: ResolveSeed,
-  ): Promise<SpotifyBackgroundResolution> {
-    if (metadata.length === 0) {
-      return { sourceTrackCount: 0, resolvedTrackCount: 0, failedTrackCount: 0 };
-    }
+  ): Promise<void> {
+    if (metadata.length === 0) return;
 
     const node = this.shoukaku.getIdealNode();
     if (node === undefined) {
@@ -2094,11 +2117,6 @@ export class MusicManager {
       },
       'Canonical → playback resolution complete',
     );
-    return {
-      sourceTrackCount: metadata.length,
-      resolvedTrackCount: resolvedCount,
-      failedTrackCount: metadata.length - resolvedCount,
-    };
   }
 
   /**
@@ -2168,30 +2186,25 @@ export class MusicManager {
     }
 
     const pending = firstPage.slice(consumed);
+    const pinned = preference === 'auto' ? undefined : preference;
     const expansion: SpotifyExpansion = {
       run: async (onTracks) => {
-        // Start the remaining metadata pages before matching what we already
-        // have, so paging overlaps with searching instead of following it.
+        let queued = 0;
+        const queueByName = async (songs: readonly SpotifyTrackMeta[]): Promise<void> => {
+          for (let at = 0; at < songs.length; at += NAME_BATCH_SIZE) {
+            const batch = songs.slice(at, at + NAME_BATCH_SIZE);
+            await onTracks(batch.map((song) => pendingFromSpotify(song, requestedBy, pinned)));
+            queued += batch.length;
+          }
+        };
+        // Start the remaining pages before queueing what we already have.
         const morePages = resolution.more?.();
         // Awaited below; this only keeps a paging failure from surfacing as an
-        // unhandled rejection if the matching ahead of it throws first.
+        // unhandled rejection if the queueing ahead of it throws first.
         morePages?.catch(() => undefined);
-
-        const fromFirstPage = await this.#matchSpotifyTracks(
-          pending,
-          requestedBy,
-          onTracks,
-          preference,
-        );
-        if (morePages === undefined) return fromFirstPage;
-
-        const rest = await morePages;
-        const fromRest = await this.#matchSpotifyTracks(rest, requestedBy, onTracks, preference);
-        return {
-          sourceTrackCount: fromFirstPage.sourceTrackCount + fromRest.sourceTrackCount,
-          resolvedTrackCount: fromFirstPage.resolvedTrackCount + fromRest.resolvedTrackCount,
-          failedTrackCount: fromFirstPage.failedTrackCount + fromRest.failedTrackCount,
-        };
+        await queueByName(pending);
+        if (morePages !== undefined) await queueByName(await morePages);
+        return queued;
       },
     };
     const background =
@@ -2220,61 +2233,65 @@ export class MusicManager {
   }
 
   /**
-   * Resolve known Spotify track metadata into playable tracks, batch by batch.
+   * Find the audio for a song that was queued by name; see `isPending`.
    *
-   * The public face of `#matchSpotifyTracks`, for callers that already hold
-   * Spotify metadata (the `/spotify` playlist browser): each track keeps its
-   * Spotify identity — title, artist, artwork and URL — while the audio is
-   * matched separately, exactly like a pasted Spotify link.
+   * The match keeps the song's catalogue identity, exactly as if it had been
+   * asked for on its own. Null when no provider has a confident match.
    */
-  async resolveSpotifyMetadata(
-    metadata: readonly SpotifyTrackMeta[],
-    requestedBy: { readonly id: string; readonly name: string },
-    onBatch: (tracks: readonly QueuedTrack[]) => Promise<void>,
-  ): Promise<SpotifyBackgroundResolution> {
-    return this.#matchSpotifyTracks(metadata, requestedBy, onBatch);
+  async resolvePending(track: QueuedTrack): Promise<QueuedTrack | null> {
+    const requestedBy = { id: track.requestedById, name: track.requestedByName };
+    let found: QueuedTrack | null;
+    if (track.source === 'spotify') {
+      const node = this.shoukaku.getIdealNode();
+      if (node === undefined) {
+        throw new UpstreamError('The music server is not available right now. Try again shortly.');
+      }
+      const wanted = canonicalFromSpotify(await this.#metadataOfPending(track));
+      const resolved = await this.#resolvePlayable(node, wanted, {
+        preference: track.match?.preference ?? 'auto',
+      });
+      found =
+        resolved === null
+          ? null
+          : this.#queuedFromResolution(resolved, wanted, requestedBy, 'spotify');
+    } else {
+      // Saved from a provider that plays its own links, so the link is the song.
+      const query = track.uri ?? `${track.title} ${track.author}`;
+      try {
+        found = (await this.resolve(query, requestedBy)).tracks[0] ?? null;
+      } catch (error) {
+        if (!(error instanceof NotFoundError)) throw error;
+        found = null;
+      }
+    }
+    if (found === null) return null;
+    return { ...found, ...(track.origin === undefined ? {} : { origin: track.origin }) };
   }
 
   /**
-   * Queue a mixed list of ready tracks and unresolved queries, in order.
-   *
-   * Stored playlists and Spotify mirrors hold one search per unresolved track,
-   * which run `SPOTIFY_RESOLVE_CONCURRENCY` at a time here instead of strictly
-   * one after another. Each finished batch goes to `onBatch` in list order, so
-   * playback starts on the first batch while the rest is still being looked up.
-   *
-   * @returns How many tracks were handed to `onBatch`.
+   * What to search for. A song from a saved playlist (or a restored queue) has
+   * no ISRC or album, which decide between two versions of a song, so its
+   * Spotify page is read first. What was saved is enough when that fails.
    */
-  async resolveEach(
-    items: readonly (string | QueuedTrack)[],
-    requestedBy: { readonly id: string; readonly name: string },
-    onBatch: (tracks: readonly QueuedTrack[]) => Promise<void>,
-  ): Promise<number> {
-    const batchSize = Math.max(1, getEnv().SPOTIFY_RESOLVE_CONCURRENCY);
-    let queued = 0;
-
-    for (let offset = 0; offset < items.length; offset += batchSize) {
-      const batch = items.slice(offset, offset + batchSize);
-      const results = await Promise.all(
-        batch.map(async (item): Promise<QueuedTrack | null> => {
-          if (typeof item !== 'string') return item;
-          try {
-            const [track] = (await this.resolve(item, requestedBy)).tracks;
-            return track ?? null;
-          } catch (error) {
-            // One dead link must not sink the batch.
-            logger.debug({ err: error, query: item }, 'Batch resolve failed for one entry');
-            return null;
-          }
-        }),
-      );
-
-      const tracks = results.flatMap((track) => (track === null ? [] : [track]));
-      if (tracks.length === 0) continue;
-      queued += tracks.length;
-      await onBatch(tracks);
+  async #metadataOfPending(track: QueuedTrack): Promise<SpotifyTrackMeta> {
+    if (track.match === undefined && track.uri !== null) {
+      try {
+        const { tracks } = await resolveSpotifyUrl(track.uri, track.requestedById, this.#spotify);
+        if (tracks[0] !== undefined) return tracks[0];
+      } catch (error) {
+        logger.debug({ err: error, title: track.title }, 'Using the saved details of a song');
+      }
     }
-    return queued;
+    return {
+      title: track.title,
+      artist: track.author,
+      durationMs: track.durationMs,
+      artworkUrl: track.artworkUrl,
+      isrc: track.match?.isrc ?? null,
+      album: track.match?.album ?? null,
+      spotifyId: null,
+      spotifyUrl: track.uri,
+    };
   }
 
   /**

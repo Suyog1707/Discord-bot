@@ -353,8 +353,18 @@ export class SpotifyService {
     return collected.slice(0, 200);
   }
 
-  /** Tracks of a playlist (or Liked Songs), local files skipped. */
-  async playlistTracks(discordId: string, spotifyId: string, limit: number): Promise<UserTrack[]> {
+  /**
+   * Tracks of a playlist (or Liked Songs), local files skipped.
+   *
+   * @param onPage - Receives each page as it arrives, so a caller can start
+   *   on the first songs while Spotify is still sending the rest.
+   */
+  async playlistTracks(
+    discordId: string,
+    spotifyId: string,
+    limit: number,
+    onPage?: (tracks: readonly UserTrack[]) => Promise<void>,
+  ): Promise<UserTrack[]> {
     const collected: UserTrack[] = [];
     // Playlist items use the 2026 endpoint; Liked Songs retains /me/tracks.
     let url: string | null =
@@ -375,6 +385,7 @@ export class SpotifyService {
           'Spotify did not provide playlist tracks. In Development Mode, you must own or collaborate on the playlist.',
         );
       }
+      const pageStart = collected.length;
       for (const item of page.items) {
         const track = spotifyTrack(item);
         if (
@@ -386,6 +397,8 @@ export class SpotifyService {
           collected.push(toUserTrack(track));
         }
       }
+      const added = collected.slice(pageStart, limit);
+      if (added.length > 0) await onPage?.(added);
       url = page.next;
     }
     return collected.slice(0, limit);

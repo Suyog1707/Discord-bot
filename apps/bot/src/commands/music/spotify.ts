@@ -29,13 +29,13 @@ import { getEnv } from '../../config/env.js';
 import type { BotClient } from '../../core/bot-client.js';
 import { defineCommand, SlashCommandBuilder } from '../../core/command.js';
 import type { UserPlaylist } from '../../services/spotify-service.js';
+import type { GuildPlayer } from '../../music/guild-player.js';
+import { pendingFromSpotify } from '../../music/music-manager.js';
 import { queuedKeys, withoutQueued } from '../../music/queue-dedupe.js';
-import { requireMusic, requireRouter, requireVoiceContext } from '../../music/voice-context.js';
+import { requireRouter, requireVoiceContext } from '../../music/voice-context.js';
 
 const EMBED_COLOR = 0x1db954; // Spotify green
 const PAGE_SIZE = 10;
-/** Above this many tracks, warn that matching will take a while before it does. */
-const PROGRESS_NOTICE_THRESHOLD = 50;
 /** How long the browser stays interactive. */
 const BROWSE_TTL_MS = 5 * 60_000;
 
@@ -239,96 +239,75 @@ async function browsePlaylists(
           case 'spl:play':
           case 'spl:queue': {
             if (selected === null) return;
-            const music = requireMusic(client);
             const context = requireVoiceContext(interaction);
             if (!component.deferred && !component.replied) await component.deferUpdate();
 
-            // The whole playlist, bounded only by SPOTIFY_PLAYLIST_MAX_TRACKS —
-            // which is itself capped at the queue's capacity. This used to be a
-            // hardcoded 25, which silently truncated every playlist longer than
-            // that while the configured limit sat unread.
+            const requester = { id: interaction.user.id, name: interaction.user.username };
+            const playNow = baseCustomId(component.customId) === 'spl:play';
+            let player: GuildPlayer | undefined;
+            let alreadyQueued = new Set<string>();
+            let queued = 0;
+            let duplicates = 0;
+            let overflow = 0;
+
+            // Songs are queued by name, page by page as Spotify sends them, so
+            // the first one plays before a long playlist has finished loading.
+            // The player looks for each song's audio shortly before its turn.
             const tracks = await spotify.playlistTracks(
               interaction.user.id,
               selected.spotifyId,
               getEnv().SPOTIFY_PLAYLIST_MAX_TRACKS,
+              async (page) => {
+                if (player === undefined) {
+                  player = await requireRouter(client).joinRoom({
+                    guildId: context.guildId,
+                    voiceChannelId: context.voiceChannelId,
+                    textChannelId: interaction.channelId,
+                    shardId: interaction.guild?.shardId ?? 0,
+                  });
+                  alreadyQueued = queuedKeys(player.queue.tracks);
+                }
+
+                const { keep, skipped } = withoutQueued(page, alreadyQueued);
+                duplicates += skipped;
+                // Taking what fits beats letting `add` refuse the whole page.
+                const room = Math.max(player.queue.capacity - player.queue.size, 0);
+                const songs = keep.slice(0, room);
+                overflow += keep.length - songs.length;
+                if (songs.length === 0) return;
+
+                const isFirst = queued === 0;
+                const { startedPlayback } = await player.enqueue(
+                  songs.map((song) => pendingFromSpotify(song, requester)),
+                );
+                queued += songs.length;
+                if (isFirst && playNow && !startedPlayback) {
+                  // Something else was playing: move to the first new song.
+                  const offset = player.queue.upcoming.length - songs.length + 1;
+                  await player.jumpTo(player.queue.currentIndex + offset);
+                }
+              },
             );
             if (tracks.length === 0) {
               throw new NotFoundError(
                 'This Spotify playlist contains no available music tracks. It may be empty or contain only unavailable tracks, local files, or podcasts.',
               );
             }
-            const player = await requireRouter(client).joinRoom({
-              guildId: context.guildId,
-              voiceChannelId: context.voiceChannelId,
-              textChannelId: interaction.channelId,
-              shardId: interaction.guild?.shardId ?? 0,
-            });
 
-            // Anything already queued is dropped before resolution rather than
-            // after: a duplicate that reaches the matcher has cost a Lavalink
-            // search to produce a track that gets thrown away.
-            const { keep: fresh, skipped: duplicates } = withoutQueued(
-              tracks,
-              queuedKeys(player.queue.tracks),
-            );
-
-            const room = player.queue.capacity - player.queue.size;
-            const queueable = fresh.slice(0, Math.max(room, 0));
-            // Stopping here beats letting `add` throw partway through: the
-            // batch is appended incrementally, so a QueueFullError mid-flight
-            // would leave an arbitrary prefix queued and report a failure.
-            const overflow = fresh.length - queueable.length;
-
-            // One Lavalink search per track, a few at a time, so a long
-            // playlist takes minutes of wall clock. Playback starts on the
-            // first resolved batch, but the reply below does not land until the
-            // last one — say so up front rather than leaving a big queue
-            // looking like a hung command.
-            if (queueable.length > PROGRESS_NOTICE_THRESHOLD) {
-              await component
-                .followUp({
-                  content: `🔎 Matching **${String(queueable.length)}** track(s) from **${selected.name}** — playback starts as soon as the first few are ready.`,
-                  flags: MessageFlags.Ephemeral,
-                })
-                .catch(() => undefined);
-            }
-
-            const requester = { id: interaction.user.id, name: interaction.user.username };
-            const playNow = baseCustomId(component.customId) === 'spl:play';
-            // Searches run in parallel batches; each finished batch is appended
-            // in original order, so playback starts on the first few tracks
-            // instead of after every one has been looked up.
-            // Metadata straight into the Spotify matching pipeline: every
-            // queued track keeps its Spotify identity (title, artist, URL)
-            // instead of degrading into a plain provider search result.
-            const { resolvedTrackCount: queued } = await music.resolveSpotifyMetadata(
-              queueable,
-              requester,
-              async (resolved) => {
-                await player.enqueue(resolved, playNow ? { next: false } : {});
-              },
-            );
-            if (queued > 0 && playNow && player.queue.upcoming.length >= queued) {
-              // The batch was appended; jump playback to its first track.
-              const offset = player.queue.upcoming.length - queued + 1;
-              await player.jumpTo(player.queue.currentIndex + offset);
-            }
             // Every track that did not make it is accounted for by name.
             // "Queued 12" against a 300-track playlist is alarming without the
             // reason, and each of these has a different remedy.
             const notes: string[] = [];
             if (duplicates > 0) notes.push(`${String(duplicates)} already in the queue`);
             if (overflow > 0) notes.push(`${String(overflow)} over the queue limit`);
-            const unmatched = queueable.length - queued;
-            if (unmatched > 0) notes.push(`${String(unmatched)} could not be matched`);
             const suffix = notes.length > 0 ? ` (skipped ${notes.join(', ')})` : '';
 
             await component.followUp({
               content:
                 queued === 0
-                  ? duplicates > 0 && fresh.length === 0
+                  ? overflow === 0
                     ? `Every track in **${selected.name}** is already queued.`
-                    : `None of those tracks could be matched right now.${suffix}`
+                    : `Nothing from **${selected.name}** was added${suffix}.`
                   : `${playNow ? '▶️ Playing' : '➕ Queued'} **${String(queued)}** track(s) from **${selected.name}**${suffix}.`,
               flags: MessageFlags.Ephemeral,
             });

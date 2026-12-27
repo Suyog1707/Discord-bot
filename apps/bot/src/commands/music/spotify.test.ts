@@ -5,7 +5,6 @@ import { withComponentOwner } from '@discord-music/shared';
 import command from './spotify.js';
 
 vi.mock('../../music/voice-context.js', () => ({
-  requireMusic: (client: { music: unknown }) => client.music,
   requireRouter: (client: { router: unknown }) => client.router,
   requireVoiceContext: () => ({ guildId: 'guild', voiceChannelId: 'voice' }),
 }));
@@ -14,7 +13,7 @@ async function browser() {
   const collector = new EventEmitter();
   const player = {
     queue: { tracks: [], capacity: 10, size: 0, upcoming: [{}, {}], currentIndex: 0 },
-    enqueue: vi.fn((_tracks: unknown, _options: unknown) => Promise.resolve()),
+    enqueue: vi.fn((_tracks: unknown) => Promise.resolve({ position: 0, startedPlayback: false })),
     jumpTo: vi.fn((_index: number) => Promise.resolve()),
   };
   const tracks = [
@@ -30,18 +29,6 @@ async function browser() {
     identity: { label: 'main' },
     logger: { error: vi.fn() },
     router: { joinRoom: vi.fn(() => Promise.resolve(player)) },
-    music: {
-      resolveSpotifyMetadata: vi.fn(
-        async (
-          metadata: unknown[],
-          _requester: unknown,
-          append: (resolved: unknown[]) => Promise<void>,
-        ) => {
-          if (metadata.length > 0) await append(metadata);
-          return { resolvedTrackCount: metadata.length };
-        },
-      ),
-    },
     services: {
       spotify: {
         isConfigured: () => true,
@@ -58,7 +45,17 @@ async function browser() {
         importItem: vi.fn(() =>
           Promise.resolve({ changed: true, name: 'Playlist 0', trackCount: 2 }),
         ),
-        playlistTracks: vi.fn(() => Promise.resolve(tracks)),
+        playlistTracks: vi.fn(
+          async (
+            _user: string,
+            _playlist: string,
+            _limit: number,
+            onPage: (page: unknown[]) => Promise<void>,
+          ) => {
+            await onPage(tracks);
+            return tracks;
+          },
+        ),
       },
     },
   };
@@ -133,33 +130,58 @@ describe('Spotify playlist components', () => {
     await click('spl:select');
     const component = await click('spl:play');
     expect(component.deferUpdate).not.toHaveBeenCalled();
-    expect(player.enqueue).toHaveBeenCalledWith(expect.any(Array), { next: false });
+    // By name only: nothing was searched for before the reply.
+    expect(player.enqueue).toHaveBeenCalledWith([
+      expect.objectContaining({ title: 'Song', encoded: '', source: 'spotify' }),
+    ]);
     expect(player.jumpTo).toHaveBeenCalledOnce();
     expect(component.followUp).toHaveBeenCalledWith(
       expect.objectContaining({ content: expect.stringContaining('Playing') }),
+    );
+  });
+  it('starts on the first page and jumps only once for a longer playlist', async () => {
+    const { click, client, player } = await browser();
+    const song = (id: string) => ({
+      title: `Song ${id}`,
+      artist: 'Artist',
+      spotifyId: id,
+      durationMs: 200_000,
+      spotifyUrl: `https://open.spotify.com/track/${id}`,
+    });
+    client.services.spotify.playlistTracks.mockImplementationOnce(
+      async (_user, _playlist, _limit, onPage) => {
+        await onPage([song('a'), song('b')]);
+        expect(player.jumpTo).toHaveBeenCalledOnce();
+        await onPage([song('c'), song('a')]);
+        return [song('a'), song('b'), song('c'), song('a')] as never;
+      },
+    );
+    await click('spl:select');
+    const component = await click('spl:play');
+    expect(player.enqueue).toHaveBeenCalledTimes(2);
+    expect(player.jumpTo).toHaveBeenCalledOnce();
+    expect(component.followUp).toHaveBeenCalledWith(
+      expect.objectContaining({
+        content: expect.stringMatching(/Playing \*\*3\*\*.*1 already in the queue/u),
+      }),
     );
   });
   it('queues without jumping away from current playback', async () => {
     const { click, player } = await browser();
     await click('spl:select');
     const component = await click('spl:queue');
-    expect(player.enqueue).toHaveBeenCalledWith(expect.any(Array), {});
+    expect(player.enqueue).toHaveBeenCalledOnce();
     expect(player.jumpTo).not.toHaveBeenCalled();
     expect(component.followUp).toHaveBeenCalledWith(
       expect.objectContaining({ content: expect.stringContaining('Queued') }),
     );
   });
-  it('does not resolve or enqueue tracks when the queue is full', async () => {
-    const { click, player, client } = await browser();
+  it('does not enqueue tracks when the queue is full', async () => {
+    const { click, player } = await browser();
     player.queue.size = player.queue.capacity;
     await click('spl:select');
     const component = await click('spl:queue');
     expect(player.enqueue).not.toHaveBeenCalled();
-    expect(client.music.resolveSpotifyMetadata).toHaveBeenCalledWith(
-      [],
-      expect.anything(),
-      expect.any(Function),
-    );
     expect(component.followUp).toHaveBeenCalledWith(
       expect.objectContaining({ content: expect.stringContaining('over the queue limit') }),
     );

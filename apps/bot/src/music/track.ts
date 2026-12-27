@@ -76,6 +76,49 @@ export interface QueuedTrack {
    * cadence a skip was aimed at. Absent on every user request.
    */
   readonly autoplayKind?: AutoplayKind;
+  /**
+   * What the catalogue said about a name-only track ({@link isPending}) beyond
+   * the fields above. Used for the audio search when its turn comes. Not
+   * persisted: a restored queue searches by title, artist and length.
+   */
+  readonly match?: {
+    readonly isrc: string | null;
+    readonly album: string | null;
+    /** The provider the listener asked for, when they pinned one. */
+    readonly preference?: 'youtube' | 'soundcloud';
+  };
+}
+
+/**
+ * A song that is in the queue by name only: nobody has looked for its audio
+ * yet. The player does that shortly before its turn, so a 400-song playlist is
+ * queued at once instead of after 400 searches.
+ */
+export function isPending(track: Pick<QueuedTrack, 'encoded'>): boolean {
+  return track.encoded === '';
+}
+
+/** Queue entry for a song known only by its catalogue details. */
+export function pendingTrack(
+  song: Pick<QueuedTrack, 'title' | 'author' | 'durationMs' | 'uri' | 'artworkUrl' | 'source'> & {
+    readonly match?: QueuedTrack['match'];
+  },
+  requestedBy: { readonly id: string; readonly name: string },
+): QueuedTrack {
+  return {
+    encoded: '',
+    identifier: song.uri ?? `${song.author} - ${song.title}`,
+    title: song.title,
+    author: song.author,
+    durationMs: song.durationMs,
+    uri: song.uri,
+    artworkUrl: song.artworkUrl,
+    isStream: false,
+    source: song.source,
+    requestedById: requestedBy.id,
+    requestedByName: requestedBy.name,
+    ...(song.match === undefined ? {} : { match: song.match }),
+  };
 }
 
 /**
