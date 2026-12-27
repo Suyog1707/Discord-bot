@@ -16,13 +16,212 @@ service, the database or Redis, because Vercel has none of them.
 
 - Design, text or page layout: push to `main`. Vercel publishes it; the server
   needs nothing.
-- Anything under `src/app/api` or `src/lib/services`, or a new operation in
-  `src/lib/data/operations.ts`: rebuild `web-backend` on the server **first**,
-  then let Vercel publish the page that uses it:
-  `docker compose --env-file .env -f docker/docker-compose.yml up -d --build web-backend`
+- Anything under `apps/web/src/app/api` or `apps/web/src/lib/services`, a new
+  operation in `apps/web/src/lib/data/operations.ts`, or any change in
+  `apps/bot`, `packages/` or the database: release the server **first**, then
+  let Vercel publish the pages that use it. Follow
+  [Releasing the server](#releasing-the-server).
+
+Never rebuild `web-backend` alone when `packages/` or the database changed. The
+website backend and the bots share that code and write the same tables, so all
+of them have to change together.
 
 If the server is unreachable, the home and sign-in pages still open and the
 dashboard shows its error page.
+
+## Releasing the server
+
+The VPS is a company server. Every command here names only this project's
+containers (`dmp-*` and `discord-music-*`). Never run a `prune` of any kind,
+and never change `cpu_shares`: every service stays at 890.
+
+Do not use `pnpm docker:build`, `docker:up` or `docker:update` for a release:
+they delete the old images, and the rollback below needs those.
+
+### 1. Bring the code to the server, before pushing
+
+Pushing `main` to GitHub makes Vercel publish at once, so the push comes last.
+Until then the code travels as a file. On the PC, with everything merged into
+`main`:
+
+```bash
+git bundle create /tmp/tesseract-release.bundle main
+scp /tmp/tesseract-release.bundle root@<vps>:/root/
+```
+
+On the server, for this and all later steps:
+
+```bash
+cd /root/Discord-bot
+git status --short   # must list no changed files
+git fetch /root/tesseract-release.bundle main
+git merge --ff-only FETCH_HEAD
+
+dc() { docker compose --env-file .env -f docker/docker-compose.yml "$@"; }
+release=$(date +%Y%m%d-%H%M)   # note it down: the rollback needs it
+bots="bot-main bot-player-2 bot-player-3 bot-player-4 bot-player-5"
+```
+
+Leave out of `bots` any player that `COMPOSE_PROFILES` in `.env` does not turn
+on, and leave out `scaler` below if that profile is off. `dc config --services`
+lists what is on.
+
+### 2. Back up the database
+
+```bash
+umask 077
+mkdir -p /root/tesseract-backups
+backup() {
+  dc exec -T postgres sh -c 'exec pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+    --format=custom --no-owner --no-acl' > "/root/tesseract-backups/$1.dump" &&
+    dc exec -T postgres pg_restore --list < "/root/tesseract-backups/$1.dump" > /dev/null &&
+    echo "backup $1 is readable"
+}
+backup "$release-before"
+```
+
+Go on only when it says the backup is readable. This dump holds the tables as
+well as the data, so it can be restored in place; the dump of
+`scripts/backup-postgres.sh` holds only data.
+
+### 3. Keep the old images and build the new ones
+
+The bots keep playing during this step.
+
+```bash
+for service in web-backend postgres-migrate scaler $bots; do
+  docker tag "discord-music-$service:latest" "discord-music-$service:before-$release"
+done
+dc build web-backend postgres-migrate scaler $bots
+```
+
+### 4. Stop everything that writes
+
+Music stops here. The scaler goes first, or it could start a player again in
+the middle of the release.
+
+```bash
+dc stop scaler
+dc stop web-backend $bots
+dc ps --status running --services   # no web-backend, bot or scaler may be left
+backup "$release-stopped"
+```
+
+PostgreSQL, Redis, Lavalink, the gateway and the Funnel keep running. The
+website shows its error page until step 6.
+
+### 5. Migrate
+
+```bash
+dc run --rm --no-deps postgres-migrate
+```
+
+It must end with "All migrations have been successfully applied" or "No pending
+migrations to apply".
+
+**If it fails**, nothing was changed, but Prisma refuses every later migration
+until the failed one is cleared. Find out what held the tables, then clear it
+and run the migration again:
+
+```bash
+dc run --rm --no-deps postgres-migrate pnpm --filter @discord-music/database \
+  exec prisma migrate resolve --rolled-back <name of the failed migration>
+```
+
+To give up instead, clear it the same way and start the old containers, which
+still exist: `dc start web-backend $bots`, then `dc start scaler`.
+
+**After a rollback only:** if old containers have run since the database was
+migrated, run the [repair](#repairing-playlists-after-a-rollback) now, while
+everything is still stopped.
+
+### 6. Start everything together
+
+```bash
+dc up -d --no-build
+dc ps
+docker logs --tail=100 dmp-bot-main
+```
+
+`web-backend` and every bot must become healthy. The scaler stops players that
+nobody needs within a minute. The CPU share must still be 890 everywhere:
+
+```bash
+docker inspect -f '{{.Name}} {{.HostConfig.CpuShares}}' $(dc ps -q)
+```
+
+### 7. Register the slash commands
+
+Needed when a command's name, description or options changed. This version
+changed the description of `/dislike`.
+
+```bash
+dc exec bot-main node dist/scripts/deploy-commands.js
+```
+
+### 8. Publish the front end
+
+Check that `/api/health` on the website answers 200, then on the PC:
+
+```bash
+git push origin main
+```
+
+Vercel builds and publishes it. The old front end keeps working against the
+new server until then, because operations were only added.
+
+## Rolling the server back
+
+1. **Vercel first.** Project -> Deployments -> the previous production
+   deployment -> Instant Rollback. The new pages need operations the old server
+   does not have.
+   Vercel then stops publishing pushes by itself, so the next release needs
+   "Promote to Production" on its deployment after the push.
+2. **Then the server**, in the shell of the release (or set `dc`, `bots` and
+   `release` again as in step 1):
+
+   ```bash
+   dc stop scaler
+   dc stop web-backend $bots
+   for service in web-backend postgres-migrate scaler $bots; do
+     docker tag "discord-music-$service:before-$release" "discord-music-$service:latest"
+   done
+   dc up -d --no-build
+   ```
+
+3. If the description of a command changed, register the old ones with step 7.
+
+Leave the database migrated. The old code works on it, because the migration
+only adds columns, and an old `postgres-migrate` finds nothing to do.
+
+While the old code runs, **do not import or re-sync Spotify playlists**, on the
+website or with `/spotify`: the old sync deletes the songs people added
+themselves.
+
+Restore the dump only when the data itself is damaged. It throws away
+everything written since the dump. Stop `scaler`, `web-backend` and the bots
+first, then:
+
+```bash
+dc exec -T postgres sh -c 'exec pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+  --clean --if-exists --single-transaction --exit-on-error --no-owner --no-acl' \
+  < "/root/tesseract-backups/$release-stopped.dump"
+```
+
+### Repairing playlists after a rollback
+
+Old code does not mark the songs it copies from Spotify, so the new code would
+take them for songs people added and never remove them. After **every** rollback
+that is followed by a new release, run the repair between the steps "Migrate"
+and "Start everything together":
+
+```bash
+dc exec -T postgres sh -c 'exec psql -v ON_ERROR_STOP=1 \
+  -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < scripts/repair-spotify-sync.sql
+```
+
+Run it only with `web-backend` and all bots stopped. Running it twice does no
+harm. It cannot bring back songs that the old sync deleted.
 
 ## Domain-free PC-to-Vercel proxy (staged, opt-in)
 
@@ -115,9 +314,10 @@ redeploy; do not disable the proxy flag.
    release exists, and YouTube regularly breaks older ones.
 5. **Bots (PC, then VPS)** — Compose builds and runs the primary bot and any
    configured player profiles with Docker-internal PostgreSQL and Redis URLs.
-   Deploy slash commands once:
-   `pnpm --filter @discord-music/bot run commands:deploy` (unset
-   `BOT_DEV_GUILD_ID` for global registration).
+   Register slash commands once, and again whenever one changes:
+   `pnpm --filter @discord-music/bot run commands:deploy`, or on the server as
+   in [step 7](#7-register-the-slash-commands) (unset `BOT_DEV_GUILD_ID` for
+   global registration).
 6. **Monitoring** — check `/api/health` through Vercel (503 = required
    dependency down); ship pino JSON logs from the bot host. Never publish the
    origin secret in a public uptime-check configuration.
