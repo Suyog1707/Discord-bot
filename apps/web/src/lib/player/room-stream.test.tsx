@@ -1,5 +1,5 @@
 import { act, fireEvent, render, renderHook, screen } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { PlayerSnapshot } from '@discord-music/shared';
 
@@ -11,7 +11,10 @@ import { useRoom } from './room-stream';
 import type * as Toasts from '@/components/ui/toast';
 
 const toastError = vi.hoisted(() => vi.fn());
-vi.mock('@/components/ui/toast', () => ({ toast: { error: toastError } }));
+const toastSuccess = vi.hoisted(() => vi.fn());
+vi.mock('@/components/ui/toast', () => ({
+  toast: { error: toastError, success: toastSuccess },
+}));
 vi.mock('@/lib/song-tone', () => ({ setTone: vi.fn() }));
 vi.mock('next/navigation', () => ({
   usePathname: () => '/dashboard',
@@ -67,6 +70,7 @@ beforeEach(() => {
   pending = [];
   FakeSource.all = [];
   toastError.mockReset();
+  toastSuccess.mockReset();
   vi.stubGlobal('EventSource', FakeSource);
   vi.stubGlobal('fetch', (url: string) => {
     const body = (data: unknown) => ({ json: () => Promise.resolve(data) });
@@ -99,7 +103,7 @@ describe('useRoom command errors', () => {
     async (command) => {
       const { result, unmount } = player('Lounge');
       act(() => {
-        if (command === 'send') result.current.send(skip);
+        if (command === 'send') void result.current.send(skip);
         else result.current.dislike(track);
       });
       unmount();
@@ -116,7 +120,7 @@ describe('useRoom command errors', () => {
         { initialProps: { room: 'a', name: 'Lounge' } },
       );
       act(() => {
-        if (command === 'send') result.current.send(skip);
+        if (command === 'send') void result.current.send(skip);
         else result.current.dislike(track);
       });
       rerender({ room: 'b', name: 'Study' });
@@ -130,7 +134,7 @@ describe('useRoom command errors', () => {
     const { result } = player('Lounge');
     for (let round = 0; round < 2; round += 1) {
       act(() => {
-        result.current.send(skip);
+        void result.current.send(skip);
       });
       await answer('Same.');
     }
@@ -140,8 +144,8 @@ describe('useRoom command errors', () => {
   it('shows two different failures that arrive together', async () => {
     const { result } = player('Lounge');
     act(() => {
-      result.current.send(skip);
-      result.current.send(skip);
+      void result.current.send(skip);
+      void result.current.send(skip);
     });
     await act(async () => {
       pending[0]?.('First.');
@@ -157,8 +161,8 @@ describe('useRoom command errors', () => {
     render(<actual.Toaster />);
     const { result } = player();
     act(() => {
-      result.current.send(skip);
-      result.current.send(skip);
+      void result.current.send(skip);
+      void result.current.send(skip);
     });
     await answer('Same.');
     await answer('Same.');
@@ -171,7 +175,7 @@ describe('useRoom command errors', () => {
   it('shows a failure that lands just before the player goes, once', async () => {
     const { result, unmount } = player('Lounge');
     act(() => {
-      result.current.send(skip);
+      void result.current.send(skip);
     });
     await act(async () => {
       pending[0]?.('No bot there.');
@@ -184,7 +188,7 @@ describe('useRoom command errors', () => {
   it('says nothing about a command that worked', async () => {
     const { result, unmount } = player('Lounge');
     act(() => {
-      result.current.send(skip);
+      void result.current.send(skip);
     });
     unmount();
     await answer(null);
@@ -218,6 +222,137 @@ describe('useRoom command errors', () => {
     unmount();
     await answer('No bot there.');
     expect(told()).toEqual(['Lounge: No bot there.']);
+  });
+});
+
+const SILENT = 'The bot has not reacted. Please try again.';
+
+describe('useRoom accepted commands', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    setVisibility('visible');
+  });
+
+  const setVisibility = (value: string) => {
+    Object.defineProperty(document, 'visibilityState', { value, configurable: true });
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+  };
+  const source = () => FakeSource.all.at(-1)!;
+  const goLive = () => {
+    act(() => {
+      source().onopen?.();
+    });
+  };
+  const event = () => {
+    act(() => {
+      source().onmessage?.({ data: JSON.stringify({ state: snapshot }) });
+    });
+  };
+  const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+  const reply = async (message: string | null = null) => {
+    await act(async () => {
+      pending.shift()?.(message);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+  };
+  const accepted = async (result: { current: ReturnType<typeof useRoom> }) => {
+    let answer: Promise<boolean> | undefined;
+    act(() => {
+      answer = result.current.send(skip);
+    });
+    await reply();
+    return answer;
+  };
+
+  it('resolves to whether the command was accepted', async () => {
+    const { result } = player();
+    await expect(accepted(result)).resolves.toBe(true);
+    let refused: Promise<boolean> | undefined;
+    act(() => {
+      refused = result.current.send(skip);
+    });
+    await reply('No.');
+    await expect(refused).resolves.toBe(false);
+  });
+
+  it('says once, for all players of the room, that the bot has not reacted', async () => {
+    const first = player();
+    const second = player();
+    goLive();
+    await accepted(first.result);
+    await pass(1_000);
+    await accepted(second.result);
+    await pass(4_999);
+    expect(toastError).not.toHaveBeenCalled();
+    await pass(1);
+    await pass(20_000);
+    expect(told()).toEqual([SILENT]);
+  });
+
+  it.each([
+    ['an event', event],
+    [
+      'the stream dropping',
+      () => {
+        act(() => source().onerror?.());
+      },
+    ],
+    [
+      'the tab hiding',
+      () => {
+        setVisibility('hidden');
+      },
+    ],
+  ])('stops waiting on %s', async (_what, happen) => {
+    const { result } = player();
+    goLive();
+    await accepted(result);
+    happen();
+    await pass(10_000);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it('does not wait when the bot reacted before the server answered', async () => {
+    const { result } = player();
+    goLive();
+    act(() => {
+      void result.current.send(skip);
+    });
+    event();
+    await reply();
+    await pass(10_000);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it('does not wait while the stream is down or once nobody follows the room', async () => {
+    const down = player();
+    await accepted(down.result);
+    await pass(10_000);
+    down.unmount();
+    const gone = player();
+    goLive();
+    await accepted(gone.result);
+    gone.unmount();
+    await pass(10_000);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it('confirms a dislike once and waits for nothing', async () => {
+    const { result } = player();
+    player();
+    goLive();
+    act(() => {
+      result.current.dislike(track);
+    });
+    await reply();
+    await pass(10_000);
+    expect(toastSuccess.mock.calls).toEqual([["Disliked. It won't be recommended to you again."]]);
+    expect(toastError).not.toHaveBeenCalled();
   });
 });
 

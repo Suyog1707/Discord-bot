@@ -59,7 +59,7 @@ export function TransportButtons({
         filled
         className={cn('text-foreground', previousClassName)}
         onClick={() => {
-          send({ action: 'previous' });
+          void send({ action: 'previous' });
         }}
       />
       <IconButton
@@ -68,7 +68,7 @@ export function TransportButtons({
         variant="default"
         filled
         onClick={() => {
-          send({ action: paused ? 'resume' : 'pause' });
+          void send({ action: paused ? 'resume' : 'pause' });
         }}
       />
       <IconButton
@@ -77,7 +77,7 @@ export function TransportButtons({
         filled
         className="text-foreground"
         onClick={() => {
-          send({ action: 'skip' });
+          void send({ action: 'skip' });
         }}
       />
     </>
@@ -101,7 +101,7 @@ export function QueueButtons({
         icon={Shuffle}
         label="Shuffle"
         onClick={() => {
-          send({ action: 'shuffle' });
+          void send({ action: 'shuffle' });
         }}
       />
       <IconButton
@@ -109,7 +109,7 @@ export function QueueButtons({
         label={`Loop: ${loopMode}`}
         className={cn(loopMode !== 'off' && 'text-song hover:text-song')}
         onClick={() => {
-          send({ action: 'loop', mode: NEXT_LOOP[loopMode] });
+          void send({ action: 'loop', mode: NEXT_LOOP[loopMode] });
         }}
       />
       {current !== null && (
@@ -126,7 +126,7 @@ export function QueueButtons({
         label="Stop"
         filled
         onClick={() => {
-          send({ action: 'stop' });
+          void send({ action: 'stop' });
         }}
       />
     </>

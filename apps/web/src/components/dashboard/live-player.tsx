@@ -167,14 +167,14 @@ export function LivePlayer({
                       label={`Play ${upcoming.title} now`}
                       filled
                       onClick={() => {
-                        send({ action: 'jump', position: index + 1 });
+                        void send({ action: 'jump', position: index + 1 });
                       }}
                     />
                     <IconButton
                       icon={X}
                       label={`Remove ${upcoming.title}`}
                       onClick={() => {
-                        send({ action: 'remove', position: index + 1 });
+                        void send({ action: 'remove', position: index + 1 });
                       }}
                     />
                   </>
@@ -207,7 +207,7 @@ function VolumeSlider({ volume, send }: { volume: number; send: Room['send'] }) 
         value={draft ?? volume}
         onValueChange={setDraft}
         onValueCommit={(next) => {
-          if (next !== volume) send({ action: 'volume', volume: next });
+          if (next !== volume) void send({ action: 'volume', volume: next });
         }}
       />
     </div>

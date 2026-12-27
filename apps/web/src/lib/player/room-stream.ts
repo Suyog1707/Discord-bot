@@ -39,13 +39,39 @@ interface RoomStream {
   readonly listeners: Set<(update: RoomUpdate) => void>;
   update: RoomUpdate;
   source: EventSource | null;
+  /** Events delivered so far. */
+  events: number;
+  /** Running while an accepted command still waits for the bot to react. */
+  wait: ReturnType<typeof setTimeout> | undefined;
 }
+
+const REACTION_MS = 6_000;
 
 const streams = new Map<string, RoomStream>();
 
 function publish(stream: RoomStream, update: RoomUpdate): void {
   stream.update = update;
   for (const listener of stream.listeners) listener(update);
+}
+
+function endWait(stream: RoomStream): void {
+  clearTimeout(stream.wait);
+  stream.wait = undefined;
+}
+
+/**
+ * Says so if the room stays silent after an accepted command. `sentTo` and
+ * `events` are from when it was sent: the bot may react before the server
+ * answers.
+ */
+function awaitReaction(url: string, sentTo: RoomStream | undefined, events: number): void {
+  const stream = streams.get(url);
+  if (stream === undefined || stream !== sentTo || stream.events !== events) return;
+  if (stream.source === null || !stream.update.live || stream.wait !== undefined) return;
+  stream.wait = setTimeout(() => {
+    stream.wait = undefined;
+    toast.error('The bot has not reacted. Please try again.');
+  }, REACTION_MS);
 }
 
 function open(url: string, stream: RoomStream): void {
@@ -56,6 +82,7 @@ function open(url: string, stream: RoomStream): void {
     publish(stream, { ...stream.update, live: true });
   };
   source.onerror = () => {
+    endWait(stream);
     publish(stream, { ...stream.update, live: false });
   };
   source.onmessage = (message: MessageEvent<string>) => {
@@ -65,6 +92,8 @@ function open(url: string, stream: RoomStream): void {
     } catch {
       return;
     }
+    stream.events += 1;
+    endWait(stream);
     publish(stream, { live: true, snapshot: { state: event.state, receivedAt: Date.now() } });
   };
 }
@@ -72,7 +101,13 @@ function open(url: string, stream: RoomStream): void {
 function follow(url: string, listener: (update: RoomUpdate) => void): () => void {
   let stream = streams.get(url);
   if (stream === undefined) {
-    stream = { listeners: new Set(), update: { live: false }, source: null };
+    stream = {
+      listeners: new Set(),
+      update: { live: false },
+      source: null,
+      events: 0,
+      wait: undefined,
+    };
     streams.set(url, stream);
   }
   const current = stream;
@@ -82,6 +117,7 @@ function follow(url: string, listener: (update: RoomUpdate) => void): () => void
   const onVisibility = () => {
     if (document.visibilityState === 'visible') open(url, current);
     else {
+      endWait(current);
       current.source?.close();
       current.source = null;
     }
@@ -93,6 +129,7 @@ function follow(url: string, listener: (update: RoomUpdate) => void): () => void
     document.removeEventListener('visibilitychange', onVisibility);
     current.listeners.delete(listener);
     if (current.listeners.size > 0) return;
+    endWait(current);
     current.source?.close();
     streams.delete(url);
   };
@@ -116,7 +153,8 @@ export interface Room {
   readonly state: PlayerSnapshot | null;
   readonly live: boolean;
   readonly positionMs: number;
-  readonly send: (command: PlayerCommandInput) => void;
+  /** Resolves to whether the server accepted the command. */
+  readonly send: (command: PlayerCommandInput) => Promise<boolean>;
   /**
    * "Not like this song": a listener preference rather than server control, so
    * it goes to the user route and needs no Manage Server. The bot picks it up
@@ -186,33 +224,40 @@ export function useRoom(
 
   /** Every failed command is told here, once, whichever players show the room. */
   const run = useCallback(
-    (path: string, body: unknown) => {
-      void post(path, body).then((message) => {
-        if (message === null) return;
-        const gone = shown.current !== url;
-        toast.error(gone && name !== undefined ? `${name}: ${message}` : message);
-      });
+    async (path: string, body: unknown) => {
+      const message = await post(path, body);
+      if (message === null) return true;
+      const gone = shown.current !== url;
+      toast.error(gone && name !== undefined ? `${name}: ${message}` : message);
+      return false;
     },
     [url, name],
   );
 
   const send = useCallback(
-    (command: PlayerCommandInput) => {
+    async (command: PlayerCommandInput) => {
+      const sentTo = streams.get(url);
+      const events = sentTo?.events ?? 0;
       // The room travels with every command; the bot routes on it.
-      run(`/api/player/${guildId}`, { ...command, voiceChannelId });
+      const accepted = await run(`/api/player/${guildId}`, { ...command, voiceChannelId });
+      if (accepted) awaitReaction(url, sentTo, events);
+      return accepted;
     },
-    [run, guildId, voiceChannelId],
+    [run, url, guildId, voiceChannelId],
   );
 
   const dislike = useCallback(
     (track: TrackSnapshot) => {
-      run('/api/user/dislikes', {
+      void run('/api/user/dislikes', {
         title: track.title,
         author: track.author,
         trackKey: track.trackKey,
         guildId,
         voiceChannelId,
         skipIfPlaying: true,
+      }).then((accepted) => {
+        // It is saved whether or not the bot reacts, so there is nothing to wait for.
+        if (accepted) toast.success("Disliked. It won't be recommended to you again.");
       });
     },
     [run, guildId, voiceChannelId],
