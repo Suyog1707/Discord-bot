@@ -54,16 +54,26 @@ interface Props {
 
 /** A re-sync changes the songs behind the list, so a new sync time starts it over. */
 export function PlaylistSongs({ syncedAt, ...props }: Props & { syncedAt: Date | string | null }) {
-  return <Songs key={syncedAt === null ? '' : new Date(syncedAt).getTime()} {...props} />;
+  const version = syncedAt === null ? '' : String(new Date(syncedAt).getTime());
+  return <Songs key={version} version={version} {...props} />;
 }
 
-function Songs({ playlistId, fromSpotify, initial, initialQuery, takeOut, restore }: Props) {
+function Songs({
+  playlistId,
+  fromSpotify,
+  initial,
+  initialQuery,
+  takeOut,
+  restore,
+  version,
+}: Props & { version: string }) {
   const pages = useSongPages({
     endpoint: `/api/playlist/${encodeURIComponent(playlistId)}/tracks`,
     keyOf,
     initial,
     initialQuery,
     sorts: SORTS,
+    version,
   });
   const numbered = pages.shown.sort === 'position' && pages.shown.q === '';
 

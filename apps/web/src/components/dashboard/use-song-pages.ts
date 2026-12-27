@@ -83,8 +83,52 @@ const PAGE_SIZE = 50;
 /** How each mounted list is told that the server's songs changed behind its back. */
 const mounted = new Map<string, Set<() => void>>();
 
+/**
+ * What a list had loaded past its first page when it was left, so that Back
+ * finds the page as long as it was and the browser can return to the old place.
+ */
+interface Left {
+  readonly loaded: Loaded<unknown, string>;
+  readonly rank: ReadonlyMap<string, number>;
+  /** The newest first page from the server; a different one makes this stale. */
+  readonly initial: SongPage<unknown>;
+  readonly path: string;
+  readonly version: string;
+}
+const leftLists = new Map<string, Left>();
+const MAX_LEFT = 5;
+
 const sameQuery = <S extends string>(a: SongQuery<S>, b: SongQuery<S>) =>
   a.q === b.q && a.sort === b.sort;
+
+/**
+ * The rows to go on with, if the server still says what it said when the list
+ * was left. Removing or adding a song changes the total or the first page.
+ */
+function leftList<T, S extends string>(
+  endpoint: string,
+  version: string,
+  keyOf: (row: T) => string,
+  initial: SongPage<T>,
+  initialQuery: SongQuery<S>,
+  sorts: SortSet<S>,
+): { loaded: Loaded<T, S>; rank: ReadonlyMap<string, number> } | null {
+  const left = leftLists.get(endpoint);
+  if (left?.version !== version) return null;
+  const loaded = left.loaded as Loaded<T, S>;
+  const before = left.initial as SongPage<T>;
+  const same =
+    before.total === initial.total &&
+    before.items.length === initial.items.length &&
+    before.items.every((row, index) => {
+      const now = initial.items[index];
+      return now !== undefined && keyOf(now) === keyOf(row);
+    });
+  // On Back the address is already the list's own, with a search or sort the
+  // server's render may not have. After a link it is still the page before.
+  const wanted = window.location.pathname === left.path ? urlQuery(sorts) : initialQuery;
+  return same && sameQuery(loaded.shown, wanted) ? { loaded, rank: left.rank } : null;
+}
 
 function urlQuery<S extends string>(sorts: SortSet<S>): SongQuery<S> {
   return sorts.parse(Object.fromEntries(new URLSearchParams(window.location.search)));
@@ -122,6 +166,7 @@ export function useSongPages<T, S extends string = SongSort>({
   initial,
   initialQuery,
   sorts = SONG_SORT_SET as unknown as SortSet<S>,
+  version = '',
 }: {
   endpoint: string;
   /** Must be stable between renders. */
@@ -130,23 +175,31 @@ export function useSongPages<T, S extends string = SongSort>({
   initialQuery: SongQuery<S>;
   /** Must be stable between renders. Without it, the song lists' orders. */
   sorts?: SortSet<S>;
+  /** Changes when the server's songs did in a way the first page may not show. */
+  version?: string;
 }) {
-  const [loaded, setLoaded] = useState<Loaded<T, S>>(() => ({
-    rows: initial.items,
-    nextCursor: initial.nextCursor,
-    total: initial.total ?? initial.items.length,
-    fullTotal: initialQuery.q === '' ? (initial.total ?? initial.items.length) : null,
-    shown: initialQuery,
-    load: 0,
-  }));
+  // Empty on the server and while hydrating: only a list left earlier fills it.
+  const [left] = useState(() => leftList(endpoint, version, keyOf, initial, initialQuery, sorts));
+  const [loaded, setLoaded] = useState<Loaded<T, S>>(() =>
+    left !== null
+      ? { ...left.loaded, load: 0 }
+      : {
+          rows: initial.items,
+          nextCursor: initial.nextCursor,
+          total: initial.total ?? initial.items.length,
+          fullTotal: initialQuery.q === '' ? (initial.total ?? initial.items.length) : null,
+          shown: initialQuery,
+          load: 0,
+        },
+  );
   const current = useRef(loaded);
   const commit = useCallback((change: (state: Loaded<T, S>) => Loaded<T, S>) => {
     current.current = change(current.current);
     setLoaded(current.current);
   }, []);
 
-  const [query, setQueryState] = useState(initialQuery);
-  const queryRef = useRef(initialQuery);
+  const [query, setQueryState] = useState(loaded.shown);
+  const queryRef = useRef(loaded.shown);
   const [pending, setPendingState] = useState(false);
   const pendingRef = useRef(false);
   const setPending = (next: boolean) => {
@@ -169,7 +222,7 @@ export function useSongPages<T, S extends string = SongSort>({
   /** The row the list should focus next; a new object each time. */
   const [focusRow, setFocusRow] = useState<{ readonly key: string } | null>(null);
   /** Whether further pages were added to the first. */
-  const extended = useRef(false);
+  const extended = useRef(left !== null);
   const alive = useRef(true);
 
   const controller = useRef<AbortController | null>(null);
@@ -177,7 +230,7 @@ export function useSongPages<T, S extends string = SongSort>({
   const generation = useRef(0);
   /** Server order of every row seen, to put a removed one back. */
   const rank = useRef<Map<string, number> | null>(null);
-  rank.current ??= new Map(initial.items.map((row, index) => [keyOf(row), index]));
+  rank.current ??= new Map(left?.rank ?? initial.items.map((row, index) => [keyOf(row), index]));
   /** Removed keys, with the last generation whose answers may still list them. */
   const removed = useRef(new Map<string, number>());
 
@@ -299,8 +352,10 @@ export function useSongPages<T, S extends string = SongSort>({
     };
   }, [searchParams, sorts]);
 
+  const seenInitial = useRef(initial);
   useEffect(() => {
     alive.current = true;
+    const home = window.location.pathname;
     const reload = () => {
       latest.current.load(queryRef.current);
     };
@@ -308,17 +363,28 @@ export function useSongPages<T, S extends string = SongSort>({
     mounted.set(endpoint, lists.add(reload));
     return () => {
       alive.current = false;
+      leftLists.delete(endpoint);
+      if (extended.current && !pendingRef.current) {
+        leftLists.set(endpoint, {
+          loaded: current.current,
+          rank: rank.current ?? new Map<string, number>(),
+          initial: seenInitial.current,
+          path: home,
+          version,
+        });
+        const [oldest] = leftLists.keys();
+        if (leftLists.size > MAX_LEFT && oldest !== undefined) leftLists.delete(oldest);
+      }
       lists.delete(reload);
       controller.current?.abort();
       // The aborted page will not report back, and StrictMode mounts again.
       setLoadingMore(false);
     };
     // `setLoadingMore` only writes a ref and state, so any render's will do.
-  }, [endpoint]);
+  }, [endpoint, version]);
 
   // A later `initial` carries what changed elsewhere. It is taken over only
   // when that cannot drop a loaded page or bring back a removed row.
-  const seenInitial = useRef(initial);
   useEffect(() => {
     if (seenInitial.current === initial) return;
     seenInitial.current = initial;
@@ -408,6 +474,7 @@ export function useSongPages<T, S extends string = SongSort>({
       restore: (some = items) => {
         for (const row of some) removed.current.delete(keyOf(row));
         if (!alive.current) {
+          leftLists.delete(endpoint);
           tellMounted();
           return;
         }

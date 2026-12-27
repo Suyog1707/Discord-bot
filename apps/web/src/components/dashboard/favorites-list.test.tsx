@@ -668,7 +668,7 @@ describe('further pages that repeat songs', () => {
 
   it('stops when the cursor does not move', async () => {
     fetchMock.mockImplementation(() => answer({ items: songs(1, 3), nextCursor: 'a' }));
-    setup(songs(1, 3), { nextCursor: 'a', total: 5 });
+    setup(songs(1, 3), { nextCursor: 'a', total: 6 });
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
@@ -678,5 +678,72 @@ describe('further pages that repeat songs', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(screen.queryByText(/Loading more/u)).toBeNull();
     expect(rowTitles()).toHaveLength(3);
+  });
+});
+
+describe('a long list left and opened again', () => {
+  const view = (items: readonly FavoriteRow[], total: number) => (
+    <FavoritesList
+      initial={{ items, nextCursor: 'next', total }}
+      initialQuery={{ q: '', sort: 'newest' }}
+      takeOut={takeOut}
+      restore={restore}
+    />
+  );
+  /** Loads the second page, then leaves for another page of the site. */
+  const leave = async () => {
+    fetchMock.mockImplementation(() => answer({ items: songs(51, 50), nextCursor: null }));
+    const first = render(view(songs(1, 50), 100));
+    scrollWindow(50 * 60);
+    await waitFor(() => {
+      expect(rowTitles()).toContain('Song 55');
+    });
+    first.unmount();
+    window.history.replaceState(null, '', '/dashboard');
+    fetchMock.mockClear();
+  };
+  const height = () => document.querySelector<HTMLElement>('ol[aria-busy]')?.style.height;
+
+  it('is as long as it was at once, without asking the server', async () => {
+    await leave();
+    window.history.replaceState(null, '', '/dashboard/favorites');
+    render(view(songs(1, 50), 100));
+    expect(height()).toBe('6000px');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('starts over when the server has other songs, so a removed one stays away', async () => {
+    await leave();
+    render(view(songs(1, 50), 99));
+    expect(height()).toBe('3000px');
+  });
+
+  it('keeps its search, and does not bring it to a visit by link', async () => {
+    fetchMock.mockImplementation((url) =>
+      url.includes('cursor')
+        ? answer({ items: songs(51, 50), nextCursor: null })
+        : answer({ items: songs(1, 50), nextCursor: 'more', total: 100 }),
+    );
+    const first = render(view(songs(1, 50), 200));
+    search('song');
+    await waitFor(() => {
+      expect(screen.getByText('100 songs match', { selector: 'p:not([role])' })).toBeVisible();
+    });
+    scrollWindow(50 * 60);
+    await waitFor(() => {
+      expect(rowTitles()).toContain('Song 55');
+    });
+    first.unmount();
+    fetchMock.mockClear();
+    // Back: the address has the search, the server's render does not.
+    const back = render(view(songs(1, 50), 200));
+    expect(box()).toHaveValue('song');
+    expect(height()).toBe('6000px');
+    expect(fetchMock).not.toHaveBeenCalled();
+    back.unmount();
+    window.history.replaceState(null, '', '/dashboard');
+    render(view(songs(1, 50), 200));
+    expect(box()).toHaveValue('');
+    expect(height()).toBe('3000px');
   });
 });
