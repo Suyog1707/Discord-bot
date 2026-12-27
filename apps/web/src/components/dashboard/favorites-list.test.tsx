@@ -1,0 +1,539 @@
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { StrictMode } from 'react';
+import { hydrateRoot } from 'react-dom/client';
+import { renderToString } from 'react-dom/server';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { FavoritesList, type FavoriteRow } from './favorites-list';
+import {
+  answer,
+  fetchMock,
+  refuse,
+  rowTitles,
+  scrollWindow,
+  setUpList,
+  tearDownList,
+} from './song-list.test-utils';
+import type { ChangeOutcome, TakeOutOutcome } from './use-song-pages';
+
+import { Toaster } from '@/components/ui/toast';
+
+const song = (title: string): FavoriteRow => ({
+  id: `id-${title}`,
+  title,
+  author: 'Artist',
+  durationMs: 61_000,
+  uri: null,
+  artworkUrl: null,
+  source: 'youtube',
+  createdAt: '2026-01-02T03:04:05.000Z',
+});
+const songs = (from: number, count: number) =>
+  Array.from({ length: count }, (_, index) => song(`Song ${String(from + index)}`));
+
+const takeOut = vi.fn<(id: string) => Promise<TakeOutOutcome>>();
+const restore = vi.fn<(token: string) => Promise<ChangeOutcome>>();
+
+function setup(
+  items: readonly FavoriteRow[],
+  { nextCursor = null as string | null, total = items.length, q = '' } = {},
+) {
+  const view = (rows: readonly FavoriteRow[]) => (
+    <>
+      <FavoritesList
+        initial={{ items: rows, nextCursor, total }}
+        initialQuery={{ q, sort: 'newest' }}
+        takeOut={takeOut}
+        restore={restore}
+      />
+      <Toaster />
+    </>
+  );
+  const rendered = render(view(items));
+  return {
+    rerender: (rows: readonly FavoriteRow[]) => {
+      rendered.rerender(view(rows));
+    },
+  };
+}
+
+const box = () => screen.getByRole('searchbox', { name: 'Search favorites' });
+const search = (text: string) => {
+  fireEvent.change(box(), { target: { value: text } });
+  fireEvent.keyDown(box(), { key: 'Enter' });
+};
+const press = (name: string) => {
+  fireEvent.click(screen.getByRole('button', { name }));
+};
+
+beforeEach(() => {
+  setUpList('/dashboard/favorites');
+  takeOut.mockReset().mockResolvedValue({ status: 'done', undoToken: 'token' });
+  restore.mockReset().mockResolvedValue({ status: 'done' });
+});
+afterEach(tearDownList);
+
+describe('the song list', () => {
+  it('draws only the rows near the screen', () => {
+    setup(songs(1, 80));
+    expect(rowTitles().length).toBeGreaterThan(5);
+    expect(rowTitles().length).toBeLessThan(40);
+    const first = screen.getAllByRole('listitem')[0];
+    expect(first).toHaveAttribute('aria-setsize', '80');
+    expect(first).toHaveAttribute('aria-posinset', '1');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('fetches the next page near the end, without repeating a song', async () => {
+    fetchMock.mockImplementation(() =>
+      answer({ items: songs(50, 3), nextCursor: null, total: 52 }),
+    );
+    setup(songs(1, 50), { nextCursor: 'next', total: 52 });
+    scrollWindow(50 * 60);
+    await waitFor(() => {
+      expect(rowTitles()).toContain('Song 52');
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/user/favorites?cursor=next&limit=50');
+    expect(rowTitles().filter((title) => title === 'Song 50')).toHaveLength(1);
+  });
+
+  it('shows a failed page once, with Try again', async () => {
+    fetchMock.mockImplementation(() => refuse('No luck.'));
+    setup(songs(1, 5), { nextCursor: 'next', total: 6 });
+    expect(await screen.findByText('No luck.')).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    fetchMock.mockImplementation(() => answer({ items: songs(6, 1), nextCursor: null }));
+    press('Try again');
+    await waitFor(() => {
+      expect(rowTitles()).toContain('Song 6');
+    });
+  });
+
+  it('searches the whole list, keeps the old rows meanwhile and writes the URL', async () => {
+    const waiting: ((response: Response) => void)[] = [];
+    fetchMock.mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          waiting.push(resolve);
+        }),
+    );
+    setup(songs(1, 3));
+    search('two');
+    expect(window.location.search).toBe('?q=two');
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/user/favorites?q=two&limit=50');
+    expect(document.querySelector('ol[aria-busy="true"]')).not.toBeNull();
+    expect(rowTitles()).toContain('Song 1');
+
+    await act(async () => {
+      waiting[0]?.(await answer({ items: [song('Two')], nextCursor: null, total: 1 }));
+    });
+    expect(rowTitles()).toEqual(['Two']);
+    expect(screen.getByText('1 song matches', { selector: 'p:not([role])' })).toBeInTheDocument();
+    expect(screen.getAllByRole('status')[0]).toHaveTextContent('1 song matches');
+  });
+
+  it('ignores an answer that a newer search has overtaken', async () => {
+    const waiting: ((response: Response) => void)[] = [];
+    fetchMock.mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          waiting.push(resolve);
+        }),
+    );
+    setup(songs(1, 3));
+    search('old');
+    search('new');
+    await act(async () => {
+      waiting[1]?.(await answer({ items: [song('New')], nextCursor: null, total: 1 }));
+    });
+    await act(async () => {
+      waiting[0]?.(await answer({ items: [song('Old')], nextCursor: null, total: 1 }));
+    });
+    expect(rowTitles()).toEqual(['New']);
+  });
+
+  it('loads the query in the URL when it differs from what the server rendered', async () => {
+    window.history.replaceState(null, '', '/dashboard/favorites?sort=title');
+    fetchMock.mockImplementation(() => answer({ items: [song('A')], nextCursor: null, total: 1 }));
+    setup(songs(1, 3));
+    await waitFor(() => {
+      expect(rowTitles()).toEqual(['A']);
+    });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/user/favorites?sort=title&limit=50');
+
+    window.history.replaceState(null, '', '/dashboard/favorites');
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(fetchMock.mock.calls[1]?.[0]).toBe('/api/user/favorites?limit=50');
+  });
+
+  it('offers to clear a search that found nothing', async () => {
+    fetchMock.mockImplementation(() => answer({ items: [], nextCursor: null, total: 0 }));
+    setup(songs(1, 3));
+    search('zzz');
+    expect(await screen.findByRole('heading', { name: 'No songs match' })).toBeInTheDocument();
+    fetchMock.mockImplementation(() => answer({ items: songs(1, 3), nextCursor: null, total: 3 }));
+    press('Clear');
+    await waitFor(() => {
+      expect(rowTitles()).toHaveLength(3);
+    });
+    expect(window.location.search).toBe('');
+  });
+
+  it('hides the toolbar for a list with nothing in it', () => {
+    setup([]);
+    expect(screen.getByRole('heading', { name: 'Nothing saved yet' })).toBeInTheDocument();
+    expect(screen.queryByRole('searchbox')).toBeNull();
+  });
+});
+
+describe('removing a favorite', () => {
+  it('takes the row out at once, moves focus, and Undo puts it back in place', async () => {
+    const { rerender } = setup(songs(1, 3));
+    press('Remove Song 2');
+    expect(rowTitles()).toEqual(['Song 1', 'Song 3']);
+    expect(takeOut).toHaveBeenCalledWith('id-Song 2');
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Remove Song 3' })).toHaveFocus();
+    });
+
+    // The revalidated page sends the list as the server now has it.
+    rerender([song('Song 1'), song('Song 3')]);
+    expect(rowTitles()).toEqual(['Song 1', 'Song 3']);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Undo' }));
+    await waitFor(() => {
+      expect(rowTitles()).toEqual(['Song 1', 'Song 2', 'Song 3']);
+    });
+    expect(restore).toHaveBeenCalledWith('token');
+    expect(await screen.findAllByText('Back in favorites')).not.toHaveLength(0);
+  });
+
+  it('keeps the order when several removals are undone', async () => {
+    takeOut.mockImplementation((id) => Promise.resolve({ status: 'done', undoToken: id }));
+    setup(songs(1, 4));
+    press('Remove Song 2');
+    press('Remove Song 3');
+    await waitFor(() => {
+      expect(screen.getAllByRole('button', { name: 'Undo' })).toHaveLength(2);
+    });
+    fireEvent.click(screen.getAllByRole('button', { name: 'Undo' })[0]!);
+    await waitFor(() => {
+      expect(rowTitles()).toEqual(['Song 1', 'Song 2', 'Song 4']);
+    });
+    press('Undo');
+    await waitFor(() => {
+      expect(rowTitles()).toEqual(['Song 1', 'Song 2', 'Song 3', 'Song 4']);
+    });
+    expect(restore.mock.calls).toEqual([['id-Song 2'], ['id-Song 3']]);
+  });
+
+  it('offers no Undo without a token', async () => {
+    takeOut.mockResolvedValue({ status: 'done', undoToken: null });
+    setup(songs(1, 2));
+    press('Remove Song 1');
+    expect(await screen.findAllByText('Removed from favorites')).not.toHaveLength(0);
+    expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull();
+  });
+
+  it('brings the row back when the removal fails', async () => {
+    takeOut.mockRejectedValue(new Error('offline'));
+    setup(songs(1, 2));
+    press('Remove Song 1');
+    await waitFor(() => {
+      expect(rowTitles()).toEqual(['Song 1', 'Song 2']);
+    });
+    expect(screen.getByRole('button', { name: 'Dismiss' })).toBeInTheDocument();
+  });
+});
+
+/** A click as Enter on a focused button makes it. */
+const keyPress = (name: string) => {
+  const button = screen.getByRole('button', { name });
+  act(() => {
+    button.focus();
+  });
+  fireEvent.click(button);
+};
+
+/** `fetch` calls held until the test answers them. */
+function holdAnswers() {
+  const waiting: ((response: Response) => void)[] = [];
+  fetchMock.mockImplementation(
+    () =>
+      new Promise<Response>((resolve) => {
+        waiting.push(resolve);
+      }),
+  );
+  return async (data: unknown) => {
+    await act(async () => {
+      waiting.at(-1)?.(await answer(data));
+    });
+  };
+}
+
+const page = (items: readonly FavoriteRow[]) => ({
+  items,
+  nextCursor: null,
+  total: items.length,
+});
+
+describe('a removal that overlaps a search', () => {
+  it('does not add a song the search does not match when undone', async () => {
+    const answerSearch = holdAnswers();
+    setup([song('Alpha'), song('Two')]);
+    search('two');
+    press('Remove Alpha');
+    // Deleted while the search was on its way, so it is asked for again.
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+    await answerSearch({ items: [song('Two')], nextCursor: null, total: 1 });
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Undo' }));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    });
+    await answerSearch(page([song('Two')]));
+    expect(rowTitles()).toEqual(['Two']);
+    expect(screen.getByText('1 song matches', { selector: 'p:not([role])' })).toBeInTheDocument();
+  });
+
+  it('does not add it either when the removal fails', async () => {
+    let fail = (): void => undefined;
+    takeOut.mockImplementation(
+      () =>
+        new Promise((_, reject) => {
+          fail = () => {
+            reject(new Error('offline'));
+          };
+        }),
+    );
+    const answerSearch = holdAnswers();
+    setup([song('Alpha'), song('Two')]);
+    search('two');
+    press('Remove Alpha');
+    await answerSearch({ items: [song('Two')], nextCursor: null, total: 1 });
+    await act(async () => {
+      fail();
+      await Promise.resolve();
+    });
+    expect(rowTitles()).toEqual(['Two']);
+    await answerSearch(page([song('Two')]));
+    expect(rowTitles()).toEqual(['Two']);
+  });
+});
+
+describe('keyboard focus', () => {
+  it('goes to the search box after Clear', async () => {
+    fetchMock.mockImplementation(() => answer(page([])));
+    setup(songs(1, 3));
+    search('zzz');
+    await screen.findByRole('heading', { name: 'No songs match' });
+    fetchMock.mockImplementation(() => answer(page(songs(1, 3))));
+    keyPress('Clear');
+    await waitFor(() => {
+      expect(box()).toHaveFocus();
+    });
+  });
+
+  it('goes to the search box after Try again on a failed search', async () => {
+    fetchMock.mockImplementation(() => refuse('No.'));
+    setup(songs(1, 3));
+    search('a');
+    await screen.findByText('No.');
+    fetchMock.mockImplementation(() => answer(page(songs(1, 3))));
+    keyPress('Try again');
+    await waitFor(() => {
+      expect(box()).toHaveFocus();
+    });
+  });
+
+  it('goes to the first new row after Try again on a further page', async () => {
+    fetchMock.mockImplementation(() => refuse('No.'));
+    setup(songs(1, 3), { nextCursor: 'next', total: 5 });
+    await screen.findByText('No.');
+    fetchMock.mockImplementation(() => answer({ items: songs(4, 2), nextCursor: null }));
+    keyPress('Try again');
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Remove Song 4' })).toHaveFocus();
+    });
+  });
+
+  it('stays put after a pointer press', async () => {
+    fetchMock.mockImplementation(() => refuse('No.'));
+    setup(songs(1, 3));
+    search('a');
+    await screen.findByText('No.');
+    fetchMock.mockImplementation(() => answer(page(songs(1, 3))));
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }), { detail: 1 });
+    await waitFor(() => {
+      expect(screen.queryByText('No.')).toBeNull();
+    });
+    expect(box()).not.toHaveFocus();
+  });
+
+  it('goes to the neighbour of a removed row that was scrolled far away', async () => {
+    setup(songs(1, 80));
+    act(() => {
+      screen.getByRole('button', { name: 'Remove Song 3' }).focus();
+    });
+    scrollWindow(50 * 60);
+    expect(rowTitles()).toContain('Song 3');
+    press('Remove Song 3');
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Remove Song 4' })).toHaveFocus();
+    });
+  });
+});
+
+describe('changes from elsewhere', () => {
+  it('takes over a newer first page from the server', () => {
+    const { rerender } = setup(songs(1, 2));
+    rerender([song('New'), ...songs(1, 2)]);
+    expect(rowTitles()).toEqual(['New', 'Song 1', 'Song 2']);
+  });
+
+  it('keeps further pages when the server sends a first page again', async () => {
+    fetchMock.mockImplementation(() => answer({ items: songs(4, 2), nextCursor: null }));
+    const { rerender } = setup(songs(1, 3), { nextCursor: 'next', total: 5 });
+    await waitFor(() => {
+      expect(rowTitles()).toHaveLength(5);
+    });
+    rerender(songs(1, 3));
+    expect(rowTitles()).toHaveLength(5);
+  });
+
+  it('does not bring back a row whose removal is still running', () => {
+    takeOut.mockImplementation(() => new Promise(() => undefined));
+    const { rerender } = setup(songs(1, 2));
+    press('Remove Song 1');
+    rerender(songs(1, 2));
+    expect(rowTitles()).toEqual(['Song 2']);
+  });
+
+  it('asks again when a later render still lists a removed song', async () => {
+    fetchMock.mockImplementation(() => answer(page([song('Song 2')])));
+    const { rerender } = setup(songs(1, 2));
+    press('Remove Song 1');
+    await screen.findByRole('button', { name: 'Undo' });
+    rerender(songs(1, 2));
+    expect(rowTitles()).toEqual(['Song 2']);
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+    expect(rowTitles()).toEqual(['Song 2']);
+  });
+
+  it('drops a song whose removal ends after the page was left and opened again', async () => {
+    let finish = (): void => undefined;
+    takeOut.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = () => {
+            resolve({ status: 'done', undoToken: 'token' });
+          };
+        }),
+    );
+    const first = render(
+      <FavoritesList
+        initial={page(songs(1, 3))}
+        initialQuery={{ q: '', sort: 'newest' }}
+        takeOut={takeOut}
+        restore={restore}
+      />,
+    );
+    press('Remove Song 2');
+    first.unmount();
+    setup(songs(1, 3));
+    fetchMock.mockImplementation(() => answer(page([song('Song 1'), song('Song 3')])));
+    act(() => {
+      finish();
+    });
+    await waitFor(() => {
+      expect(rowTitles()).toEqual(['Song 1', 'Song 3']);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows an Undo pressed after the page was left and opened again', async () => {
+    const first = render(
+      <>
+        <FavoritesList
+          initial={page(songs(1, 3))}
+          initialQuery={{ q: '', sort: 'newest' }}
+          takeOut={takeOut}
+          restore={restore}
+        />
+      </>,
+    );
+    press('Remove Song 2');
+    await act(async () => {
+      await Promise.resolve();
+    });
+    first.unmount();
+    fetchMock.mockImplementation(() => answer(page(songs(1, 3))));
+    setup([song('Song 1'), song('Song 3')]);
+    fireEvent.click(await screen.findByRole('button', { name: 'Undo' }));
+    await waitFor(() => {
+      expect(rowTitles()).toEqual(['Song 1', 'Song 2', 'Song 3']);
+    });
+    expect(screen.getAllByText('Back in favorites')).not.toHaveLength(0);
+  });
+});
+
+describe('before and after hydration', () => {
+  const list = () => (
+    <FavoritesList
+      initial={page(songs(1, 50))}
+      initialQuery={{ q: '', sort: 'newest' }}
+      takeOut={takeOut}
+      restore={restore}
+    />
+  );
+
+  it('lets the server rows flow, then places them', async () => {
+    const container = document.createElement('div');
+    container.innerHTML = renderToString(list());
+    document.body.append(container);
+    expect(container.querySelectorAll('li[data-index]').length).toBeGreaterThan(10);
+    expect(container.innerHTML).not.toContain('translateY');
+    expect(container.innerHTML).not.toContain('absolute top-0');
+    expect(container.querySelector('ol')?.style.height).toBe('');
+
+    const onRecoverableError = vi.fn();
+    const root = await act(() => hydrateRoot(container, list(), { onRecoverableError }));
+    expect(onRecoverableError).not.toHaveBeenCalled();
+    expect(container.querySelector('ol')?.style.height).toBe(`${String(50 * 60)}px`);
+    expect(container.querySelector('li[data-index="1"]')).toHaveStyle({
+      transform: 'translateY(60px)',
+    });
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+  });
+});
+
+describe('StrictMode', () => {
+  it('does not leave a further page loading for ever', async () => {
+    fetchMock.mockImplementation(() => answer({ items: songs(4, 3), nextCursor: null }));
+    render(
+      <StrictMode>
+        <FavoritesList
+          initial={{ items: songs(1, 3), nextCursor: 'next', total: 6 }}
+          initialQuery={{ q: '', sort: 'newest' }}
+          takeOut={takeOut}
+          restore={restore}
+        />
+      </StrictMode>,
+    );
+    await waitFor(() => {
+      expect(rowTitles()).toHaveLength(6);
+    });
+    expect(screen.queryByText(/Loading more/u)).toBeNull();
+  });
+});

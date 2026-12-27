@@ -1,31 +1,55 @@
-import { Heart } from 'lucide-react';
 import type { Metadata } from 'next';
 import { revalidatePath } from 'next/cache';
+import { unstable_rethrow } from 'next/navigation';
 
+import { FavoritesList } from '@/components/dashboard/favorites-list';
+import { Command, PageHeader } from '@/components/dashboard/page-header';
+import { errorResult } from '@/lib/action-result';
 import { requireUserOrRedirect } from '@/lib/auth/session';
 import { data } from '@/lib/data';
-import { formatDuration } from '@/lib/utils';
-import { Command, EmptyState, PageHeader } from '@/components/dashboard/page-header';
-import { RemoveButton } from '@/components/dashboard/remove-button';
-import { TrackRow } from '@/components/dashboard/track-row';
-import { artworkFor } from '@/lib/artwork';
+import { loadPage } from '@/lib/load-page';
+import { parseSongQuery } from '@/lib/song-sort';
 
 export const metadata: Metadata = { title: 'Favorites' };
 export const dynamic = 'force-dynamic';
 
-export default async function FavoritesPage() {
-  await requireUserOrRedirect('/dashboard/favorites');
-  const favorites = await data('listFavorites');
+const PATH = '/dashboard/favorites';
 
-  async function remove(formData: FormData) {
-    'use server';
-    await requireUserOrRedirect('/dashboard/favorites');
-    const favoriteId = formData.get('favoriteId');
-    if (typeof favoriteId === 'string' && favoriteId !== '') {
-      await data('removeFavorite', favoriteId);
-    }
-    revalidatePath('/dashboard/favorites');
+/** Run a change for the signed-in user and report it to the list. */
+async function change<T extends object>(run: () => Promise<T>) {
+  try {
+    await requireUserOrRedirect(PATH);
+    const result = await run();
+    // The whole dashboard, so no cached page still shows a removed song.
+    revalidatePath('/dashboard', 'layout');
+    return { status: 'done' as const, ...result };
+  } catch (error) {
+    unstable_rethrow(error);
+    const result = errorResult(error);
+    return { status: 'error' as const, message: result.status === 'error' ? result.message : '' };
   }
+}
+
+async function takeOut(id: string) {
+  'use server';
+  return change(async () => ({ undoToken: (await data('takeOutFavorite', id)).undoToken }));
+}
+
+async function restore(undoToken: string) {
+  'use server';
+  return change(async () => {
+    await data('restoreFavorite', undoToken);
+    return {};
+  });
+}
+
+export default async function FavoritesPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ q?: string | string[]; sort?: string | string[] }>;
+}) {
+  const query = parseSongQuery(await searchParams);
+  const initial = await loadPage(PATH, () => data('pageFavorites', query));
 
   return (
     <div className="flex flex-col gap-7">
@@ -38,37 +62,7 @@ export default async function FavoritesPage() {
           </>
         }
       />
-
-      {favorites.length === 0 ? (
-        <EmptyState icon={Heart} title="Nothing saved yet">
-          While a track is playing, run <Command>/favorite add</Command> in Discord to keep it here.
-        </EmptyState>
-      ) : (
-        <section className="flex flex-col gap-3">
-          <p className="text-muted-foreground">
-            {String(favorites.length)} saved track{favorites.length === 1 ? '' : 's'}
-          </p>
-          <ol className="-mx-2">
-            {favorites.map((favorite, index) => (
-              <TrackRow
-                key={favorite.id}
-                lead={index + 1}
-                title={favorite.title}
-                author={favorite.author}
-                uri={favorite.uri}
-                cover={artworkFor(favorite)}
-                meta={formatDuration(favorite.durationMs)}
-                action={
-                  <form action={remove}>
-                    <input type="hidden" name="favoriteId" value={favorite.id} />
-                    <RemoveButton title={favorite.title} />
-                  </form>
-                }
-              />
-            ))}
-          </ol>
-        </section>
-      )}
+      <FavoritesList initial={initial} initialQuery={query} takeOut={takeOut} restore={restore} />
     </div>
   );
 }
