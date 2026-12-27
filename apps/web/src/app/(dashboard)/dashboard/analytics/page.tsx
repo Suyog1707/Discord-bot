@@ -1,47 +1,122 @@
-import { isAppError } from '@discord-music/shared';
 import { BarChart3 } from 'lucide-react';
 import type { Metadata } from 'next';
-import { AppLink } from '@/components/navigation/app-link';
 
-import { requireUserOrRedirect, withDiscordLink } from '@/lib/auth/session';
-import { data } from '@/lib/data';
-import { Cover } from '@/components/cover';
-import { EmptyState, PageHeader } from '@/components/dashboard/page-header';
-import { TrackRow } from '@/components/dashboard/track-row';
+import { PageHeader } from '@/components/dashboard/page-header';
+import { PlaysChart, ShowActiveTab } from '@/components/dashboard/plays-chart';
 import { Badge } from '@/components/ui/badge';
-import { Button } from '@/components/ui/button';
+import { EmptyState } from '@/components/ui/empty-state';
+import { TabLink, TabNav } from '@/components/ui/tabs';
+import { TrackRow } from '@/components/ui/track-row';
+import { data } from '@/lib/data';
+import { loadPage } from '@/lib/load-page';
+import type { GuildAnalytics } from '@/lib/services/analytics';
 
 export const metadata: Metadata = { title: 'Analytics' };
 export const dynamic = 'force-dynamic';
 
+const PERIODS = [7, 30, 90] as const;
+
+function listeningTime(ms: number): string {
+  const total = Math.floor(ms / 60_000);
+  const hours = Math.floor(total / 60);
+  const minutes = total % 60;
+  if (hours === 0) return `${String(minutes)} min`;
+  return minutes === 0 ? `${String(hours)} h` : `${String(hours)} h ${String(minutes)} min`;
+}
+
+function analyticsHref(guild: string | null, days: number): string {
+  const query = new URLSearchParams(guild === null ? {} : { guild });
+  query.set('days', String(days));
+  return `/dashboard/analytics?${query.toString()}`;
+}
+
+function Activity({ analytics }: { analytics: GuildAnalytics }) {
+  return (
+    <>
+      <dl className="flex flex-wrap gap-x-14 gap-y-5">
+        {[
+          ['total plays', String(analytics.totalPlays)],
+          ['listening time', listeningTime(analytics.listeningMs)],
+          ['skip rate', `${(analytics.skipRate * 100).toFixed(0)}%`],
+        ].map(([label, value]) => (
+          <div key={label} className="flex flex-col-reverse">
+            <dt className="text-muted-foreground">{label}</dt>
+            <dd className="text-4xl font-semibold tracking-tight">{value}</dd>
+          </div>
+        ))}
+      </dl>
+
+      <section className="flex min-w-0 flex-col gap-3">
+        <h2 className="text-lg font-semibold tracking-tight">Plays per day</h2>
+        <PlaysChart days={analytics.daily} />
+      </section>
+
+      <div className="grid grid-cols-1 gap-10 xl:grid-cols-2">
+        <section className="flex min-w-0 flex-col gap-3">
+          <h2 className="text-lg font-semibold tracking-tight">Top tracks</h2>
+          {analytics.topTracks.length === 0 ? (
+            <p className="text-muted-foreground">No plays in this period</p>
+          ) : (
+            <ol className="-mx-2">
+              {analytics.topTracks.map((track, index) => (
+                <TrackRow
+                  // Grouped by these three, so the identifier alone can repeat.
+                  key={JSON.stringify([track.identifier, track.title, track.author])}
+                  lead={index + 1}
+                  title={track.title}
+                  author={track.author}
+                  cover={track.artworkUrl}
+                  meta={<span>{`${String(track.plays)} play${track.plays === 1 ? '' : 's'}`}</span>}
+                />
+              ))}
+            </ol>
+          )}
+        </section>
+
+        <section className="flex min-w-0 flex-col gap-3">
+          <h2 className="text-lg font-semibold tracking-tight">Recent plays</h2>
+          {analytics.recentPlays.length === 0 ? (
+            <p className="text-muted-foreground">No plays in this period</p>
+          ) : (
+            <ul className="-mx-2">
+              {analytics.recentPlays.map((play) => (
+                <TrackRow
+                  key={play.id}
+                  title={play.title}
+                  author={play.author}
+                  uri={play.uri}
+                  cover={play.artworkUrl}
+                  meta={play.skipped ? <Badge variant="outline">Skipped</Badge> : undefined}
+                  date={play.playedAt}
+                />
+              ))}
+            </ul>
+          )}
+        </section>
+      </div>
+    </>
+  );
+}
+
 export default async function AnalyticsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ guild?: string }>;
+  searchParams: Promise<{ guild?: string | string[]; days?: string | string[] }>;
 }) {
-  await requireUserOrRedirect('/dashboard/analytics');
-  const { guild: selectedGuildId } = await searchParams;
+  const params = await searchParams;
+  const guild = typeof params.guild === 'string' && params.guild !== '' ? params.guild : null;
+  const asked = PERIODS.find((period) => String(period) === params.days) ?? 30;
 
-  const servers = (await withDiscordLink('/dashboard/analytics', () => data('listServers'))).filter(
-    (server) => server.botPresent,
+  const { servers, selectedId, days, analytics } = await loadPage('/dashboard/analytics', () =>
+    data('getAnalyticsPage', { ...(guild === null ? {} : { guild }), days: asked }),
   );
-  const selected = servers.find((server) => server.discordId === selectedGuildId) ?? servers[0];
-
-  let analytics = null;
-  if (selected !== undefined) {
-    try {
-      analytics = await data('getGuildAnalytics', selected.discordId);
-    } catch (error) {
-      // Guild became unmanageable between listing and querying: show empty state.
-      if (!isAppError(error)) throw error;
-    }
-  }
-
-  const mostPlays = analytics?.topTracks[0]?.plays ?? 1;
 
   return (
     <div className="flex flex-col gap-8">
-      <PageHeader title="Analytics" description="Listening activity over the last 30 days." />
+      <PageHeader
+        title="Analytics"
+        description={`Listening activity over the last ${String(days)} days.`}
+      />
 
       {servers.length === 0 ? (
         <EmptyState icon={BarChart3} title="No activity to show">
@@ -49,106 +124,41 @@ export default async function AnalyticsPage({
         </EmptyState>
       ) : (
         <>
-          <nav aria-label="Server" className="flex flex-wrap gap-2">
-            {servers.map((server) => {
-              const active = server.discordId === selected?.discordId;
-              return (
-                <Button
-                  key={server.discordId}
-                  size="sm"
-                  variant={active ? 'default' : 'secondary'}
-                  className="max-w-full"
-                  asChild
-                >
-                  <AppLink
-                    href={`/dashboard/analytics?guild=${server.discordId}`}
-                    aria-current={active ? 'page' : undefined}
+          <div className="flex min-w-0 flex-col gap-3">
+            <ShowActiveTab tab={selectedId}>
+              {/* Wraps with a mouse, which cannot drag a row whose scrollbar is hidden. */}
+              <TabNav label="Server" className="sm:flex-wrap">
+                {servers.map((server) => (
+                  <TabLink
+                    key={server.discordId}
+                    href={analyticsHref(server.discordId, days)}
+                    active={server.discordId === selectedId}
+                    className="max-w-56"
                   >
                     <span className="truncate">{server.name}</span>
-                  </AppLink>
-                </Button>
-              );
-            })}
-          </nav>
-
-          {analytics !== null && (
-            <>
-              <dl className="flex flex-wrap gap-x-14 gap-y-5">
-                {[
-                  ['total plays', String(analytics.totalPlays)],
-                  ['top tracks charted', String(analytics.uniqueTracks)],
-                  ['skip rate', `${(analytics.skipRate * 100).toFixed(0)}%`],
-                ].map(([label, value]) => (
-                  <div key={label} className="flex flex-col-reverse">
-                    <dt className="text-muted-foreground">{label}</dt>
-                    <dd className="text-4xl font-semibold tabular-nums tracking-tight">{value}</dd>
-                  </div>
+                  </TabLink>
                 ))}
-              </dl>
+              </TabNav>
+            </ShowActiveTab>
+            <TabNav label="Period">
+              {PERIODS.map((period) => (
+                <TabLink
+                  key={period}
+                  href={analyticsHref(selectedId, period)}
+                  active={period === days}
+                >
+                  {`${String(period)} days`}
+                </TabLink>
+              ))}
+            </TabNav>
+          </div>
 
-              <div className="grid grid-cols-1 gap-10 lg:grid-cols-2">
-                <section className="flex min-w-0 flex-col gap-4">
-                  <h2 className="text-lg font-semibold tracking-tight">Top tracks</h2>
-                  {analytics.topTracks.length === 0 ? (
-                    <p className="text-muted-foreground">No plays recorded yet.</p>
-                  ) : (
-                    <ol className="flex flex-col gap-3">
-                      {analytics.topTracks.map((track) => (
-                        <li key={track.identifier} className="flex items-center gap-3">
-                          <Cover url={track.artworkUrl} />
-                          <span className="min-w-0 flex-1">
-                            <span className="block truncate font-medium">{track.title}</span>
-                            <span className="text-muted-foreground block truncate text-sm">
-                              {track.author}
-                            </span>
-                            <span
-                              aria-hidden
-                              className="bg-song mt-1.5 block h-1 rounded-full"
-                              style={{ width: `${String((track.plays / mostPlays) * 100)}%` }}
-                            />
-                          </span>
-                          <span className="text-muted-foreground w-20 shrink-0 text-right text-sm tabular-nums">
-                            {String(track.plays)} play{track.plays === 1 ? '' : 's'}
-                          </span>
-                        </li>
-                      ))}
-                    </ol>
-                  )}
-                </section>
-
-                <section className="flex min-w-0 flex-col gap-4">
-                  <h2 className="text-lg font-semibold tracking-tight">Recent plays</h2>
-                  {analytics.recentPlays.length === 0 ? (
-                    <p className="text-muted-foreground">Nothing played recently.</p>
-                  ) : (
-                    <ul className="-mx-2">
-                      {analytics.recentPlays.map((play) => (
-                        <TrackRow
-                          key={play.id}
-                          title={play.title}
-                          author={play.author}
-                          uri={play.uri}
-                          cover={play.artworkUrl}
-                          meta={
-                            <>
-                              {play.skipped && <Badge variant="outline">Skipped</Badge>}
-                              <span>
-                                {play.playedAt.toLocaleString(undefined, {
-                                  day: 'numeric',
-                                  month: 'short',
-                                  hour: '2-digit',
-                                  minute: '2-digit',
-                                })}
-                              </span>
-                            </>
-                          }
-                        />
-                      ))}
-                    </ul>
-                  )}
-                </section>
-              </div>
-            </>
+          {analytics === null ? (
+            <EmptyState icon={BarChart3} title="Activity unavailable">
+              This server&apos;s activity can&apos;t be shown.
+            </EmptyState>
+          ) : (
+            <Activity analytics={analytics} />
           )}
         </>
       )}
