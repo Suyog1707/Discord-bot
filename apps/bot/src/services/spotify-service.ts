@@ -13,16 +13,24 @@
  */
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 
-import type { PrismaClient, SpotifyAccount } from '@discord-music/database';
 import {
-  ConflictError,
-  LIMITS,
+  syncedPlaylistIfCurrent,
+  syncPlaylistFromSpotify,
+  type PlaylistSyncResult,
+  type PrismaClient,
+  type SpotifyAccount,
+} from '@discord-music/database';
+import {
+  fetchSpotify,
+  LIKED_SONGS_ID,
   NotFoundError,
+  readSpotifySongs,
   UpstreamError,
   spotifyTrack,
   spotifyPlaylistCount,
   spotifyApiUrl,
   spotifyRequestError,
+  type SkipReason,
 } from '@discord-music/shared';
 
 import { getEnv } from '../config/env.js';
@@ -35,9 +43,17 @@ const logger = getLogger('spotify-account');
 const ACCOUNTS_BASE = 'https://accounts.spotify.com';
 const TIMEOUT_MS = 10_000;
 const EXPIRY_SKEW_MS = 60_000;
+/** How long one read may wait out a rate limit; playback cannot sit longer. */
+const READ_DEADLINE_MS = 5_000;
+/** The whole Spotify part of an import or sync. */
+const IMPORT_DEADLINE_MS = 60_000;
 
-/** Sentinel id for the user's Liked Songs (mirrors the web importer). */
-export const LIKED_SONGS_ID = 'liked-songs';
+const LEFT_OUT_REASON: Record<SkipReason, string> = {
+  playlist_full: LEFT_OUT.playlistFull,
+  local_file: LEFT_OUT.localFile,
+  not_music: LEFT_OUT.notMusic,
+  unavailable: LEFT_OUT.removed,
+};
 
 /* -------------------------------------------------------- token encryption */
 // Mirror of apps/web/src/lib/crypto.ts — same derivation, same v1 format.
@@ -118,6 +134,36 @@ export interface UserPlaylist {
 export interface UserTrack extends SpotifyTrackMeta {
   readonly spotifyId: string | null;
   readonly uri: string | null;
+}
+
+export interface SpotifyImportResult {
+  readonly name: string;
+  readonly trackCount: number;
+  /** False when the saved copy was already up to date. */
+  readonly changed: boolean;
+  readonly status: PlaylistSyncResult['status'];
+  readonly added: number;
+  readonly removed: number;
+  readonly leftOut: readonly LeftOutSong[];
+  /** Entries of the Spotify playlist that were not read. */
+  readonly notRead: number;
+}
+
+function toImportResult(result: PlaylistSyncResult): SpotifyImportResult {
+  return {
+    name: result.name,
+    trackCount: result.total,
+    changed: result.status !== 'up_to_date',
+    status: result.status,
+    added: result.added,
+    removed: result.removed,
+    leftOut: result.skipped.map(({ title, artist, reason }) => ({
+      title,
+      artist,
+      reason: LEFT_OUT_REASON[reason],
+    })),
+    notRead: result.notRead,
+  };
 }
 
 function toUserTrack(track: RawTrack): UserTrack {
@@ -280,14 +326,26 @@ export class SpotifyService {
     return data.access_token;
   }
 
-  async #apiGet<T>(discordId: string, path: string): Promise<T> {
+  /**
+   * @param deadline - Epoch ms shared by the reads of one import; a read on its
+   *   own gets a short one.
+   */
+  async #apiGet<T>(discordId: string, path: string, deadline?: number): Promise<T> {
     const token = await this.#validAccessToken(discordId);
+    if (deadline !== undefined && Date.now() >= deadline) {
+      throw new UpstreamError('Spotify took too long to answer. Try again shortly.');
+    }
+    const url = spotifyApiUrl(path.startsWith('/') ? `/v1${path}` : path);
     let response: Response;
     try {
-      response = await fetch(spotifyApiUrl(path.startsWith('/') ? `/v1${path}` : path), {
-        headers: { Authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(TIMEOUT_MS),
-      });
+      response = await fetchSpotify(
+        () =>
+          fetch(url, {
+            headers: { Authorization: `Bearer ${token}` },
+            signal: AbortSignal.timeout(TIMEOUT_MS),
+          }),
+        deadline ?? Date.now() + READ_DEADLINE_MS,
+      );
     } catch (error) {
       throw new UpstreamError('Spotify did not respond in time. Try again shortly.', {
         cause: error,
@@ -412,19 +470,14 @@ export class SpotifyService {
   }
 
   /**
-   * Import (or re-sync) one Spotify playlist as a local playlist, mirroring
-   * the dashboard importer: snapshot-aware, filed under "Spotify", clash
-   * names suffixed. Returns `changed: false` when the snapshot is current.
+   * Import (or re-sync) one Spotify playlist as a local playlist, with the same
+   * rules as the dashboard. Returns `changed: false` when nothing differed.
+   *
+   * @param item - From a listing that may be minutes old, so a playlist's name
+   *   and snapshot are asked for again.
    */
-  async importItem(
-    discordId: string,
-    item: UserPlaylist,
-  ): Promise<{
-    name: string;
-    trackCount: number;
-    changed: boolean;
-    leftOut: readonly LeftOutSong[];
-  }> {
+  async importItem(discordId: string, item: UserPlaylist): Promise<SpotifyImportResult> {
+    const deadline = Date.now() + IMPORT_DEADLINE_MS;
     const user = await this.#prisma.user.findUnique({
       where: { discordId },
       select: { id: true },
@@ -433,95 +486,46 @@ export class SpotifyService {
       throw new NotFoundError('Link your Spotify account on the dashboard first.');
     }
 
-    const existing = await this.#prisma.playlist.findFirst({
-      where: { ownerId: user.id, spotifyId: item.spotifyId },
-      select: { id: true, spotifySnapshotId: true, trackCount: true, name: true },
+    const get = <T>(path: string): Promise<T> => this.#apiGet<T>(discordId, path, deadline);
+    const { spotifyId } = item;
+    // Liked Songs has no snapshot, so it is always read.
+    let { name } = item;
+    let snapshotId: string | null = null;
+    if (spotifyId !== LIKED_SONGS_ID) {
+      const current = await get<{ name?: string; snapshot_id?: string }>(
+        `/playlists/${encodeURIComponent(spotifyId)}?fields=name,snapshot_id`,
+      );
+      name = current.name ?? item.name;
+      snapshotId = current.snapshot_id ?? null;
+    }
+
+    const unchanged = await syncedPlaylistIfCurrent(this.#prisma, {
+      ownerId: user.id,
+      spotifyId,
+      snapshotId,
     });
-    if (
-      existing !== null &&
-      item.snapshotId !== null &&
-      item.snapshotId === existing.spotifySnapshotId
-    ) {
-      return { name: existing.name, trackCount: existing.trackCount, changed: false, leftOut: [] };
-    }
+    if (unchanged !== null) return toImportResult(unchanged);
 
-    if (existing === null) {
-      const count = await this.#prisma.playlist.count({ where: { ownerId: user.id } });
-      if (count >= LIMITS.PLAYLIST_MAX_PER_USER) {
-        throw new ConflictError(
-          `You have reached the limit of ${String(LIMITS.PLAYLIST_MAX_PER_USER)} playlists.`,
-        );
-      }
-    }
+    const list = await readSpotifySongs(get, spotifyId);
+    const result = await syncPlaylistFromSpotify(this.#prisma, {
+      ownerId: user.id,
+      spotifyId,
+      name,
+      snapshotId,
+      list,
+    });
 
-    const leftOut: LeftOutSong[] = [];
-    const available = await this.playlistTracks(
-      discordId,
-      item.spotifyId,
-      // Read past what fits, so the songs that do not fit can be named.
-      LIMITS.QUEUE_MAX_TRACKS,
-      (_tracks, unusable) => {
-        leftOut.push(...unusable);
-        return Promise.resolve();
+    logger.info(
+      {
+        discordId,
+        spotifyId,
+        status: result.status,
+        added: result.added,
+        removed: result.removed,
+        tracks: result.total,
       },
+      'Spotify import',
     );
-    const tracks = available.slice(0, LIMITS.PLAYLIST_MAX_TRACKS);
-    leftOut.push(
-      ...available
-        .slice(LIMITS.PLAYLIST_MAX_TRACKS)
-        .map(({ title, artist }) => ({ title, artist, reason: LEFT_OUT.playlistFull })),
-    );
-    const rows = tracks.map((track, position) => ({
-      position,
-      encoded: '', // re-resolved by URI/search at play time — never streamed from Spotify
-      identifier: `spotify:track:${track.spotifyId ?? String(position)}`,
-      title: track.title,
-      author: track.artist,
-      durationMs: track.durationMs,
-      uri: track.uri,
-      artworkUrl: track.artworkUrl,
-      source: 'SPOTIFY' as const,
-    }));
-
-    const name = await this.#prisma.$transaction(async (tx) => {
-      if (existing !== null) {
-        await tx.playlistTrack.deleteMany({ where: { playlistId: existing.id } });
-        await tx.playlist.update({
-          where: { id: existing.id },
-          data: {
-            spotifySnapshotId: item.snapshotId,
-            syncedAt: new Date(),
-            trackCount: rows.length,
-            tracks: { create: rows },
-          },
-        });
-        return existing.name;
-      }
-
-      const clash = await tx.playlist.findUnique({
-        where: { ownerId_name: { ownerId: user.id, name: item.name } },
-        select: { id: true },
-      });
-      const finalName =
-        clash === null
-          ? item.name
-          : `${item.name} (Spotify)`.slice(0, LIMITS.PLAYLIST_NAME_MAX_LENGTH);
-      await tx.playlist.create({
-        data: {
-          ownerId: user.id,
-          name: finalName,
-          folder: 'Spotify',
-          spotifyId: item.spotifyId,
-          spotifySnapshotId: item.snapshotId,
-          syncedAt: new Date(),
-          trackCount: rows.length,
-          tracks: { create: rows },
-        },
-      });
-      return finalName;
-    });
-
-    logger.info({ discordId, spotifyId: item.spotifyId, tracks: rows.length }, 'Spotify import');
-    return { name, trackCount: rows.length, changed: true, leftOut };
+    return toImportResult(result);
   }
 }

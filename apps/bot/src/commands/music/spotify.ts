@@ -9,6 +9,7 @@
  */
 import {
   baseCustomId,
+  LIKED_SONGS_ID,
   NotFoundError,
   userErrorMessage,
   UpstreamError,
@@ -28,7 +29,7 @@ import {
 import { getEnv } from '../../config/env.js';
 import type { BotClient } from '../../core/bot-client.js';
 import { defineCommand, SlashCommandBuilder } from '../../core/command.js';
-import type { UserPlaylist } from '../../services/spotify-service.js';
+import type { SpotifyImportResult, UserPlaylist } from '../../services/spotify-service.js';
 import { CollectionQueuer } from '../../music/collection-queuer.js';
 import type { GuildPlayer } from '../../music/guild-player.js';
 import { withLeftOut, type LeftOutSong } from '../../music/left-out.js';
@@ -62,7 +63,7 @@ function pageView(items: readonly UserPlaylist[], page: number, botId: string) {
           const number = page * PAGE_SIZE + index + 1;
           const owner = item.owner === null ? '' : ` · by ${item.owner}`;
           const count =
-            item.spotifyId === 'liked-songs' ? '' : ` · ${String(item.trackCount)} tracks`;
+            item.spotifyId === LIKED_SONGS_ID ? '' : ` · ${String(item.trackCount)} tracks`;
           return `**${String(number)}.** ${item.name}${count}${owner}`;
         })
         .join('\n'),
@@ -149,6 +150,19 @@ function detailView(item: UserPlaylist, botId: string) {
   return { embeds: [embed], components: [actions] };
 }
 
+function importReply(result: SpotifyImportResult): string {
+  const count = String(result.trackCount);
+  const hint = 'Play it with `/playlist play`.';
+  const message = !result.changed
+    ? `**${result.name}** is already up to date.`
+    : result.status === 'imported'
+      ? `📥 Imported **${result.name}** — ${count} track(s). ${hint}`
+      : `📥 Synced **${result.name}** — ${String(result.added)} added, ${String(result.removed)} removed, ${count} track(s) now. ${hint}`;
+  return result.notRead > 0
+    ? `${message} ${String(result.notRead)} more song(s) were not read.`
+    : message;
+}
+
 async function browsePlaylists(
   interaction: ChatInputCommandInteraction,
   client: BotClient,
@@ -230,12 +244,7 @@ async function browsePlaylists(
             if (!component.deferred && !component.replied) await component.deferUpdate();
             const result = await spotify.importItem(interaction.user.id, selected);
             await component.followUp({
-              ...withLeftOut(
-                result.changed
-                  ? `📥 ${baseCustomId(component.customId) === 'spl:sync' ? 'Synced' : 'Imported'} **${result.name}** — ${String(result.trackCount)} track(s). Play it with \`/playlist play\`.`
-                  : `**${result.name}** is already up to date.`,
-                result.leftOut,
-              ),
+              ...withLeftOut(importReply(result), result.leftOut),
               flags: MessageFlags.Ephemeral,
             });
             return;

@@ -52,7 +52,16 @@ async function browser() {
             })),
           ),
         importItem: vi.fn(() =>
-          Promise.resolve({ changed: true, name: 'Playlist 0', trackCount: 2, leftOut: [] }),
+          Promise.resolve({
+            changed: true,
+            status: 'updated',
+            name: 'Playlist 0',
+            trackCount: 2,
+            added: 1,
+            removed: 0,
+            notRead: 0,
+            leftOut: [] as unknown[],
+          }),
         ),
         playlistTracks: vi.fn(
           async (
@@ -133,6 +142,44 @@ describe('Spotify playlist components', () => {
     expect(component.followUp).toHaveBeenCalledWith(
       expect.objectContaining({ content: expect.stringContaining('Synced') }),
     );
+  });
+  const synced = {
+    changed: true,
+    status: 'updated',
+    name: 'Mix',
+    trackCount: 12,
+    added: 3,
+    removed: 1,
+    notRead: 0,
+    leftOut: [] as unknown[],
+  };
+  it.each([
+    [
+      'a first import',
+      { status: 'imported', added: 12, removed: 0 },
+      '📥 Imported **Mix** — 12 track(s). Play it with `/playlist play`.',
+    ],
+    [
+      'an update',
+      {},
+      '📥 Synced **Mix** — 3 added, 1 removed, 12 track(s) now. Play it with `/playlist play`.',
+    ],
+    [
+      'an unchanged playlist',
+      { changed: false, status: 'up_to_date', added: 0, removed: 0 },
+      '**Mix** is already up to date.',
+    ],
+    [
+      'songs that were not read',
+      { changed: false, status: 'up_to_date', added: 0, removed: 0, notRead: 40 },
+      '**Mix** is already up to date. 40 more song(s) were not read.',
+    ],
+  ])('says what changed for %s', async (_case, change, content) => {
+    const { click, client } = await browser();
+    client.services.spotify.importItem.mockResolvedValueOnce({ ...synced, ...change });
+    await click('spl:select');
+    const component = await click('spl:import');
+    expect(component.followUp).toHaveBeenCalledWith(expect.objectContaining({ content }));
   });
   it('plays an owner-tagged playlist and jumps to its newly queued tracks', async () => {
     const { click, player } = await browser();

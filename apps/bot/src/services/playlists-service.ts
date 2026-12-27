@@ -8,6 +8,8 @@
  * by everyone in that server.
  */
 import {
+  closePlaylistGap,
+  editPlaylistTracks,
   MusicSource as DbMusicSource,
   PlaylistVisibility,
   type Playlist,
@@ -204,17 +206,23 @@ export class PlaylistsService {
   }
 
   async addTrack(ref: PlaylistRef, name: string, track: QueuedTrack): Promise<Playlist> {
-    const playlist = await this.#owned(ref, name);
-    if (playlist.trackCount >= LIMITS.PLAYLIST_MAX_TRACKS) {
-      throw new ConflictError(
-        `**${playlist.name}** is full (${String(LIMITS.PLAYLIST_MAX_TRACKS)} tracks).`,
-      );
-    }
-    const [, updated] = await this.#prisma.$transaction([
-      this.#prisma.playlistTrack.create({
+    const { id, ownerId } = await this.#owned(ref, name);
+    // Checked and placed under the row lock, so a sync cannot move the end.
+    return editPlaylistTracks(this.#prisma, { playlistId: id, ownerId }, async (tx, playlist) => {
+      if (playlist.trackCount >= LIMITS.PLAYLIST_MAX_TRACKS) {
+        throw new ConflictError(
+          `**${playlist.name}** is full (${String(LIMITS.PLAYLIST_MAX_TRACKS)} tracks).`,
+        );
+      }
+      const last = await tx.playlistTrack.findFirst({
+        where: { playlistId: id },
+        orderBy: { position: 'desc' },
+        select: { position: true },
+      });
+      await tx.playlistTrack.create({
         data: {
-          playlistId: playlist.id,
-          position: playlist.trackCount,
+          playlistId: id,
+          position: last === null ? 0 : last.position + 1,
           encoded: track.encoded,
           identifier: track.identifier,
           title: track.title,
@@ -224,13 +232,12 @@ export class PlaylistsService {
           artworkUrl: track.artworkUrl,
           source: TO_DB_SOURCE[track.source],
         },
-      }),
-      this.#prisma.playlist.update({
-        where: { id: playlist.id },
+      });
+      return tx.playlist.update({
+        where: { id },
         data: { trackCount: { increment: 1 } },
-      }),
-    ]);
-    return updated;
+      });
+    });
   }
 
   /** Remove the track at a 1-based position, closing the gap. */
@@ -239,35 +246,21 @@ export class PlaylistsService {
     name: string,
     position: number,
   ): Promise<{ playlist: Playlist; removed: PlaylistTrack }> {
-    const playlist = await this.#owned(ref, name);
-    const removed = await this.#prisma.playlistTrack.findUnique({
-      where: { playlistId_position: { playlistId: playlist.id, position: position - 1 } },
+    const { id, ownerId } = await this.#owned(ref, name);
+    return editPlaylistTracks(this.#prisma, { playlistId: id, ownerId }, async (tx, playlist) => {
+      const removed = await tx.playlistTrack.findUnique({
+        where: { playlistId_position: { playlistId: id, position: position - 1 } },
+      });
+      if (removed === null) {
+        throw new NotFoundError(
+          `**${playlist.name}** has no track ${String(position)} (${String(playlist.trackCount)} total).`,
+        );
+      }
+      await tx.playlistTrack.delete({ where: { id: removed.id } });
+      await closePlaylistGap(tx, id, removed.position);
+      await tx.playlist.update({ where: { id }, data: { trackCount: { decrement: 1 } } });
+      return { playlist, removed };
     });
-    if (removed === null) {
-      throw new NotFoundError(
-        `**${playlist.name}** has no track ${String(position)} (${String(playlist.trackCount)} total).`,
-      );
-    }
-
-    // Two-phase gap close: shift the tail far above the live range first so
-    // no intermediate state collides with the (playlistId, position) unique.
-    const SHIFT_OFFSET = 1_000_000;
-    await this.#prisma.$transaction([
-      this.#prisma.playlistTrack.delete({ where: { id: removed.id } }),
-      this.#prisma.playlistTrack.updateMany({
-        where: { playlistId: playlist.id, position: { gt: removed.position } },
-        data: { position: { increment: SHIFT_OFFSET } },
-      }),
-      this.#prisma.playlistTrack.updateMany({
-        where: { playlistId: playlist.id, position: { gt: SHIFT_OFFSET } },
-        data: { position: { decrement: SHIFT_OFFSET + 1 } },
-      }),
-      this.#prisma.playlist.update({
-        where: { id: playlist.id },
-        data: { trackCount: { decrement: 1 } },
-      }),
-    ]);
-    return { playlist, removed };
   }
 
   /** Toggle sharing with the current guild. Returns the new shared state. */

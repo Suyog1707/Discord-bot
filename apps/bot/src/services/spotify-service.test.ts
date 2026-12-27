@@ -18,6 +18,13 @@ vi.mock('../config/env.js', () => ({
   }),
 }));
 
+const database = vi.hoisted(() => ({
+  syncedPlaylistIfCurrent: vi.fn(),
+  syncPlaylistFromSpotify: vi.fn(),
+}));
+vi.mock('@discord-music/database', () => database);
+vi.mock('../lib/logger.js', () => ({ getLogger: () => ({ info: vi.fn() }) }));
+
 const { SpotifyService } = await import('./spotify-service.js');
 
 /** Mirror of the service's own v1 format, so a row looks like the dashboard wrote it. */
@@ -300,5 +307,177 @@ describe('Spotify link cache invalidation', () => {
     await service.accessTokenForPlayback('123');
     findFirst.mockResolvedValueOnce({ ...account, accessToken: encrypt('new-access') });
     expect(await service.accessTokenForPlayback('123')).toBe('new-access');
+  });
+});
+
+/** A response Spotify answers a rate-limited request with. */
+const limited = (retryAfter: string): Response =>
+  new Response(null, { status: 429, headers: { 'retry-after': retryAfter } });
+const json = (body: unknown): Response => new Response(JSON.stringify(body), { status: 200 });
+
+function mockResponses(...responses: Response[]) {
+  const fetchMock = vi.fn((_url: string, _init?: RequestInit) =>
+    Promise.resolve(responses.shift() ?? json({})),
+  );
+  vi.stubGlobal('fetch', fetchMock);
+  return fetchMock;
+}
+
+describe('rate limits', () => {
+  beforeEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('waits out a 429 and sends again with a new timeout signal', async () => {
+    const fetchMock = mockResponses(
+      limited('0'),
+      json({ items: [{ track: rawTrack }], next: null }),
+    );
+
+    expect(await makeService().playlistTracks('123', 'p', 50)).toHaveLength(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const [first, second] = fetchMock.mock.calls.map((call) => call[1]?.signal);
+    expect(second).not.toBe(first);
+  });
+
+  it('reports a Retry-After too long to wait out', async () => {
+    const fetchMock = mockResponses(limited('3600'));
+
+    await expect(makeService().playlistTracks('123', 'p', 50)).rejects.toThrow(/rate limit/iu);
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+});
+
+describe('importItem', () => {
+  const item = {
+    spotifyId: 'p1',
+    name: 'Old name',
+    trackCount: 1,
+    owner: null,
+    artworkUrl: null,
+    isPublic: true,
+    snapshotId: 'snap-old',
+  };
+  const synced = {
+    playlistId: 'local',
+    name: 'Road trip',
+    status: 'updated',
+    added: 2,
+    removed: 1,
+    total: 9,
+    skipped: [],
+    notRead: 4,
+  };
+  const current = { name: 'New name', snapshot_id: 'snap-new' };
+  const prisma = {
+    user: { findUnique: vi.fn(() => Promise.resolve({ id: 'user-1' })) },
+    spotifyAccount: { findFirst: vi.fn(() => Promise.resolve(account)) },
+  };
+  const run = (changes: Partial<typeof item> = {}) =>
+    new SpotifyService(prisma as never).importItem('123', { ...item, ...changes });
+
+  beforeEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    database.syncedPlaylistIfCurrent.mockReset().mockResolvedValue(null);
+    database.syncPlaylistFromSpotify.mockReset().mockResolvedValue(synced);
+  });
+
+  it('reads nothing more when the fresh snapshot is the saved one', async () => {
+    const fetchMock = mockResponses(json(current));
+    database.syncedPlaylistIfCurrent.mockResolvedValue({
+      ...synced,
+      status: 'up_to_date',
+      added: 0,
+      removed: 0,
+      notRead: 0,
+    });
+
+    expect(await run()).toEqual({
+      name: 'Road trip',
+      trackCount: 9,
+      changed: false,
+      status: 'up_to_date',
+      added: 0,
+      removed: 0,
+      leftOut: [],
+      notRead: 0,
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(database.syncPlaylistFromSpotify).not.toHaveBeenCalled();
+  });
+
+  /** The listed item can be minutes old. */
+  it('compares the snapshot Spotify has now, not the listed one', async () => {
+    const fetchMock = mockResponses(json(current), json({ items: [{ item: rawTrack }] }));
+
+    const result = await run();
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      'https://api.spotify.com/v1/playlists/p1?fields=name,snapshot_id',
+    );
+    expect(database.syncedPlaylistIfCurrent).toHaveBeenCalledWith(prisma, {
+      ownerId: 'user-1',
+      spotifyId: 'p1',
+      snapshotId: 'snap-new',
+    });
+    expect(database.syncPlaylistFromSpotify).toHaveBeenCalledWith(
+      prisma,
+      expect.objectContaining({ name: 'New name', snapshotId: 'snap-new' }),
+    );
+    expect(result).toMatchObject({
+      name: 'Road trip',
+      trackCount: 9,
+      changed: true,
+      status: 'updated',
+      added: 2,
+      removed: 1,
+      notRead: 4,
+    });
+  });
+
+  it('always reads Liked Songs, under the name it was listed with', async () => {
+    const fetchMock = mockResponses(json({ items: [{ track: rawTrack }] }));
+
+    await run({ spotifyId: 'liked-songs', name: 'Liked Songs' });
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('https://api.spotify.com/v1/me/tracks?limit=50');
+    expect(database.syncPlaylistFromSpotify).toHaveBeenCalledWith(
+      prisma,
+      expect.objectContaining({ name: 'Liked Songs', snapshotId: null }),
+    );
+  });
+
+  it('gives each skipped song the text the reply lists it under', async () => {
+    mockResponses(json(current), json({ items: [{ item: rawTrack }] }));
+    database.syncPlaylistFromSpotify.mockResolvedValue({
+      ...synced,
+      skipped: ['playlist_full', 'local_file', 'not_music', 'unavailable'].map((reason) => ({
+        title: reason,
+        artist: '',
+        reason,
+      })),
+    });
+
+    expect((await run()).leftOut.map((song) => song.reason)).toEqual([
+      LEFT_OUT.playlistFull,
+      LEFT_OUT.localFile,
+      LEFT_OUT.notMusic,
+      LEFT_OUT.removed,
+    ]);
+  });
+
+  it('starts no read once the import has taken 60 seconds', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000);
+    const fetchMock = vi.fn(() => {
+      now.mockReturnValue(61_000);
+      return Promise.resolve(json(current));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(run()).rejects.toThrow('Spotify took too long to answer. Try again shortly.');
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(database.syncPlaylistFromSpotify).not.toHaveBeenCalled();
   });
 });
