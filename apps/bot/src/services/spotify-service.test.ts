@@ -6,6 +6,8 @@
 import { createCipheriv, createHash, randomBytes } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { LEFT_OUT } from '../music/left-out.js';
+
 const SECRET = 'test-secret';
 
 vi.mock('../config/env.js', () => ({
@@ -174,6 +176,30 @@ describe('playlistTracks', () => {
     });
 
     expect(sizes).toEqual([2, 1]);
+  });
+  it('reports entries that cannot be played, by name where there is one', async () => {
+    mockFetchSequence([
+      {
+        items: [
+          { track: rawTrack },
+          { track: { ...rawTrack, name: 'My demo', is_local: true } },
+          { track: null },
+        ],
+        next: null,
+      },
+    ]);
+    const leftOut: unknown[] = [];
+    await makeService().playlistTracks('123', 'p', 50, (_tracks, unusable) => {
+      leftOut.push(...unusable);
+      return Promise.resolve();
+    });
+    expect(leftOut).toEqual([
+      expect.objectContaining({ title: 'My demo', reason: LEFT_OUT.localFile }),
+      expect.objectContaining({
+        title: 'Song number 3 in the playlist',
+        reason: LEFT_OUT.removed,
+      }),
+    ]);
   });
   it('refuses repeated pages instead of looping forever', async () => {
     const next = 'https://api.spotify.com/v1/repeat';

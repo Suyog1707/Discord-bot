@@ -70,6 +70,7 @@ import {
 import { assessAudioHealth, type LavalinkStatsLike } from './audio-health.js';
 import { ControllerMessage } from './controller.js';
 import { GuildPlayer } from './guild-player.js';
+import { LEFT_OUT, type LeftOutSong } from './left-out.js';
 import {
   clearLocalSpotifySearchCache,
   isSpotifyUrl,
@@ -213,6 +214,11 @@ export interface ResolveResult {
    * retrieve it — currently only Spotify's public embed, which caps at 100.
    */
   readonly truncated?: boolean;
+  /**
+   * Songs of the collection that cannot be played, by name. Complete once
+   * `background` has run.
+   */
+  readonly leftOut?: readonly LeftOutSong[];
 }
 
 export interface SpotifyExpansion {
@@ -2185,8 +2191,16 @@ export class MusicManager {
       consumed += batch.length;
     }
 
+    // Songs passed over while looking for the first one that plays.
+    const matched = new Set(headTracks.map((track) => track.uri));
+    const unmatched = firstPage
+      .slice(0, consumed)
+      .filter((song) => !matched.has(song.spotifyUrl))
+      .map(({ title, artist }) => ({ title, artist, reason: LEFT_OUT.noMatch }));
+
     const pending = firstPage.slice(consumed);
     const pinned = preference === 'auto' ? undefined : preference;
+    const leftOut: LeftOutSong[] = [...unmatched, ...(resolution.leftOut ?? [])];
     const expansion: SpotifyExpansion = {
       run: async (onTracks) => {
         let queued = 0;
@@ -2204,6 +2218,7 @@ export class MusicManager {
         morePages?.catch(() => undefined);
         await queueByName(pending);
         if (morePages !== undefined) await queueByName(await morePages);
+        leftOut.splice(0, leftOut.length, ...unmatched, ...(resolution.leftOut ?? []));
         return queued;
       },
     };
@@ -2220,7 +2235,7 @@ export class MusicManager {
           return Promise.resolve();
         });
         if (drained.length > 0) {
-          return { tracks: drained, playlistName: resolution.collectionName };
+          return { tracks: drained, playlistName: resolution.collectionName, leftOut };
         }
       }
       throw new NotFoundError('No playable matches found for that Spotify link.');
@@ -2228,8 +2243,14 @@ export class MusicManager {
 
     const truncated = resolution.truncated ?? false;
     return background === undefined
-      ? { tracks: headTracks, playlistName: resolution.collectionName, truncated }
-      : { tracks: headTracks, playlistName: resolution.collectionName, background, truncated };
+      ? { tracks: headTracks, playlistName: resolution.collectionName, truncated, leftOut }
+      : {
+          tracks: headTracks,
+          playlistName: resolution.collectionName,
+          background,
+          truncated,
+          leftOut,
+        };
   }
 
   /**

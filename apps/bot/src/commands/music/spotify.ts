@@ -29,9 +29,10 @@ import { getEnv } from '../../config/env.js';
 import type { BotClient } from '../../core/bot-client.js';
 import { defineCommand, SlashCommandBuilder } from '../../core/command.js';
 import type { UserPlaylist } from '../../services/spotify-service.js';
+import { CollectionQueuer } from '../../music/collection-queuer.js';
 import type { GuildPlayer } from '../../music/guild-player.js';
+import { withLeftOut, type LeftOutSong } from '../../music/left-out.js';
 import { pendingFromSpotify } from '../../music/music-manager.js';
-import { queuedKeys, withoutQueued } from '../../music/queue-dedupe.js';
 import { requireRouter, requireVoiceContext } from '../../music/voice-context.js';
 
 const EMBED_COLOR = 0x1db954; // Spotify green
@@ -229,9 +230,12 @@ async function browsePlaylists(
             if (!component.deferred && !component.replied) await component.deferUpdate();
             const result = await spotify.importItem(interaction.user.id, selected);
             await component.followUp({
-              content: result.changed
-                ? `📥 ${baseCustomId(component.customId) === 'spl:sync' ? 'Synced' : 'Imported'} **${result.name}** — ${String(result.trackCount)} track(s). Play it with \`/playlist play\`.`
-                : `**${result.name}** is already up to date.`,
+              ...withLeftOut(
+                result.changed
+                  ? `📥 ${baseCustomId(component.customId) === 'spl:sync' ? 'Synced' : 'Imported'} **${result.name}** — ${String(result.trackCount)} track(s). Play it with \`/playlist play\`.`
+                  : `**${result.name}** is already up to date.`,
+                result.leftOut,
+              ),
               flags: MessageFlags.Ephemeral,
             });
             return;
@@ -245,10 +249,8 @@ async function browsePlaylists(
             const requester = { id: interaction.user.id, name: interaction.user.username };
             const playNow = baseCustomId(component.customId) === 'spl:play';
             let player: GuildPlayer | undefined;
-            let alreadyQueued = new Set<string>();
-            let queued = 0;
-            let duplicates = 0;
-            let overflow = 0;
+            let queuer: CollectionQueuer | undefined;
+            const leftOut: LeftOutSong[] = [];
 
             // Songs are queued by name, page by page as Spotify sends them, so
             // the first one plays before a long playlist has finished loading.
@@ -257,58 +259,42 @@ async function browsePlaylists(
               interaction.user.id,
               selected.spotifyId,
               getEnv().SPOTIFY_PLAYLIST_MAX_TRACKS,
-              async (page) => {
-                if (player === undefined) {
-                  player = await requireRouter(client).joinRoom({
-                    guildId: context.guildId,
-                    voiceChannelId: context.voiceChannelId,
-                    textChannelId: interaction.channelId,
-                    shardId: interaction.guild?.shardId ?? 0,
-                  });
-                  alreadyQueued = queuedKeys(player.queue.tracks);
-                }
+              async (page, unusable) => {
+                leftOut.push(...unusable);
+                if (page.length === 0) return;
+                player ??= await requireRouter(client).joinRoom({
+                  guildId: context.guildId,
+                  voiceChannelId: context.voiceChannelId,
+                  textChannelId: interaction.channelId,
+                  shardId: interaction.guild?.shardId ?? 0,
+                });
+                queuer ??= new CollectionQueuer(player);
 
-                const { keep, skipped } = withoutQueued(page, alreadyQueued);
-                duplicates += skipped;
-                // Taking what fits beats letting `add` refuse the whole page.
-                const room = Math.max(player.queue.capacity - player.queue.size, 0);
-                const songs = keep.slice(0, room);
-                overflow += keep.length - songs.length;
-                if (songs.length === 0) return;
-
-                const isFirst = queued === 0;
-                const { startedPlayback } = await player.enqueue(
-                  songs.map((song) => pendingFromSpotify(song, requester)),
+                const isFirst = queuer.queued === 0;
+                const { added, position, startedPlayback } = await queuer.add(
+                  page.map((song) => pendingFromSpotify(song, requester)),
                 );
-                queued += songs.length;
-                if (isFirst && playNow && !startedPlayback) {
+                if (isFirst && added > 0 && playNow && !startedPlayback) {
                   // Something else was playing: move to the first new song.
-                  const offset = player.queue.upcoming.length - songs.length + 1;
-                  await player.jumpTo(player.queue.currentIndex + offset);
+                  await player.jumpTo(position);
                 }
               },
             );
-            if (tracks.length === 0) {
+            if (tracks.length === 0 || queuer === undefined) {
               throw new NotFoundError(
                 'This Spotify playlist contains no available music tracks. It may be empty or contain only unavailable tracks, local files, or podcasts.',
               );
             }
 
-            // Every track that did not make it is accounted for by name.
-            // "Queued 12" against a 300-track playlist is alarming without the
-            // reason, and each of these has a different remedy.
-            const notes: string[] = [];
-            if (duplicates > 0) notes.push(`${String(duplicates)} already in the queue`);
-            if (overflow > 0) notes.push(`${String(overflow)} over the queue limit`);
-            const suffix = notes.length > 0 ? ` (skipped ${notes.join(', ')})` : '';
-
+            const { queued, duplicateNote } = queuer;
+            leftOut.push(...queuer.leftOut);
             await component.followUp({
-              content:
-                queued === 0
-                  ? overflow === 0
-                    ? `Every track in **${selected.name}** is already queued.`
-                    : `Nothing from **${selected.name}** was added${suffix}.`
-                  : `${playNow ? '▶️ Playing' : '➕ Queued'} **${String(queued)}** track(s) from **${selected.name}**${suffix}.`,
+              ...withLeftOut(
+                queued === 0 && queuer.leftOut.length === 0
+                  ? `Every song in **${selected.name}** is already in the queue.`
+                  : `${playNow && queued > 0 ? '▶️ Playing' : '➕ Queued'} **${String(queued)}** song(s) from **${selected.name}**.${duplicateNote}`,
+                leftOut,
+              ),
               flags: MessageFlags.Ephemeral,
             });
             return;

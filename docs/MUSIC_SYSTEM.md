@@ -64,6 +64,11 @@ The player finds the audio itself, just in time (`GuildPlayer`):
 - A song that has no match is skipped with a message. After 5 misses in a row
   the player stops and keeps the queue, because that is more likely an outage.
 
+All three go through `CollectionQueuer`: a song that is playing or still waiting
+in the queue is not added again, and songs that could not be added are listed by
+name with the reason (`left-out.ts`). A single song asked for with `/play` is
+always added.
+
 ## Resolution flow
 
 ```

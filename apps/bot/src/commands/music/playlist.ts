@@ -16,6 +16,8 @@ import { AttachmentBuilder, EmbedBuilder, type SlashCommandStringOption } from '
 import type { BotClient } from '../../core/bot-client.js';
 import { defineCommand, SlashCommandBuilder, type DeferralSpec } from '../../core/command.js';
 import type { PlaylistRef } from '../../services/playlists-service.js';
+import { CollectionQueuer } from '../../music/collection-queuer.js';
+import { withLeftOut } from '../../music/left-out.js';
 import type { QueuedTrack } from '../../music/track.js';
 import { formatTrackDuration, pendingTrack } from '../../music/track.js';
 import {
@@ -379,8 +381,7 @@ export default defineCommand({
         // Songs saved by the bot carry their audio reference and play as they
         // are. Imported ones (Spotify, dashboard JSON) are queued by name; the
         // player looks for each one's audio shortly before its turn.
-        const capacity = Math.max(0, LIMITS.QUEUE_MAX_TRACKS - player.queue.size);
-        const songs = ordered.slice(0, capacity).map((track): QueuedTrack => ({
+        const songs = ordered.map((track): QueuedTrack => ({
           ...pendingTrack(
             {
               title: track.title,
@@ -394,16 +395,16 @@ export default defineCommand({
           ),
           ...(track.encoded === '' ? {} : { encoded: track.encoded, identifier: track.identifier }),
         }));
-        if (songs.length === 0) {
-          throw new ValidationError('The queue is full. Clear some songs and try again.');
-        }
-
-        await player.enqueue(songs);
+        const queuer = new CollectionQueuer(player);
+        await queuer.add(songs);
         await playlists.recordPlay(playlist.id);
-        const left = stored.length - songs.length;
         await interaction.editReply(
-          `${subcommand === 'shuffle' ? '🔀' : '🎶'} Queued **${String(songs.length)}** track(s) from **${playlist.name}**.` +
-            (left > 0 ? ` ${String(left)} did not fit in the queue.` : ''),
+          withLeftOut(
+            queuer.queued === 0 && queuer.leftOut.length === 0
+              ? `Every song in **${playlist.name}** is already in the queue.`
+              : `${subcommand === 'shuffle' ? '🔀' : '🎶'} Queued **${String(queuer.queued)}** song(s) from **${playlist.name}**.${queuer.duplicateNote}`,
+            queuer.leftOut,
+          ),
         );
         return;
       }

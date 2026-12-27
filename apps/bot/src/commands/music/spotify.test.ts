@@ -12,8 +12,17 @@ vi.mock('../../music/voice-context.js', () => ({
 async function browser() {
   const collector = new EventEmitter();
   const player = {
-    queue: { tracks: [], capacity: 10, size: 0, upcoming: [{}, {}], currentIndex: 0 },
-    enqueue: vi.fn((_tracks: unknown) => Promise.resolve({ position: 0, startedPlayback: false })),
+    isPlaying: true,
+    queue: {
+      tracks: [],
+      current: null,
+      loopMode: 'off',
+      capacity: 10,
+      size: 0,
+      upcoming: [] as unknown[],
+      currentIndex: 0,
+    },
+    enqueue: vi.fn((_tracks: unknown) => Promise.resolve({ position: 7, startedPlayback: false })),
     jumpTo: vi.fn((_index: number) => Promise.resolve()),
   };
   const tracks = [
@@ -43,16 +52,16 @@ async function browser() {
             })),
           ),
         importItem: vi.fn(() =>
-          Promise.resolve({ changed: true, name: 'Playlist 0', trackCount: 2 }),
+          Promise.resolve({ changed: true, name: 'Playlist 0', trackCount: 2, leftOut: [] }),
         ),
         playlistTracks: vi.fn(
           async (
             _user: string,
             _playlist: string,
             _limit: number,
-            onPage: (page: unknown[]) => Promise<void>,
+            onPage: (page: unknown[], leftOut: unknown[]) => Promise<void>,
           ) => {
-            await onPage(tracks);
+            await onPage(tracks, []);
             return tracks;
           },
         ),
@@ -131,10 +140,11 @@ describe('Spotify playlist components', () => {
     const component = await click('spl:play');
     expect(component.deferUpdate).not.toHaveBeenCalled();
     // By name only: nothing was searched for before the reply.
-    expect(player.enqueue).toHaveBeenCalledWith([
-      expect.objectContaining({ title: 'Song', encoded: '', source: 'spotify' }),
-    ]);
-    expect(player.jumpTo).toHaveBeenCalledOnce();
+    expect(player.enqueue).toHaveBeenCalledWith(
+      [expect.objectContaining({ title: 'Song', encoded: '', source: 'spotify' })],
+      {},
+    );
+    expect(player.jumpTo).toHaveBeenCalledExactlyOnceWith(7);
     expect(component.followUp).toHaveBeenCalledWith(
       expect.objectContaining({ content: expect.stringContaining('Playing') }),
     );
@@ -150,9 +160,12 @@ describe('Spotify playlist components', () => {
     });
     client.services.spotify.playlistTracks.mockImplementationOnce(
       async (_user, _playlist, _limit, onPage) => {
-        await onPage([song('a'), song('b')]);
+        await onPage([song('a'), song('b')], []);
         expect(player.jumpTo).toHaveBeenCalledOnce();
-        await onPage([song('c'), song('a')]);
+        await onPage(
+          [song('c'), song('a')],
+          [{ title: 'My demo', artist: '', reason: 'A file from your own device' }],
+        );
         return [song('a'), song('b'), song('c'), song('a')] as never;
       },
     );
@@ -162,7 +175,9 @@ describe('Spotify playlist components', () => {
     expect(player.jumpTo).toHaveBeenCalledOnce();
     expect(component.followUp).toHaveBeenCalledWith(
       expect.objectContaining({
-        content: expect.stringMatching(/Playing \*\*3\*\*.*1 already in the queue/u),
+        content: expect.stringMatching(
+          /Playing \*\*3\*\*.*1 skipped: already in the queue.*• My demo/su,
+        ),
       }),
     );
   });
@@ -183,7 +198,9 @@ describe('Spotify playlist components', () => {
     const component = await click('spl:queue');
     expect(player.enqueue).not.toHaveBeenCalled();
     expect(component.followUp).toHaveBeenCalledWith(
-      expect.objectContaining({ content: expect.stringContaining('over the queue limit') }),
+      expect.objectContaining({
+        content: expect.stringMatching(/The queue is full.*• Song — Artist/su),
+      }),
     );
   });
   it('logs unexpected failures instead of hiding their cause', async () => {

@@ -1,12 +1,15 @@
 /** `/play` — resolve a URL or search query and queue the result. */
 import { EmbedBuilder, MessageFlags, PermissionFlagsBits } from 'discord.js';
-import { toAutocompleteChoices, userErrorMessage, ValidationError } from '@discord-music/shared';
+import { toAutocompleteChoices, userErrorMessage } from '@discord-music/shared';
 import { LoadType } from 'shoukaku';
 
 import { isSoundcloudEnabled } from '../../config/env.js';
 import type { BotClient } from '../../core/bot-client.js';
 import { defineCommand, SlashCommandBuilder } from '../../core/command.js';
 import { routedReceiptOf } from '../../core/routed-interactions.js';
+import { CollectionQueuer } from '../../music/collection-queuer.js';
+import type { IntentResult } from '../../music/intent.js';
+import { withLeftOut } from '../../music/left-out.js';
 import type { ResolveResult } from '../../music/music-manager.js';
 import { playTimeline } from '../../music/play-timeline.js';
 import { getResolutionSettings } from '../../music/resolution-settings.js';
@@ -298,7 +301,28 @@ export default defineCommand({
         next,
       });
 
-    const queued = await queue(result.tracks, insertNext);
+    // A playlist or album adds only what is not queued yet. A single song is
+    // always added: asking for it again is how a listener repeats it.
+    const queuer =
+      result.playlistName === null || room.local === undefined
+        ? undefined
+        : new CollectionQueuer(room.local.player);
+    const queueCollection = async (
+      into: CollectionQueuer,
+      local: NonNullable<typeof room.local>,
+    ): Promise<IntentResult> => {
+      const { startedPlayback } = await into.add(result.tracks, { next: insertNext });
+      return {
+        kind: 'enqueued',
+        startedPlayback,
+        upcomingCount: local.player.queue.upcoming.length,
+        resumed: local.music.takeResumeNotice(context.guildId),
+      };
+    };
+    const queued =
+      queuer === undefined || room.local === undefined
+        ? await queue(result.tracks, insertNext)
+        : await queueCollection(queuer, room.local);
     if (queued.kind === 'error') {
       await interaction.editReply({ content: queued.message });
       return;
@@ -345,17 +369,23 @@ export default defineCommand({
       logTimeline(undefined, undefined);
     }
 
-    if (result.background !== undefined) {
+    if (queuer !== undefined) {
       // The rest is queued by name at once; the player looks for each song's
       // audio shortly before its turn.
-      void result.background
-        .run(async (tracks) => {
-          const added = await queue(tracks, false);
-          if (added.kind === 'error') throw new ValidationError(added.message);
-        })
-        .then(async (rest) => {
+      const rest =
+        result.background?.run(async (tracks) => {
+          await queuer.add(tracks);
+        }) ?? Promise.resolve();
+      void rest
+        .then(async () => {
+          const leftOut = [...(result.leftOut ?? []), ...queuer.leftOut];
           await interaction.followUp({
-            content: `Queued all ${String(result.tracks.length + rest)} songs.`,
+            ...withLeftOut(
+              queuer.queued === 0 && queuer.leftOut.length === 0
+                ? 'Every song in it is already in the queue.'
+                : `Queued **${String(queuer.queued)}** song(s).${queuer.duplicateNote}`,
+              leftOut,
+            ),
             flags: MessageFlags.Ephemeral,
           });
         })

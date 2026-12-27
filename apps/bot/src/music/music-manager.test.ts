@@ -394,6 +394,35 @@ describe('MusicManager songs queued by name', () => {
     expect(mocks.nodeResolve.mock.calls).toHaveLength(searches);
   });
 
+  it('names the songs it passed over and those that cannot be played', async () => {
+    const resolveSpotify = vi.spyOn(await import('./spotify-resolver.js'), 'resolveSpotifyUrl');
+    const missing = {
+      ...spotifyTrack,
+      title: 'Zzyzx Unreleased',
+      artist: 'Nobody',
+      durationMs: 95_000,
+      isrc: null,
+      spotifyUrl: 'x',
+    };
+    const podcast = { title: 'A podcast', artist: '', reason: 'Not a music track' };
+    const unusable: (typeof podcast)[] = [];
+    resolveSpotify.mockResolvedValue({
+      tracks: [missing, spotifyTrack, ...songs.slice(0, 48)],
+      collectionName: 'Mix',
+      leftOut: unusable,
+      more: () => {
+        unusable.push(podcast);
+        return Promise.resolve([]);
+      },
+    });
+    const result = await makeManager().resolve('https://open.spotify.com/playlist/p', requestedBy);
+    await result.background?.run(() => Promise.resolve());
+    expect(result.leftOut?.map((song) => song.title)).toEqual(
+      expect.arrayContaining(['Zzyzx Unreleased', 'A podcast']),
+    );
+    expect(result.leftOut?.map((song) => song.title)).not.toContain('Blinding Lights');
+  });
+
   it('finds the audio later and keeps the Spotify identity and requester', async () => {
     const found = await makeManager().resolvePending(pendingFromSpotify(spotifyTrack, requestedBy));
     expect(found).toMatchObject({

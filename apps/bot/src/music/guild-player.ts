@@ -435,7 +435,7 @@ export class GuildPlayer {
    */
   readonly #missed = new WeakSet<QueuedTrack>();
   /** Name-only tracks skipped in a row; bounds a run of failing searches. */
-  #missesInRow = 0;
+  #missesInRow: string[] = [];
   /** The look-ahead loop is running. */
   #preparing = false;
   /**
@@ -1352,7 +1352,7 @@ export class GuildPlayer {
       // A play restarted by a session rebuild continues one already counted.
       if (this.#quietPlaySeq !== this.#playSeq) this.#onTrackStarted?.(this.guildId, track);
 
-      this.#missesInRow = 0;
+      this.#missesInRow = [];
       this.#prepareUpcoming();
 
       // Keep the queue topped up while this track plays. This is the
@@ -2469,16 +2469,17 @@ export class GuildPlayer {
 
   /** Move past a song no provider has, unless every search seems to be failing. */
   async #skipMissing(track: QueuedTrack): Promise<void> {
-    this.#missesInRow += 1;
-    if (this.#missesInRow >= MAX_MISSES_IN_ROW) {
+    this.#missesInRow.push(track.title);
+    if (this.#missesInRow.length >= MAX_MISSES_IN_ROW) {
       // Far likelier an outage than five missing songs. Keep the queue rather
       // than run through all of it.
-      this.#missesInRow = 0;
+      const titles = this.#missesInRow.map((title) => `• ${title}`).join('\n');
+      this.#missesInRow = [];
       this.#syncIdleTimer();
       this.#persist();
       await this.#notify(
         `⚠️ I couldn't find the last ${String(MAX_MISSES_IN_ROW)} songs, so I stopped here. ` +
-          'Your queue is still saved. Try `/jump` or `/play` again in a few minutes.',
+          `Your queue is still saved. Try \`/jump\` or \`/play\` again in a few minutes.\n${titles}`,
       );
       return;
     }

@@ -27,6 +27,7 @@ import {
 
 import { getEnv } from '../config/env.js';
 import { getLogger } from '../lib/logger.js';
+import { LEFT_OUT, unusableSpotifyEntry, type LeftOutSong } from '../music/left-out.js';
 import type { SpotifyTrackMeta } from '../music/spotify-resolver.js';
 
 const logger = getLogger('spotify-account');
@@ -357,13 +358,14 @@ export class SpotifyService {
    * Tracks of a playlist (or Liked Songs), local files skipped.
    *
    * @param onPage - Receives each page as it arrives, so a caller can start
-   *   on the first songs while Spotify is still sending the rest.
+   *   on the first songs while Spotify is still sending the rest, and the
+   *   entries of that page that cannot be used.
    */
   async playlistTracks(
     discordId: string,
     spotifyId: string,
     limit: number,
-    onPage?: (tracks: readonly UserTrack[]) => Promise<void>,
+    onPage?: (tracks: readonly UserTrack[], leftOut: readonly LeftOutSong[]) => Promise<void>,
   ): Promise<UserTrack[]> {
     const collected: UserTrack[] = [];
     // Playlist items use the 2026 endpoint; Liked Songs retains /me/tracks.
@@ -372,6 +374,7 @@ export class SpotifyService {
         ? '/me/tracks?limit=50'
         : `/playlists/${encodeURIComponent(spotifyId)}/items?limit=50`;
     const seen = new Set<string>();
+    let position = 0;
     while (url !== null && collected.length < limit) {
       if (seen.has(url)) throw new UpstreamError('Spotify returned repeated track pages.');
       seen.add(url);
@@ -386,7 +389,9 @@ export class SpotifyService {
         );
       }
       const pageStart = collected.length;
+      const leftOut: LeftOutSong[] = [];
       for (const item of page.items) {
+        position += 1;
         const track = spotifyTrack(item);
         if (
           track != null &&
@@ -395,10 +400,12 @@ export class SpotifyService {
           typeof track.duration_ms === 'number'
         ) {
           collected.push(toUserTrack(track));
+        } else {
+          leftOut.push(unusableSpotifyEntry(track, position));
         }
       }
       const added = collected.slice(pageStart, limit);
-      if (added.length > 0) await onPage?.(added);
+      if (added.length > 0 || leftOut.length > 0) await onPage?.(added, leftOut);
       url = page.next;
     }
     return collected.slice(0, limit);
@@ -412,7 +419,12 @@ export class SpotifyService {
   async importItem(
     discordId: string,
     item: UserPlaylist,
-  ): Promise<{ name: string; trackCount: number; changed: boolean }> {
+  ): Promise<{
+    name: string;
+    trackCount: number;
+    changed: boolean;
+    leftOut: readonly LeftOutSong[];
+  }> {
     const user = await this.#prisma.user.findUnique({
       where: { discordId },
       select: { id: true },
@@ -430,7 +442,7 @@ export class SpotifyService {
       item.snapshotId !== null &&
       item.snapshotId === existing.spotifySnapshotId
     ) {
-      return { name: existing.name, trackCount: existing.trackCount, changed: false };
+      return { name: existing.name, trackCount: existing.trackCount, changed: false, leftOut: [] };
     }
 
     if (existing === null) {
@@ -442,7 +454,23 @@ export class SpotifyService {
       }
     }
 
-    const tracks = await this.playlistTracks(discordId, item.spotifyId, LIMITS.PLAYLIST_MAX_TRACKS);
+    const leftOut: LeftOutSong[] = [];
+    const available = await this.playlistTracks(
+      discordId,
+      item.spotifyId,
+      // Read past what fits, so the songs that do not fit can be named.
+      LIMITS.QUEUE_MAX_TRACKS,
+      (_tracks, unusable) => {
+        leftOut.push(...unusable);
+        return Promise.resolve();
+      },
+    );
+    const tracks = available.slice(0, LIMITS.PLAYLIST_MAX_TRACKS);
+    leftOut.push(
+      ...available
+        .slice(LIMITS.PLAYLIST_MAX_TRACKS)
+        .map(({ title, artist }) => ({ title, artist, reason: LEFT_OUT.playlistFull })),
+    );
     const rows = tracks.map((track, position) => ({
       position,
       encoded: '', // re-resolved by URI/search at play time — never streamed from Spotify
@@ -494,6 +522,6 @@ export class SpotifyService {
     });
 
     logger.info({ discordId, spotifyId: item.spotifyId, tracks: rows.length }, 'Spotify import');
-    return { name, trackCount: rows.length, changed: true };
+    return { name, trackCount: rows.length, changed: true, leftOut };
   }
 }

@@ -34,6 +34,7 @@ import { getEnv } from '../config/env.js';
 import { getLogger } from '../lib/logger.js';
 import type { SpotifyService } from '../services/spotify-service.js';
 
+import { unusableSpotifyEntry, type LeftOutSong } from './left-out.js';
 import { sharedCacheKey, type SharedCacheTier } from './shared-cache.js';
 
 const logger = getLogger('spotify');
@@ -85,6 +86,11 @@ export interface SpotifyResolution {
    * the rest of a longer playlist is unreachable without user authorisation.
    */
   readonly truncated?: boolean;
+  /**
+   * Entries that cannot be played (podcasts, local files, removed songs).
+   * {@link more} adds to it, so read it once that has settled.
+   */
+  readonly leftOut?: readonly LeftOutSong[];
 }
 
 /** First-page size for paged collections; also Spotify's own page maximum. */
@@ -219,17 +225,24 @@ interface PlaylistPage {
   readonly total?: number;
 }
 
-function playablePlaylistTracks(page: PlaylistPage): RawTrack[] {
+function playablePlaylistTracks(
+  page: PlaylistPage,
+  offset: number,
+  leftOut: LeftOutSong[],
+): RawTrack[] {
   if (page.items === undefined) {
     // Spotify returns playlist metadata but deliberately omits items for
     // playlists that the token holder does not own/collaborate on.
     throw new ValidationError('Spotify did not provide items for that playlist.');
   }
-  return page.items.flatMap((entry) => {
+  return page.items.flatMap((entry, index) => {
     const track = spotifyTrack(entry);
     // A playlist may hold podcast episodes and local files. Neither carries the
     // artist list `toMeta` needs, and neither is playable from a search.
-    if (track == null || track.is_local === true || track.artists === undefined) return [];
+    if (track == null || track.is_local === true || track.artists === undefined) {
+      leftOut.push(unusableSpotifyEntry(track, offset + index + 1));
+      return [];
+    }
     return [track];
   });
 }
@@ -246,7 +259,8 @@ async function linkedPlaylist(id: string, token: string): Promise<SpotifyResolut
     spotifyApiGet<PlaylistPage>(itemsPath(0), token),
   ]);
 
-  const first = playablePlaylistTracks(firstPage).slice(0, limit);
+  const leftOut: LeftOutSong[] = [];
+  const first = playablePlaylistTracks(firstPage, 0, leftOut).slice(0, limit);
   const total = Math.min(firstPage.total ?? first.length, limit);
   const tailOffsets: number[] = [];
   for (let offset = PLAYLIST_PAGE_SIZE; offset < total; offset += PLAYLIST_PAGE_SIZE) {
@@ -256,6 +270,7 @@ async function linkedPlaylist(id: string, token: string): Promise<SpotifyResolut
   return {
     tracks: first.map((track) => toMeta(track)),
     collectionName: playlist.name,
+    leftOut,
     more:
       tailOffsets.length === 0
         ? undefined
@@ -266,7 +281,9 @@ async function linkedPlaylist(id: string, token: string): Promise<SpotifyResolut
               spotifyApiGet<PlaylistPage>(itemsPath(offset), token),
             );
             return pages
-              .flatMap((page) => playablePlaylistTracks(page))
+              .flatMap((page, index) =>
+                playablePlaylistTracks(page, tailOffsets[index] ?? 0, leftOut),
+              )
               .slice(0, Math.max(0, limit - first.length))
               .map((track) => toMeta(track));
           },
