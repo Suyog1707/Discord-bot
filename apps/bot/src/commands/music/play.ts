@@ -97,6 +97,45 @@ export function sourceOptionDescription(): string {
   return describeSourceOption(getResolutionSettings().order);
 }
 
+/** The heading and text of a playlist's card, from what has actually been queued. */
+function playlistCard(state: {
+  readonly name: string;
+  readonly queuer: CollectionQueuer;
+  readonly startedPlayback: boolean;
+  readonly insertNext: boolean;
+  /** `adding` while background work runs; `failed` when it could not finish. */
+  readonly progress: 'adding' | 'done' | 'failed';
+}): { author: string; description: string } {
+  const { queued, duplicates, leftOut } = state.queuer;
+  const count = `${String(queued)} track(s)`;
+  const upNext = state.insertNext ? ' (up next)' : '';
+
+  let detail: string;
+  let emptyAuthor = 'Playlist not queued';
+  if (state.progress === 'adding') {
+    emptyAuthor = 'Adding playlist';
+    detail = `the rest is being added to the queue…${upNext}`;
+  } else if (state.progress === 'failed') {
+    detail = `${count} queued${upNext}. Not all of the songs could be queued.`;
+  } else if (queued > 0) {
+    detail = `${count}${upNext}`;
+  } else if (leftOut.length > 0) {
+    detail = 'no songs were added because the queue is full.';
+  } else if (duplicates > 0) {
+    emptyAuthor = 'Already in the queue';
+    detail = 'every song in it is already in the queue.';
+  } else {
+    detail = count;
+  }
+
+  const author = state.startedPlayback
+    ? 'Now playing playlist'
+    : queued > 0
+      ? 'Queued playlist'
+      : emptyAuthor;
+  return { author, description: `**${state.name}** — ${detail}` };
+}
+
 export default defineCommand({
   data: new SlashCommandBuilder()
     .setName('play')
@@ -369,52 +408,31 @@ export default defineCommand({
       logTimeline(undefined, undefined);
     }
 
-    if (queuer !== undefined) {
-      // The rest is queued by name at once; the player looks for each song's
-      // audio shortly before its turn.
-      const rest =
-        result.background?.run(async (tracks) => {
-          await queuer.add(tracks);
-        }) ?? Promise.resolve();
-      void rest
-        .then(async () => {
-          const leftOut = [...(result.leftOut ?? []), ...queuer.leftOut];
-          await interaction.followUp({
-            ...withLeftOut(
-              queuer.queued === 0 && queuer.leftOut.length === 0
-                ? 'Every song in it is already in the queue.'
-                : `Queued **${String(queuer.queued)}** song(s).${queuer.duplicateNote}`,
-              leftOut,
-            ),
-            flags: MessageFlags.Ephemeral,
-          });
-        })
-        .catch((error: unknown) => {
-          client.logger.warn({ err: error }, 'Queueing the rest of a Spotify playlist failed');
-          void interaction
-            .followUp({
-              content: `Not all of the songs could be queued: ${userErrorMessage(error)}`,
-              flags: MessageFlags.Ephemeral,
-            })
-            .catch(() => undefined);
-        });
-    }
-
     const [first] = result.tracks;
     if (first === undefined) return; // resolve() already threw on empty results
 
     const embed = new EmbedBuilder().setColor(0x5865f2);
 
     if (result.playlistName !== null) {
-      embed
-        .setAuthor({ name: queued.startedPlayback ? 'Now playing playlist' : 'Queued playlist' })
-        .setDescription(
-          `**${result.playlistName}** — ` +
-            (result.background === undefined
-              ? `${String(result.tracks.length)} track(s)`
-              : 'the rest is being added to the queue…') +
-            (insertNext ? ' (up next)' : ''),
-        );
+      const card =
+        queuer === undefined
+          ? {
+              author: queued.startedPlayback ? 'Now playing playlist' : 'Queued playlist',
+              description:
+                `**${result.playlistName}** — ` +
+                (result.background === undefined
+                  ? `${String(result.tracks.length)} track(s)`
+                  : 'the rest is being added to the queue…') +
+                (insertNext ? ' (up next)' : ''),
+            }
+          : playlistCard({
+              name: result.playlistName,
+              queuer,
+              startedPlayback: queued.startedPlayback,
+              insertNext,
+              progress: result.background === undefined ? 'done' : 'adding',
+            });
+      embed.setAuthor({ name: card.author }).setDescription(card.description);
 
       // Without this the playlist just arrives short and looks like tracks were
       // dropped. Spotify hands an unauthorised client one 100-track page and
@@ -462,6 +480,72 @@ export default defineCommand({
     // that bot's message, in that channel, and nowhere else.
     if (room.local === undefined) embed.setFooter({ text: `Playing through ${room.botId}.` });
 
-    await interaction.editReply({ embeds: [embed] });
+    const replied = interaction.editReply({ embeds: [embed] });
+
+    if (queuer !== undefined) {
+      const { playlistName } = result;
+      // Whatever follows waits for the card: the background work can finish
+      // first, and a follow-up sent before the reply would take its place.
+      const shown = replied.then(
+        () => undefined,
+        () => undefined,
+      );
+      /** Replace "being added" on the card with how the background work ended. */
+      const finishCard = async (progress: 'done' | 'failed'): Promise<void> => {
+        if (result.background === undefined || playlistName === null) return;
+        const card = playlistCard({
+          name: playlistName,
+          queuer,
+          startedPlayback: queued.startedPlayback,
+          insertNext,
+          progress,
+        });
+        const final = EmbedBuilder.from(embed)
+          .setAuthor({ name: card.author })
+          .setDescription(card.description);
+        try {
+          await interaction.editReply({ embeds: [final] });
+        } catch (error) {
+          client.logger.warn({ err: error }, 'Updating the playlist card failed');
+        }
+      };
+      // The rest is queued by name at once; the player looks for each song's
+      // audio shortly before its turn.
+      const rest =
+        result.background?.run(async (tracks) => {
+          await queuer.add(tracks);
+        }) ?? Promise.resolve();
+      void rest
+        .then(
+          async () => {
+            await shown;
+            await finishCard('done');
+            const leftOut = [...(result.leftOut ?? []), ...queuer.leftOut];
+            await interaction.followUp({
+              ...withLeftOut(
+                queuer.queued === 0 && queuer.leftOut.length === 0
+                  ? 'Every song in it is already in the queue.'
+                  : `Queued **${String(queuer.queued)}** song(s).${queuer.duplicateNote}`,
+                leftOut,
+              ),
+              flags: MessageFlags.Ephemeral,
+            });
+          },
+          async (error: unknown) => {
+            client.logger.warn({ err: error }, 'Queueing the rest of a Spotify playlist failed');
+            await shown;
+            await finishCard('failed');
+            await interaction.followUp({
+              content: `Not all of the songs could be queued: ${userErrorMessage(error)}`,
+              flags: MessageFlags.Ephemeral,
+            });
+          },
+        )
+        .catch((error: unknown) => {
+          client.logger.warn({ err: error }, 'Reporting on a queued playlist failed');
+        });
+    }
+
+    await replied;
   },
 });
