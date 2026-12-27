@@ -107,6 +107,8 @@ model Session {
   /// Audit fields — useful for "sign out other devices".
   ipAddress    String?
   userAgent    String?  @db.Text
+  /// Rough place of the sign-in, for the devices list. Null when unknown.
+  location     String?
   createdAt    DateTime @default(now()) @db.Timestamptz(3)
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -418,18 +420,21 @@ model Playlist {
 }
 
 model PlaylistTrack {
-  id         String      @id @default(cuid())
-  playlistId String
-  position   Int
-  encoded    String      @db.Text
-  identifier String
-  title      String
-  author     String
-  durationMs Int
-  uri        String?     @db.Text
-  artworkUrl String?     @db.Text
-  source     MusicSource
-  createdAt  DateTime    @default(now()) @db.Timestamptz(3)
+  id          String      @id @default(cuid())
+  playlistId  String
+  position    Int
+  encoded     String      @db.Text
+  identifier  String
+  title       String
+  author      String
+  durationMs  Int
+  uri         String?     @db.Text
+  artworkUrl  String?     @db.Text
+  source      MusicSource
+  /// Put here by a Spotify sync, so a later sync may remove it again. False for
+  /// a song somebody added themselves, which a sync never removes.
+  fromSpotify Boolean     @default(false)
+  createdAt   DateTime    @default(now()) @db.Timestamptz(3)
 
   playlist Playlist @relation(fields: [playlistId], references: [id], onDelete: Cascade)
 
