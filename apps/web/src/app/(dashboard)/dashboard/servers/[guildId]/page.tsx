@@ -1,27 +1,26 @@
-import { botInviteUrl, identityOf } from '@discord-music/shared';
-import { isAppError } from '@discord-music/shared';
+import { botInviteUrl, isAppError } from '@discord-music/shared';
 import { VolumeX } from 'lucide-react';
 import type { Metadata } from 'next';
-import { AppLink } from '@/components/navigation/app-link';
-import { notFound, redirect } from 'next/navigation';
 import { revalidatePath } from 'next/cache';
+import { notFound, unstable_rethrow } from 'next/navigation';
 
-import { requireUserOrRedirect, withDiscordLink } from '@/lib/auth/session';
-import { data } from '@/lib/data';
-import type { ServerRoom } from '@/lib/services/guilds';
-import { formNumber, formString } from '@/lib/forms';
-import { guildIconUrl } from '@/lib/discord/cdn';
 import { InviteBotButton } from '@/components/dashboard/invite-bot-button';
-import { Command, EmptyState } from '@/components/dashboard/page-header';
-import { PendingSubmitButton } from '@/components/dashboard/pending-submit-button';
+import { Command } from '@/components/dashboard/page-header';
 import { ServerIcon } from '@/components/dashboard/server-icon';
 import { ServerRooms } from '@/components/dashboard/server-rooms';
-import { SwitchField } from '@/components/dashboard/switch-field';
+import { ServerSettings } from '@/components/dashboard/server-settings';
+import { AppLink } from '@/components/navigation/app-link';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
+import { EmptyState } from '@/components/ui/empty-state';
+import { type ActionResult, errorResult } from '@/lib/action-result';
+import { requireUserOrRedirect, withDiscordLink } from '@/lib/auth/session';
+import { data } from '@/lib/data';
+import { guildIconUrl } from '@/lib/discord/cdn';
+import type { UpdateGuildSettingsInput } from '@/lib/services/guilds';
+
+import { roomTabs } from './rooms';
 
 export const metadata: Metadata = { title: 'Server' };
 export const dynamic = 'force-dynamic';
@@ -31,7 +30,7 @@ export default async function ServerDetailPage({
   searchParams,
 }: {
   params: Promise<{ guildId: string }>;
-  searchParams: Promise<{ room?: string; saved?: string }>;
+  searchParams: Promise<{ room?: string }>;
 }) {
   const [{ guildId }, query] = await Promise.all([params, searchParams]);
   await requireUserOrRedirect(`/dashboard/servers/${guildId}`);
@@ -51,85 +50,21 @@ export default async function ServerDetailPage({
 
   const icon = guildIconUrl({ id: detail.discordId, icon: detail.icon });
 
-  /**
-   * One seed per room.
-   *
-   * Last persisted state seeds each live view; that room's SSE stream takes
-   * over from its first event. Position is unknown between persists, so it
-   * starts at 0.
-   */
-  const toSnapshotTrack = (track: ServerRoom['tracks'][number]) => ({
-    // The persisted view has no identifier/source; position + URI are enough
-    // to seed the display until the first live snapshot replaces everything.
-    identifier: `persisted-${String(track.position)}`,
-    title: track.title,
-    author: track.author,
-    durationMs: track.durationMs,
-    uri: track.uri,
-    artworkUrl: track.artworkUrl,
-    isStream: track.isStream,
-    source: 'queue',
-    requestedByName: 'queue',
-    // The canonical key the bot itself would use, so a "not like" pressed
-    // before the first live snapshot arrives names the same song.
-    trackKey: track.sourceKey ?? identityOf(track.author, track.title).key,
-  });
-  const seedFor = (room: ServerRoom) => {
-    const current = room.tracks.find((track) => track.position === room.currentIndex) ?? null;
-    if (current === null || !room.live) return null;
-    const upcoming = room.tracks.filter((track) => track.position > room.currentIndex);
-    return {
-      current: toSnapshotTrack(current),
-      positionMs: 0,
-      paused: room.paused,
-      volume: room.volume,
-      loopMode: room.loopMode.toLowerCase() as 'off' | 'track' | 'queue',
-      autoplayEnabled: detail.settings.autoplayEnabled,
-      stayConnected: detail.settings.stayConnected,
-      activeFilter: null,
-      voiceChannelId: room.voiceChannelId,
-      upcoming: upcoming.slice(0, 100).map(toSnapshotTrack),
-      upcomingTotal: upcoming.length,
-    };
-  };
   // Most recently active first, which is also the room the player bar picks.
   const selectedRoom = query.room ?? detail.rooms.find((room) => room.live)?.voiceChannelId;
-  const byName = [...detail.rooms].sort((a, b) =>
-    a.name.localeCompare(b.name, undefined, { numeric: true }),
-  );
-  const rooms = byName.map((room) => ({
-    voiceChannelId: room.voiceChannelId,
-    name: room.name,
-    initial: seedFor(room),
-    saved: room.tracks
-      .filter((track) => track.position >= room.currentIndex)
-      .slice(0, 100)
-      .map(toSnapshotTrack),
-  }));
+  const rooms = roomTabs(detail.rooms, detail.settings);
 
-  async function saveSettings(formData: FormData) {
+  async function saveSettings(changes: UpdateGuildSettingsInput): Promise<ActionResult> {
     'use server';
-    await requireUserOrRedirect(`/dashboard/servers/${guildId}`);
-
-    const djRoleRaw = formString(formData, 'djRoleId').trim();
-    // One textarea, one ID per line — `formString` reads a single value, so
-    // the splitting happens here rather than with repeated form fields.
-    const djUserIds = formString(formData, 'djUserIds')
-      .split(/[\s,]+/u)
-      .map((id) => id.trim())
-      .filter((id) => id !== '');
-    await data('updateGuildSettings', guildId, {
-      defaultVolume: formNumber(formData, 'defaultVolume'),
-      leaveOnEmptyAfter: formNumber(formData, 'leaveOnEmptyAfter'),
-      announceNowPlaying: formData.get('announceNowPlaying') === 'on',
-      stayConnected: formData.get('stayConnected') === 'on',
-      autoplayEnabled: formData.get('autoplayEnabled') === 'on',
-      djRoleId: djRoleRaw === '' ? null : djRoleRaw,
-      djUserIds,
-    });
-
-    revalidatePath(`/dashboard/servers/${guildId}`);
-    redirect(`/dashboard/servers/${guildId}?saved=1`);
+    try {
+      await requireUserOrRedirect(`/dashboard/servers/${guildId}`);
+      await data('updateGuildSettings', guildId, changes);
+      revalidatePath(`/dashboard/servers/${guildId}`);
+      return { status: 'success', message: 'Settings saved' };
+    } catch (error) {
+      unstable_rethrow(error);
+      return errorResult(error);
+    }
   }
 
   return (
@@ -143,7 +78,7 @@ export default async function ServerDetailPage({
               <Badge variant="success">Bot active</Badge>
               <AppLink
                 href={`/dashboard/analytics?guild=${detail.discordId}`}
-                className="text-song text-sm font-medium underline-offset-4 hover:underline"
+                className="text-song inline-flex min-h-11 items-center text-sm font-medium underline-offset-4 hover:underline"
               >
                 View analytics
               </AppLink>
@@ -164,110 +99,24 @@ export default async function ServerDetailPage({
       )}
 
       <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-2">
-        <Card>
+        <Card className="min-w-0">
           <CardHeader>
             <CardTitle>Settings</CardTitle>
             <CardDescription>Defaults applied whenever the bot joins voice.</CardDescription>
           </CardHeader>
           <CardContent>
-            {/* Server-action form: no client JS needed for settings writes. */}
-            <form action={saveSettings} className="flex flex-col gap-5">
-              <div className="grid gap-5 sm:grid-cols-2">
-                <div className="grid content-start gap-2">
-                  <Label htmlFor="defaultVolume">Default volume (%)</Label>
-                  <Input
-                    id="defaultVolume"
-                    name="defaultVolume"
-                    type="number"
-                    min={0}
-                    max={200}
-                    defaultValue={detail.settings.defaultVolume}
-                    required
-                  />
-                </div>
-                <div className="grid content-start gap-2">
-                  <Label htmlFor="leaveOnEmptyAfter">Auto-leave after (seconds)</Label>
-                  <Input
-                    id="leaveOnEmptyAfter"
-                    name="leaveOnEmptyAfter"
-                    type="number"
-                    min={60}
-                    max={3600}
-                    defaultValue={detail.settings.leaveOnEmptyAfter}
-                    required
-                  />
-                </div>
-              </div>
-
-              <div className="grid gap-2">
-                <Label htmlFor="djRoleId">DJ role ID</Label>
-                <Input
-                  id="djRoleId"
-                  name="djRoleId"
-                  type="text"
-                  inputMode="numeric"
-                  pattern="\d{17,20}"
-                  placeholder="Empty lets everyone control music"
-                  defaultValue={detail.settings.djRoleId ?? ''}
-                />
-                <p className="text-muted-foreground text-sm">
-                  Right-click a role in Discord, then Copy Role ID (developer mode required).
-                </p>
-              </div>
-
-              <div className="grid gap-2">
-                <Label htmlFor="djUserIds">DJ user IDs</Label>
-                <textarea
-                  id="djUserIds"
-                  name="djUserIds"
-                  rows={3}
-                  placeholder="One Discord user ID per line"
-                  defaultValue={detail.settings.djUserIds.join('\n')}
-                  className="border-input bg-card placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-ring/50 w-full rounded-lg border px-3 py-2 text-base outline-none focus-visible:ring-[3px] md:text-sm"
-                />
-                <p className="text-muted-foreground text-sm">
-                  Named DJs, for when you would rather not create a role. Like the DJ role, this
-                  only applies while they are in the voice channel the bot is playing in. Whoever
-                  starts the music always controls their own session and can share it with{' '}
-                  <Command>/dj add</Command>.
-                </p>
-              </div>
-
-              <div className="flex flex-col gap-4">
-                <SwitchField
-                  name="announceNowPlaying"
-                  label="Announce now playing"
-                  help="Posts each song in the text channel."
-                  defaultChecked={detail.settings.announceNowPlaying}
-                />
-                <SwitchField
-                  name="stayConnected"
-                  label="24/7 mode"
-                  help="Stay in voice and rejoin after restarts."
-                  defaultChecked={detail.settings.stayConnected}
-                />
-                <SwitchField
-                  name="autoplayEnabled"
-                  label="Smart autoplay"
-                  help="Continue with similar tracks when the queue ends."
-                  defaultChecked={detail.settings.autoplayEnabled}
-                />
-              </div>
-
-              <div className="flex flex-wrap items-center gap-4">
-                <PendingSubmitButton pendingLabel="Saving…">Save settings</PendingSubmitButton>
-                {query.saved === '1' && (
-                  <p role="status" className="text-muted-foreground text-sm">
-                    Settings saved.
-                  </p>
-                )}
-              </div>
-            </form>
+            <ServerSettings
+              key={detail.discordId}
+              guildId={detail.discordId}
+              settings={detail.settings}
+              djUsers={detail.djUsers}
+              save={saveSettings}
+            />
           </CardContent>
         </Card>
 
         {detail.players.length > 1 && (
-          <Card>
+          <Card className="min-w-0">
             <CardHeader>
               <CardTitle>Players</CardTitle>
               <CardDescription>

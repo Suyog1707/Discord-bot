@@ -5,11 +5,12 @@ import { AppLink } from '@/components/navigation/app-link';
 import { requireUserOrRedirect, withDiscordLink } from '@/lib/auth/session';
 import { data } from '@/lib/data';
 import { guildIconUrl } from '@/lib/discord/cdn';
-import { EmptyState, PageHeader } from '@/components/dashboard/page-header';
+import { PageHeader } from '@/components/dashboard/page-header';
 import { ServerIcon } from '@/components/dashboard/server-icon';
 import { InviteBotButton } from '@/components/dashboard/invite-bot-button';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { EmptyState } from '@/components/ui/empty-state';
 
 export const metadata: Metadata = { title: 'Servers' };
 export const dynamic = 'force-dynamic';
@@ -41,7 +42,7 @@ export default async function ServersPage() {
             return (
               <li
                 key={server.discordId}
-                className="bg-card flex flex-col justify-between gap-5 rounded-xl p-5"
+                className="bg-card flex min-w-0 flex-col justify-between gap-5 rounded-xl p-5"
               >
                 <div className="flex items-center gap-3.5">
                   <ServerIcon icon={icon} />
