@@ -2,6 +2,7 @@ import { isAppError } from '@discord-music/shared';
 import type { Metadata } from 'next';
 import { revalidatePath } from 'next/cache';
 import { notFound, unstable_rethrow } from 'next/navigation';
+import { cache } from 'react';
 
 import { PlaylistCover } from '@/components/dashboard/playlist-cover';
 import { PlaylistSongs } from '@/components/dashboard/playlist-songs';
@@ -14,13 +15,35 @@ import { errorResult, syncSuccessResult, type ActionResult } from '@/lib/action-
 import { requireUserOrRedirect } from '@/lib/auth/session';
 import { data } from '@/lib/data';
 import { loadPage } from '@/lib/load-page';
-import { parsePlaylistQuery } from '@/lib/playlist-sort';
+import { parsePlaylistQuery, type PlaylistSort } from '@/lib/playlist-sort';
 import { formatDuration } from '@/lib/utils';
 
-export const metadata: Metadata = { title: 'Playlist' };
 export const dynamic = 'force-dynamic';
 /** Its Spotify sync answers within 55 seconds; Vercel would stop it sooner. */
 export const maxDuration = 60;
+
+interface Props {
+  params: Promise<{ playlistId: string }>;
+  searchParams: Promise<{ q?: string | string[]; sort?: string | string[] }>;
+}
+
+/** Asked for once per request, though the title and the page both need it. */
+const getPage = cache((playlistId: string, q: string, sort: PlaylistSort) =>
+  loadPage(`/dashboard/playlists/${playlistId}`, () =>
+    data('getPlaylistPage', playlistId, { q, sort }),
+  ),
+);
+
+export async function generateMetadata({ params, searchParams }: Props): Promise<Metadata> {
+  const { playlistId } = await params;
+  const { q, sort } = parsePlaylistQuery(await searchParams);
+  try {
+    return { title: (await getPage(playlistId, q, sort)).playlist.name };
+  } catch {
+    // The page answers for it: a 404, a redirect to sign in, or an error.
+    return { title: 'Playlist' };
+  }
+}
 
 /** Run a change for the signed-in user; a failure comes back as a message. */
 async function change<T extends object>(path: string, run: () => Promise<T>) {
@@ -37,20 +60,14 @@ async function change<T extends object>(path: string, run: () => Promise<T>) {
   }
 }
 
-export default async function PlaylistDetailPage({
-  params,
-  searchParams,
-}: {
-  params: Promise<{ playlistId: string }>;
-  searchParams: Promise<{ q?: string | string[]; sort?: string | string[] }>;
-}) {
+export default async function PlaylistDetailPage({ params, searchParams }: Props) {
   const { playlistId } = await params;
   const path = `/dashboard/playlists/${playlistId}`;
   const query = parsePlaylistQuery(await searchParams);
 
   let page;
   try {
-    page = await loadPage(path, () => data('getPlaylistPage', playlistId, query));
+    page = await getPage(playlistId, query.q, query.sort);
   } catch (error) {
     if (isAppError(error) && error.statusCode === 404) notFound();
     throw error;
