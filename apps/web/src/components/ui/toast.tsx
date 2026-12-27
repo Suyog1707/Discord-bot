@@ -16,7 +16,10 @@ export type ToastTone = 'success' | 'error' | 'info';
 
 export interface ToastOptions {
   tone?: ToastTone | undefined;
-  action?: { label: string; onClick: () => void } | undefined;
+  /** `keyboard`: pressed with Enter or Space, so focus needs a new place. */
+  action?: { label: string; onClick: (keyboard: boolean) => void } | undefined;
+  /** Move focus to the action, when the button that led here has gone. */
+  takeFocus?: boolean | undefined;
   /** Milliseconds on screen, not counting paused time. */
   duration?: number | undefined;
 }
@@ -27,6 +30,7 @@ interface ToastItem {
   tone: ToastTone;
   action: ToastOptions['action'];
   duration: number;
+  takeFocus: boolean;
 }
 
 const MAX_TOASTS = 3;
@@ -58,6 +62,7 @@ function push(message: string, options: ToastOptions = {}): string {
     tone,
     action: options.action,
     duration: options.duration ?? fallback,
+    takeFocus: options.takeFocus ?? false,
   };
   setItems([...items, item].slice(-MAX_TOASTS));
   return id;
@@ -100,8 +105,13 @@ const ICONS = {
 };
 
 function ToastCard({ item, paused }: { item: ToastItem; paused: boolean }) {
-  const { id, message, tone, action, duration } = item;
+  const { id, message, tone, action, duration, takeFocus } = item;
   const remaining = useRef(duration);
+  const card = useRef<HTMLLIElement>(null);
+
+  useEffect(() => {
+    if (takeFocus) card.current?.querySelector('button')?.focus();
+  }, [takeFocus]);
 
   useEffect(() => {
     // setTimeout treats Infinity as 0; such a message stays until dismissed.
@@ -117,7 +127,10 @@ function ToastCard({ item, paused }: { item: ToastItem; paused: boolean }) {
   }, [id, paused]);
 
   return (
-    <li className="bg-popover text-popover-foreground ring-border pointer-events-auto flex items-center gap-3 rounded-xl py-2 pl-4 pr-2 shadow-lg shadow-black/20 ring-1">
+    <li
+      ref={card}
+      className="bg-popover text-popover-foreground ring-border pointer-events-auto flex items-center gap-3 rounded-xl py-2 pl-4 pr-2 shadow-lg shadow-black/20 ring-1"
+    >
       {ICONS[tone]}
       <p className="min-w-0 flex-1 break-words text-sm font-medium">{message}</p>
       {action && (
@@ -126,8 +139,9 @@ function ToastCard({ item, paused }: { item: ToastItem; paused: boolean }) {
           variant="outline"
           size="sm"
           className="pointer-coarse:h-11"
-          onClick={() => {
-            action.onClick();
+          onClick={(event) => {
+            // No pointer behind the click.
+            action.onClick(event.detail === 0);
             dismiss(id);
           }}
         >

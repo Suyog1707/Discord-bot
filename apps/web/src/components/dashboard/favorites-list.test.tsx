@@ -236,6 +236,61 @@ describe('removing a favorite', () => {
     expect(restore.mock.calls).toEqual([['id-Song 2'], ['id-Song 3']]);
   });
 
+  it('focuses the restored row after an Undo by keyboard, not by pointer', async () => {
+    setup(songs(1, 3));
+    press('Remove Song 2');
+    const undo = await screen.findByRole('button', { name: 'Undo' });
+    act(() => {
+      undo.focus();
+    });
+    fireEvent.click(undo);
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Remove Song 2' })).toHaveFocus();
+    });
+
+    press('Remove Song 1');
+    const pointer = await screen.findByRole('button', { name: 'Undo' });
+    act(() => {
+      pointer.focus();
+    });
+    fireEvent.click(pointer, { detail: 1 });
+    await waitFor(() => {
+      expect(rowTitles()).toHaveLength(3);
+    });
+    await act(() => new Promise((done) => setTimeout(done, 20)));
+    expect(document.body).toHaveFocus();
+  });
+
+  it('offers Undo again when it did not go through, with focus on it', async () => {
+    restore.mockResolvedValueOnce({
+      status: 'error',
+      message: 'Undo did not go through. Please try again.',
+    });
+    setup(songs(1, 2));
+    press('Remove Song 1');
+    const undo = await screen.findByRole('button', { name: 'Undo' });
+    act(() => {
+      undo.focus();
+    });
+    fireEvent.click(undo);
+    await screen.findAllByText('Undo did not go through. Please try again.');
+    expect(screen.getByRole('button', { name: 'Undo' })).toHaveFocus();
+    press('Undo');
+    await waitFor(() => {
+      expect(rowTitles()).toEqual(['Song 1', 'Song 2']);
+    });
+    expect(restore.mock.calls).toEqual([['token'], ['token']]);
+  });
+
+  it('offers no further Undo once it can no longer work', async () => {
+    restore.mockResolvedValue({ status: 'error', message: 'This can no longer be undone.' });
+    setup(songs(1, 2));
+    press('Remove Song 1');
+    fireEvent.click(await screen.findByRole('button', { name: 'Undo' }));
+    await screen.findAllByText('This can no longer be undone.');
+    expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull();
+  });
+
   it('offers no Undo without a token', async () => {
     takeOut.mockResolvedValue({ status: 'done', undoToken: null });
     setup(songs(1, 2));

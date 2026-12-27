@@ -57,6 +57,8 @@ export interface Removal<T> {
   confirm: (some?: readonly string[]) => void;
   /** Put rows back where they were. */
   restore: (some?: readonly T[]) => void;
+  /** Move focus to this row, unless the reader has put it somewhere meanwhile. */
+  focus: (row: T) => void;
 }
 
 interface Loaded<T, S extends string> {
@@ -164,6 +166,8 @@ export function useSongPages<T, S extends string = SongSort>({
     setLoadingMoreState(next);
   };
   const [announcement, setAnnouncement] = useState('');
+  /** The row the list should focus next; a new object each time. */
+  const [focusRow, setFocusRow] = useState<{ readonly key: string } | null>(null);
   /** Whether further pages were added to the first. */
   const extended = useRef(false);
   const alive = useRef(true);
@@ -423,6 +427,9 @@ export function useSongPages<T, S extends string = SongSort>({
         });
         if (!inPlace) latest.current.load(queryRef.current);
       },
+      focus: (row) => {
+        if (document.activeElement === document.body) setFocusRow({ key: keyOf(row) });
+      },
     };
   };
 
@@ -458,6 +465,7 @@ export function useSongPages<T, S extends string = SongSort>({
     loadingMore,
     failure,
     announcement,
+    focusRow,
     setQuery,
     loadMore: stableLoadMore,
     retry,
@@ -492,6 +500,7 @@ export async function removeWithUndo<T>({
   removedMessage,
   restoredMessage,
   duration,
+  onUndoAgain,
 }: {
   remove: (keys: readonly string[]) => Removal<T>;
   keys: readonly string[];
@@ -503,6 +512,8 @@ export async function removeWithUndo<T>({
   restoredMessage: string;
   /** How long the message and its Undo stay. */
   duration?: number | undefined;
+  /** Told the id of each further message with an Undo, after one that failed. */
+  onUndoAgain?: ((toastId: string) => void) | undefined;
 }): Promise<string | undefined> {
   const removal = remove(keys);
   const done: { items: readonly T[]; token: string | null }[] = [];
@@ -525,19 +536,40 @@ export async function removeWithUndo<T>({
   const undoable = done.filter(
     (part): part is { items: readonly T[]; token: string } => part.token !== null,
   );
-  const undo = async () => {
-    let failed: string | null = null;
-    for (const part of undoable) {
+  const undo = async (parts: typeof undoable, keyboard: boolean) => {
+    const failed: typeof undoable = [];
+    let message = '';
+    for (const part of parts) {
       const outcome = await attempt(() => restore(part.token));
-      if (outcome.status === 'error') failed = outcome.message;
-      else removal.restore(part.items);
+      if (outcome.status === 'error') {
+        failed.push(part);
+        message = outcome.message;
+      } else {
+        removal.restore(part.items);
+      }
     }
-    if (failed === null) toast.success(restoredMessage);
-    else toast.error(failed);
+    if (failed.length === 0) {
+      toast.success(restoredMessage);
+      const [first] = parts[0]?.items ?? [];
+      if (keyboard && first !== undefined) removal.focus(first);
+      return;
+    }
+    // Only a message that asks for another try gets a button for it: a full
+    // list or an Undo that ran out would fail again.
+    const again = /try again/iu.test(message);
+    const id = toast.error(message, {
+      takeFocus: keyboard,
+      ...(again && { action: undoAction(failed) }),
+    });
+    if (again) onUndoAgain?.(id);
   };
+  const undoAction = (parts: typeof undoable) => ({
+    label: 'Undo',
+    onClick: (keyboard: boolean) => void undo(parts, keyboard),
+  });
 
   return toast.success(removedMessage(done.reduce((sum, part) => sum + part.items.length, 0)), {
     duration,
-    ...(undoable.length > 0 && { action: { label: 'Undo', onClick: () => void undo() } }),
+    ...(undoable.length > 0 && { action: undoAction(undoable) }),
   });
 }

@@ -182,6 +182,22 @@ describe('removing a song', () => {
     expect(screen.getAllByRole('button', { name: 'Undo' })).toHaveLength(1);
   });
 
+  it('drops a repeated Undo once another song is removed', async () => {
+    restore.mockRejectedValue(new Error('offline'));
+    setup(songs(3));
+    press('Remove Song 1');
+    fireEvent.click(await screen.findByRole('button', { name: 'Undo' }));
+    await waitFor(() => {
+      expect(toasts()).toHaveLength(1);
+      expect(toasts()[0]).toMatch(/try again/i);
+    });
+    expect(screen.getAllByRole('button', { name: 'Undo' })).toHaveLength(1);
+    press('Remove Song 2');
+    await waitFor(() => {
+      expect(toasts()).toEqual(['Removed “Song 2”.']);
+    });
+  });
+
   it('keeps the earlier Undo when the next removal fails', async () => {
     setup(songs(3));
     press('Remove Song 1');

@@ -81,6 +81,14 @@ function Songs({ playlistId, fromSpotify, initial, initialQuery, takeOut, restor
       removedMessage: () => `Removed “${row.title}”.${note}`,
       restoredMessage: 'Back in the playlist.',
       duration: comesBack ? 10_000 : undefined,
+      onUndoAgain: (toastId) => {
+        // Another song was removed while the Undo was failing.
+        if (latestRemoval.get(playlistId)?.order === order) {
+          latestRemoval.set(playlistId, { order, toastId });
+        } else {
+          toast.dismiss(toastId);
+        }
+      },
     });
     if (id === undefined) return;
     const latest = latestRemoval.get(playlistId);

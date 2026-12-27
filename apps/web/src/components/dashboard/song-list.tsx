@@ -117,7 +117,10 @@ export function SongList<T, S extends string = SongSort>({
     setFocus({ key: neighbour === undefined ? null : keyOf(neighbour) });
   };
 
-  const { loadingMore } = pages;
+  const { loadingMore, focusRow } = pages;
+  useEffect(() => {
+    if (focusRow !== null) setFocus(focusRow);
+  }, [focusRow]);
   useEffect(() => {
     if (focus === null) return;
     if ('after' in focus) {
