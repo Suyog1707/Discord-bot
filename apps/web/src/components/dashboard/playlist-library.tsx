@@ -167,6 +167,8 @@ export function PlaylistLibrary({
               onClick={() => {
                 setSearched(true);
                 setQuery({ q: '' });
+                // This button is about to go.
+                root.current?.querySelector<HTMLElement>('input[type="search"]')?.focus();
               }}
             >
               Clear
@@ -177,7 +179,9 @@ export function PlaylistLibrary({
 
       {groups.map(({ folder, playlists: group }) => (
         <section key={folder ?? ''} className="flex flex-col gap-4">
-          {folder !== null && (
+          {folder === null ? (
+            <h2 className="sr-only">Your playlists</h2>
+          ) : (
             <h2 className="flex min-w-0 items-center gap-2.5 text-lg font-semibold tracking-tight">
               <FolderOpen aria-hidden className="text-muted-foreground size-5 shrink-0" />
               <span className="truncate">{folder}</span>

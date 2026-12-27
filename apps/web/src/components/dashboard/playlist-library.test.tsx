@@ -77,8 +77,16 @@ describe('the playlist library', () => {
     expect(window.location.search).toBe('?q=zzz&sort=name');
 
     fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+    expect(box()).toHaveFocus();
     expect(names()).toEqual(['Alpha', 'Beta']);
     expect(window.location.search).toBe('?sort=name');
+  });
+
+  it('gives playlists without a folder a heading of their own', () => {
+    setup([playlist('Alpha'), playlist('Beta', { folder: 'Chill' })]);
+    expect(
+      screen.getAllByRole('heading', { level: 2 }).map((heading) => heading.textContent),
+    ).toEqual(['Your playlists', 'Chill']);
   });
 
   it('follows Back to another query', () => {

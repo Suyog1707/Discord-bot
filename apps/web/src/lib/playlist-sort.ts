@@ -17,6 +17,9 @@ export const PLAYLIST_SORT_OPTIONS: readonly {
   { value: 'newest', label: 'Recently added' },
 ];
 
+/** Half of an emoji, or any other lone surrogate, which the database refuses. */
+const LONE_SURROGATE = /\p{Cs}/gu;
+
 /** A repeated parameter counts by its first value. */
 const first = (value: string | string[] | undefined): string =>
   (Array.isArray(value) ? value[0] : value) ?? '';
@@ -28,7 +31,8 @@ export function parsePlaylistQuery(params: {
 }): { q: string; sort: PlaylistSort } {
   const sort = first(params.sort);
   return {
-    q: first(params.q).trim().slice(0, SEARCH_MAX).trim(),
+    // The cut may fall inside an emoji; the half it leaves goes too.
+    q: first(params.q).trim().slice(0, SEARCH_MAX).replace(LONE_SURROGATE, '').trim(),
     sort: PLAYLIST_SORTS.find((one) => one === sort) ?? DEFAULT_PLAYLIST_SORT,
   };
 }

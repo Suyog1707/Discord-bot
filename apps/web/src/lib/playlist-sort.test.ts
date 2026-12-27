@@ -15,6 +15,10 @@ describe('parsePlaylistQuery', () => {
     expect(parsePlaylistQuery({ q: 'a'.repeat(500) }).q).toHaveLength(200);
   });
 
+  it('keeps no half of an emoji the cut fell inside', () => {
+    expect(parsePlaylistQuery({ q: `${'a'.repeat(199)}😀` }).q).toBe('a'.repeat(199));
+  });
+
   it('labels every sort', () => {
     expect(PLAYLIST_SORT_OPTIONS.map((option) => option.value)).toEqual([...PLAYLIST_SORTS]);
   });

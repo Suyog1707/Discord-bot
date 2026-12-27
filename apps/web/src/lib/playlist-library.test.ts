@@ -27,6 +27,10 @@ describe('the playlist library', () => {
     expect(parseLibraryQuery({ q: 'a'.repeat(300), sort: 'tracks' }).q).toHaveLength(200);
   });
 
+  it('keeps no half of an emoji the cut fell inside', () => {
+    expect(parseLibraryQuery({ q: `${'a'.repeat(199)}😀` }).q).toBe('a'.repeat(199));
+  });
+
   it('writes the address without the defaults', () => {
     expect(libraryUrl('/p', { q: '', sort: 'updated' })).toBe('/p');
     expect(libraryUrl('/p', { q: 'a b', sort: 'name' })).toBe('/p?q=a+b&sort=name');
