@@ -1,56 +1,52 @@
-import { History } from 'lucide-react';
 import type { Metadata } from 'next';
 import { revalidatePath } from 'next/cache';
+import { unstable_rethrow } from 'next/navigation';
 
+import { HistoryList } from '@/components/dashboard/history-list';
+import { PageHeader } from '@/components/dashboard/page-header';
+import { errorResult } from '@/lib/action-result';
 import { requireUserOrRedirect } from '@/lib/auth/session';
 import { data } from '@/lib/data';
-import { formatDuration } from '@/lib/utils';
-import { ClearHistoryButton } from '@/components/dashboard/clear-history-button';
-import { Command, EmptyState, PageHeader } from '@/components/dashboard/page-header';
-import { RemoveButton } from '@/components/dashboard/remove-button';
-import { TrackRow } from '@/components/dashboard/track-row';
+import { loadPage } from '@/lib/load-page';
+import { parseSongQuery } from '@/lib/song-sort';
 
 export const metadata: Metadata = { title: 'History' };
 export const dynamic = 'force-dynamic';
 
 const PATH = '/dashboard/history';
 
-/** Same-day plays show a clock, older ones a date — the usual "when" at a glance. */
-function formatPlayedAt(playedAt: Date): string {
-  const now = new Date();
-  const sameDay =
-    playedAt.getFullYear() === now.getFullYear() &&
-    playedAt.getMonth() === now.getMonth() &&
-    playedAt.getDate() === now.getDate();
-
-  return sameDay
-    ? playedAt.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
-    : playedAt.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+/** Run a change for the signed-in user and report it to the list. */
+async function change(run: () => Promise<unknown>) {
+  try {
+    await requireUserOrRedirect(PATH);
+    await run();
+    // The whole dashboard, so no cached page still shows a removed song.
+    revalidatePath('/dashboard', 'layout');
+    return { status: 'done' as const };
+  } catch (error) {
+    unstable_rethrow(error);
+    const result = errorResult(error);
+    return { status: 'error' as const, message: result.status === 'error' ? result.message : '' };
+  }
 }
 
-export default async function HistoryPage() {
-  await requireUserOrRedirect(PATH);
-  const [history, total] = await Promise.all([data('listHistory'), data('countHistory')]);
-  // The list is capped, and a cap nobody is told about reads as "this is all of
-  // it" — which would make the count above quietly wrong for a heavy listener.
-  const truncated = total > history.length;
+async function removeEntry(id: string) {
+  'use server';
+  return change(() => data('removeHistoryEntry', id));
+}
 
-  async function removeOne(formData: FormData) {
-    'use server';
-    await requireUserOrRedirect(PATH);
-    const historyId = formData.get('historyId');
-    if (typeof historyId === 'string' && historyId !== '') {
-      await data('removeHistoryEntry', historyId);
-    }
-    revalidatePath(PATH);
-  }
+async function clearAll() {
+  'use server';
+  return change(() => data('clearHistory'));
+}
 
-  async function removeAll() {
-    'use server';
-    await requireUserOrRedirect(PATH);
-    await data('clearHistory');
-    revalidatePath(PATH);
-  }
+export default async function HistoryPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ q?: string | string[]; sort?: string | string[] }>;
+}) {
+  const query = parseSongQuery(await searchParams);
+  const initial = await loadPage(PATH, () => data('pageHistory', query));
 
   return (
     <div className="flex flex-col gap-7">
@@ -58,50 +54,12 @@ export default async function HistoryPage() {
         title="History"
         description="Tracks you actually listened to. A play is listed once more than half of it has been heard, so skips and tracks that failed to stream never show up here."
       />
-
-      {history.length === 0 ? (
-        <EmptyState icon={History} title="Nothing listened to yet">
-          Play something in Discord with <Command>/play</Command>. Once a track passes its halfway
-          point it lands here.
-        </EmptyState>
-      ) : (
-        <section className="flex flex-col gap-3">
-          <div className="flex min-h-11 flex-wrap items-center justify-between gap-x-4 gap-y-2">
-            <p className="text-muted-foreground">
-              {truncated
-                ? `Newest ${String(history.length)} of ${String(total)} tracks listened to`
-                : `${String(total)} track${total === 1 ? '' : 's'} listened to`}
-            </p>
-            <ClearHistoryButton action={removeAll} count={total} />
-          </div>
-          <ol className="-mx-2">
-            {history.map((entry, index) => (
-              <TrackRow
-                key={entry.id}
-                lead={index + 1}
-                title={entry.title}
-                author={entry.author}
-                uri={entry.uri}
-                cover={entry.artworkUrl}
-                meta={
-                  <>
-                    <span title={entry.playedAt.toISOString()}>
-                      {formatPlayedAt(entry.playedAt)}
-                    </span>
-                    <span>{formatDuration(entry.durationMs)}</span>
-                  </>
-                }
-                action={
-                  <form action={removeOne}>
-                    <input type="hidden" name="historyId" value={entry.id} />
-                    <RemoveButton title={entry.title} />
-                  </form>
-                }
-              />
-            ))}
-          </ol>
-        </section>
-      )}
+      <HistoryList
+        initial={initial}
+        initialQuery={query}
+        removeEntry={removeEntry}
+        clearAll={clearAll}
+      />
     </div>
   );
 }

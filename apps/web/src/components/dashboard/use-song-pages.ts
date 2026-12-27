@@ -1,0 +1,518 @@
+'use client';
+
+/**
+ * Client state of a paged song list: the query, the rows loaded so far, and
+ * removals that can be taken back. The server renders the first page; search,
+ * sort and further pages come from the JSON API.
+ */
+import { unstable_rethrow, useSearchParams } from 'next/navigation';
+import { useCallback, useEffect, useRef, useState } from 'react';
+
+import type { ApiResponse } from '@discord-music/shared';
+
+import { toast } from '@/components/ui/toast';
+import { errorResult } from '@/lib/action-result';
+import { DEFAULT_SORT, parseSongQuery, type SongSort } from '@/lib/song-sort';
+
+export interface SongQuery {
+  readonly q: string;
+  readonly sort: SongSort;
+}
+
+export interface SongPage<T> {
+  readonly items: readonly T[];
+  readonly nextCursor: string | null;
+  readonly total?: number | undefined;
+}
+
+interface Failed {
+  readonly status: 'error';
+  readonly message: string;
+}
+/** What a removing server action reports. */
+export type TakeOutOutcome =
+  { readonly status: 'done'; readonly undoToken: string | null } | Failed;
+/** What a restoring or deleting server action reports. */
+export type ChangeOutcome = { readonly status: 'done' } | Failed;
+
+export interface Removal<T> {
+  readonly items: readonly T[];
+  /** The server deleted them: only answers already on their way may still list them. */
+  confirm: (some?: readonly string[]) => void;
+  /** Put rows back where they were. */
+  restore: (some?: readonly T[]) => void;
+}
+
+interface Loaded<T> {
+  readonly rows: readonly T[];
+  readonly nextCursor: string | null;
+  /** Songs matching the query. */
+  readonly total: number;
+  /** Songs in the whole list, once a load without a search has told us. */
+  readonly fullTotal: number | null;
+  readonly shown: SongQuery;
+  /** Which first-page load the rows came from; 0 for the server's. */
+  readonly load: number;
+}
+
+interface Failure {
+  readonly message: string;
+  readonly more: boolean;
+}
+
+const PAGE_SIZE = 50;
+
+/** How each mounted list is told that the server's songs changed behind its back. */
+const mounted = new Map<string, Set<() => void>>();
+
+const sameQuery = (a: SongQuery, b: SongQuery) => a.q === b.q && a.sort === b.sort;
+
+function urlQuery(): SongQuery {
+  return parseSongQuery(Object.fromEntries(new URLSearchParams(window.location.search)));
+}
+
+function params(query: SongQuery): URLSearchParams {
+  const search = new URLSearchParams();
+  if (query.q !== '') search.set('q', query.q);
+  if (query.sort !== DEFAULT_SORT) search.set('sort', query.sort);
+  return search;
+}
+
+function writeUrl(query: SongQuery): void {
+  const search = params(query).toString();
+  const path = window.location.pathname;
+  // `null` state, so Next keeps its own history entry and sees the new URL.
+  window.history.replaceState(null, '', search === '' ? path : `${path}?${search}`);
+}
+
+async function fetchPage<T>(url: string, signal: AbortSignal): Promise<SongPage<T>> {
+  let body: ApiResponse<SongPage<T>>;
+  try {
+    const response = await fetch(url, { signal });
+    body = (await response.json()) as ApiResponse<SongPage<T>>;
+  } catch {
+    throw new Error('Could not load your songs.');
+  }
+  if (!body.success) throw new Error(body.error.message);
+  return body.data;
+}
+
+export function useSongPages<T>({
+  endpoint,
+  keyOf,
+  initial,
+  initialQuery,
+}: {
+  endpoint: string;
+  /** Must be stable between renders. */
+  keyOf: (row: T) => string;
+  initial: SongPage<T>;
+  initialQuery: SongQuery;
+}) {
+  const [loaded, setLoaded] = useState<Loaded<T>>(() => ({
+    rows: initial.items,
+    nextCursor: initial.nextCursor,
+    total: initial.total ?? initial.items.length,
+    fullTotal: initialQuery.q === '' ? (initial.total ?? initial.items.length) : null,
+    shown: initialQuery,
+    load: 0,
+  }));
+  const current = useRef(loaded);
+  const commit = useCallback((change: (state: Loaded<T>) => Loaded<T>) => {
+    current.current = change(current.current);
+    setLoaded(current.current);
+  }, []);
+
+  const [query, setQueryState] = useState(initialQuery);
+  const queryRef = useRef(initialQuery);
+  const [pending, setPendingState] = useState(false);
+  const pendingRef = useRef(false);
+  const setPending = (next: boolean) => {
+    pendingRef.current = next;
+    setPendingState(next);
+  };
+  const [failure, setFailureState] = useState<Failure | null>(null);
+  const failureRef = useRef<Failure | null>(null);
+  const setFailure = (next: Failure | null) => {
+    failureRef.current = next;
+    setFailureState(next);
+  };
+  const [loadingMore, setLoadingMoreState] = useState(false);
+  const moreRef = useRef(false);
+  const setLoadingMore = (next: boolean) => {
+    moreRef.current = next;
+    setLoadingMoreState(next);
+  };
+  const [announcement, setAnnouncement] = useState('');
+  /** Whether further pages were added to the first. */
+  const extended = useRef(false);
+  const alive = useRef(true);
+
+  const controller = useRef<AbortController | null>(null);
+  /** Counts first-page loads, so late answers and old positions are recognised. */
+  const generation = useRef(0);
+  /** Server order of every row seen, to put a removed one back. */
+  const rank = useRef<Map<string, number> | null>(null);
+  rank.current ??= new Map(initial.items.map((row, index) => [keyOf(row), index]));
+  /** Removed keys, with the last generation whose answers may still list them. */
+  const removed = useRef(new Map<string, number>());
+
+  const visible = (items: readonly T[], at: number) =>
+    items.filter((row) => at > (removed.current.get(keyOf(row)) ?? -1));
+
+  const pageUrl = (of: SongQuery, cursor?: string) => {
+    const search = params(of);
+    if (cursor !== undefined) search.set('cursor', cursor);
+    search.set('limit', String(PAGE_SIZE));
+    return `${endpoint}?${search.toString()}`;
+  };
+
+  const load = (next: SongQuery) => {
+    controller.current?.abort();
+    const abort = new AbortController();
+    controller.current = abort;
+    const at = ++generation.current;
+    queryRef.current = next;
+    setQueryState(next);
+    setPending(true);
+    setFailure(null);
+    setLoadingMore(false);
+
+    fetchPage<T>(pageUrl(next), abort.signal).then(
+      (page) => {
+        if (at !== generation.current) return;
+        const rows = visible(page.items, at);
+        const total = (page.total ?? page.items.length) - (page.items.length - rows.length);
+        rank.current = new Map(rows.map((row, index) => [keyOf(row), index]));
+        commit((state) => ({
+          rows,
+          nextCursor: page.nextCursor,
+          total,
+          fullTotal: next.q === '' ? total : state.fullTotal,
+          shown: next,
+          load: at,
+        }));
+        extended.current = false;
+        setPending(false);
+        const noun = total === 1 ? 'song' : 'songs';
+        const verb = next.q === '' ? '' : total === 1 ? ' matches' : ' match';
+        setAnnouncement(`${String(total)} ${noun}${verb}`);
+      },
+      (cause: unknown) => {
+        if (at !== generation.current || abort.signal.aborted) return;
+        setPending(false);
+        setFailure({ message: (cause as Error).message, more: false });
+      },
+    );
+  };
+
+  const loadMore = () => {
+    const { nextCursor, shown } = current.current;
+    if (nextCursor === null || pendingRef.current || moreRef.current) return;
+    if (failureRef.current !== null) return;
+    const abort = new AbortController();
+    controller.current = abort;
+    setLoadingMore(true);
+    const at = generation.current;
+
+    fetchPage<T>(pageUrl(shown, nextCursor), abort.signal).then(
+      (page) => {
+        if (at !== generation.current || abort.signal.aborted) return;
+        setLoadingMore(false);
+        extended.current = true;
+        commit((state) => {
+          const seen = new Set(state.rows.map(keyOf));
+          const added = visible(page.items, at).filter((row) => !seen.has(keyOf(row)));
+          const ranks = rank.current ?? new Map<string, number>();
+          for (const row of added) ranks.set(keyOf(row), ranks.size);
+          return {
+            ...state,
+            rows: [...state.rows, ...added],
+            // A cursor that goes nowhere would be asked for again and again.
+            nextCursor:
+              added.length === 0 && page.nextCursor === nextCursor ? null : page.nextCursor,
+          };
+        });
+      },
+      (cause: unknown) => {
+        if (at !== generation.current || abort.signal.aborted) return;
+        setLoadingMore(false);
+        setFailure({ message: (cause as Error).message, more: true });
+      },
+    );
+  };
+
+  // Listeners and effects outlive renders, so they call the latest functions.
+  const latest = useRef({ load, loadMore });
+  latest.current = { load, loadMore };
+  const stableLoadMore = useCallback(() => {
+    latest.current.loadMore();
+  }, []);
+
+  const setQuery = (patch: Partial<SongQuery>) => {
+    const next = parseSongQuery({ ...queryRef.current, ...patch });
+    if (sameQuery(next, queryRef.current) && failureRef.current === null) return;
+    writeUrl(next);
+    load(next);
+  };
+
+  // The URL can differ from what was rendered: Back restores an older render,
+  // and a link to this page changes only the query.
+  const path = useRef<string | null>(null);
+  const searchParams = useSearchParams();
+  useEffect(() => {
+    path.current ??= window.location.pathname;
+    const follow = () => {
+      if (window.location.pathname !== path.current) return;
+      const next = urlQuery();
+      const dropped = pendingRef.current && controller.current?.signal.aborted === true;
+      if (!sameQuery(next, queryRef.current) || dropped) latest.current.load(next);
+    };
+    follow();
+    window.addEventListener('popstate', follow);
+    return () => {
+      window.removeEventListener('popstate', follow);
+    };
+  }, [searchParams]);
+
+  useEffect(() => {
+    alive.current = true;
+    const reload = () => {
+      latest.current.load(queryRef.current);
+    };
+    const lists = mounted.get(endpoint) ?? new Set();
+    mounted.set(endpoint, lists.add(reload));
+    return () => {
+      alive.current = false;
+      lists.delete(reload);
+      controller.current?.abort();
+      // The aborted page will not report back, and StrictMode mounts again.
+      setLoadingMore(false);
+    };
+    // `setLoadingMore` only writes a ref and state, so any render's will do.
+  }, [endpoint]);
+
+  // A later `initial` carries what changed elsewhere. It is taken over only
+  // when that cannot drop a loaded page or bring back a removed row.
+  const seenInitial = useRef(initial);
+  useEffect(() => {
+    if (seenInitial.current === initial) return;
+    seenInitial.current = initial;
+    const { shown } = current.current;
+    if (extended.current || moreRef.current || pendingRef.current) return;
+    if (failureRef.current !== null) return;
+    if (!sameQuery(initialQuery, shown) || !sameQuery(initialQuery, queryRef.current)) return;
+    if ([...removed.current.values()].includes(Infinity)) return;
+    // It lists a removed song: rendered before the removal, or the song is
+    // back. Only a fresh answer can tell. A load does not change `initial`, so
+    // this runs once for each.
+    if (initial.items.some((row) => removed.current.has(keyOf(row)))) {
+      latest.current.load(queryRef.current);
+      return;
+    }
+    const rows = visible(initial.items, ++generation.current);
+    const total = (initial.total ?? initial.items.length) - (initial.items.length - rows.length);
+    // When rows were only added at the end, as after a removal, the old
+    // positions still hold, so an Undo can put its row straight back.
+    const appended = current.current.rows.every((row, index) => {
+      const next = rows[index];
+      return next !== undefined && keyOf(next) === keyOf(row);
+    });
+    const ranks = appended
+      ? (rank.current ?? new Map<string, number>())
+      : new Map<string, number>();
+    for (const row of rows) if (!ranks.has(keyOf(row))) ranks.set(keyOf(row), ranks.size);
+    rank.current = ranks;
+    commit((state) => ({
+      ...state,
+      rows,
+      nextCursor: initial.nextCursor,
+      total,
+      fullTotal: shown.q === '' ? total : state.fullTotal,
+    }));
+    // Only a new `initial` starts this; the rest is read as it is then.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initial]);
+
+  /** The page was left and opened again: whatever list is there now asks again. */
+  const tellMounted = () => {
+    for (const reload of mounted.get(endpoint) ?? []) reload();
+  };
+
+  const remove = (keys: readonly string[]): Removal<T> => {
+    const gone = new Set(keys);
+    const items = current.current.rows.filter((row) => gone.has(keyOf(row)));
+    const at = current.current.load;
+    const started = generation.current;
+    const wasPending = pendingRef.current;
+    for (const key of keys) removed.current.set(key, Infinity);
+    const count = (
+      state: Loaded<T>,
+      rows: readonly T[],
+      change: number,
+      fullChange = change,
+    ): Loaded<T> => ({
+      ...state,
+      rows,
+      total: Math.max(state.total + change, 0),
+      fullTotal: state.fullTotal === null ? null : Math.max(state.fullTotal + fullChange, 0),
+    });
+    commit((state) =>
+      count(
+        state,
+        state.rows.filter((row) => !gone.has(keyOf(row))),
+        -items.length,
+      ),
+    );
+
+    return {
+      items,
+      confirm: (some = keys) => {
+        // Every key, or one with no row left would refuse later renders for good.
+        for (const key of some) removed.current.set(key, generation.current);
+        if (!alive.current) {
+          tellMounted();
+          return;
+        }
+        // A search that ran meanwhile may have counted these songs. Loaded
+        // further pages are worth more than that count.
+        const stale = wasPending || generation.current !== started;
+        if (stale && (pendingRef.current || !extended.current)) {
+          latest.current.load(queryRef.current);
+        }
+      },
+      restore: (some = items) => {
+        for (const row of some) removed.current.delete(keyOf(row));
+        if (!alive.current) {
+          tellMounted();
+          return;
+        }
+        // Positions mean nothing after another search, and a search still on
+        // its way may not list the rows: ask the server.
+        const inPlace =
+          at === current.current.load &&
+          !pendingRef.current &&
+          some.every((row) => rank.current?.has(keyOf(row)));
+        const order = (row: T) => rank.current?.get(keyOf(row)) ?? 0;
+        commit((state) => {
+          if (!inPlace) return count(state, state.rows, 0, some.length);
+          const seen = new Set(state.rows.map(keyOf));
+          const back = some.filter((row) => !seen.has(keyOf(row)));
+          const rows = [...state.rows, ...back].sort((a, b) => order(a) - order(b));
+          return count(state, rows, back.length);
+        });
+        if (!inPlace) latest.current.load(queryRef.current);
+      },
+    };
+  };
+
+  /** The whole list was deleted. */
+  const clear = () => {
+    controller.current?.abort();
+    generation.current += 1;
+    const next = { q: '', sort: queryRef.current.sort };
+    queryRef.current = next;
+    setQueryState(next);
+    writeUrl(next);
+    setPending(false);
+    setFailure(null);
+    setLoadingMore(false);
+    const load = generation.current;
+    commit(() => ({ rows: [], nextCursor: null, total: 0, fullTotal: 0, shown: next, load }));
+  };
+
+  const retry = () => {
+    if (failureRef.current?.more === true) {
+      setFailure(null);
+      loadMore();
+    } else {
+      load(queryRef.current);
+    }
+  };
+
+  return {
+    ...loaded,
+    query,
+    pending,
+    loadingMore,
+    failure,
+    announcement,
+    setQuery,
+    loadMore: stableLoadMore,
+    retry,
+    remove,
+    clear,
+  };
+}
+
+export type SongPages<T> = ReturnType<typeof useSongPages<T>>;
+
+/** Run a server action, turning a lost connection into an error outcome. */
+export async function attempt<TOutcome>(
+  action: () => Promise<TOutcome>,
+): Promise<TOutcome | Failed> {
+  try {
+    return await action();
+  } catch (error) {
+    unstable_rethrow(error);
+    const result = errorResult(error);
+    return { status: 'error', message: result.status === 'error' ? result.message : '' };
+  }
+}
+
+/** Remove rows at once, then offer to take it back for as long as the toast stays. */
+export async function removeWithUndo<T>({
+  remove,
+  keys,
+  keyOf,
+  chunkSize,
+  takeOut,
+  restore,
+  removedMessage,
+  restoredMessage,
+}: {
+  remove: (keys: readonly string[]) => Removal<T>;
+  keys: readonly string[];
+  keyOf: (row: T) => string;
+  chunkSize: number;
+  takeOut: (keys: string[]) => Promise<TakeOutOutcome>;
+  restore: (undoToken: string) => Promise<ChangeOutcome>;
+  removedMessage: (count: number) => string;
+  restoredMessage: string;
+}): Promise<void> {
+  const removal = remove(keys);
+  const done: { items: readonly T[]; token: string | null }[] = [];
+
+  for (let start = 0; start < keys.length; start += chunkSize) {
+    const chunk = keys.slice(start, start + chunkSize);
+    const outcome = await attempt(() => takeOut(chunk));
+    if (outcome.status === 'error') {
+      const gone = new Set(done.flatMap((part) => part.items));
+      removal.restore(removal.items.filter((row) => !gone.has(row)));
+      toast.error(outcome.message);
+      break;
+    }
+    const items = removal.items.filter((row) => chunk.includes(keyOf(row)));
+    removal.confirm(chunk);
+    done.push({ items, token: outcome.undoToken });
+  }
+  if (done.length === 0) return;
+
+  const undoable = done.filter(
+    (part): part is { items: readonly T[]; token: string } => part.token !== null,
+  );
+  const undo = async () => {
+    let failed: string | null = null;
+    for (const part of undoable) {
+      const outcome = await attempt(() => restore(part.token));
+      if (outcome.status === 'error') failed = outcome.message;
+      else removal.restore(part.items);
+    }
+    if (failed === null) toast.success(restoredMessage);
+    else toast.error(failed);
+  };
+
+  toast.success(removedMessage(done.reduce((sum, part) => sum + part.items.length, 0)), {
+    ...(undoable.length > 0 && { action: { label: 'Undo', onClick: () => void undo() } }),
+  });
+}
