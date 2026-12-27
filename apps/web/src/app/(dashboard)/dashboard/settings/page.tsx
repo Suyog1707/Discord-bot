@@ -1,63 +1,87 @@
+import { ErrorCode, isAppError } from '@discord-music/shared';
 import type { Metadata } from 'next';
 import { revalidatePath } from 'next/cache';
+import { unstable_rethrow } from 'next/navigation';
 
+import { SignOutButton } from '@/components/auth/sign-out-button';
+import { SessionList, SpotifyConnection } from '@/components/dashboard/account-settings';
+import { PageHeader } from '@/components/dashboard/page-header';
+import { ThemePicker } from '@/components/theme/theme-toggle';
+import { AutoSaveSwitch } from '@/components/ui/auto-save-switch';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { LocalDate } from '@/components/ui/local-date';
+import { type ActionResult, errorResult } from '@/lib/action-result';
 import { requireUserOrRedirect } from '@/lib/auth/session';
 import { data } from '@/lib/data';
-import { formString } from '@/lib/forms';
-import { SignOutButton } from '@/components/auth/sign-out-button';
-import { PageHeader } from '@/components/dashboard/page-header';
-import { PendingSubmitButton } from '@/components/dashboard/pending-submit-button';
-import { SwitchField } from '@/components/dashboard/switch-field';
-import { ThemePicker } from '@/components/theme/theme-toggle';
-import { describeDevice } from '@/lib/device';
-import { Badge } from '@/components/ui/badge';
-import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { loadPage } from '@/lib/load-page';
 
 export const metadata: Metadata = { title: 'Settings' };
 export const dynamic = 'force-dynamic';
+
+const PATH = '/dashboard/settings';
+
+/** What the linked account lets us read, in words. `null` when neither. */
+function readAccess(scopes: readonly string[]): string | null {
+  const playlists = scopes.includes('playlist-read-private');
+  const liked = scopes.includes('user-library-read');
+  if (playlists && liked) return 'Can read your playlists and liked songs';
+  if (playlists) return 'Can read your playlists';
+  return liked ? 'Can read your liked songs' : null;
+}
+
+/** Runs one change for a server action and reports how it went. */
+async function change(run: () => Promise<unknown>, message: string): Promise<ActionResult> {
+  try {
+    await requireUserOrRedirect(PATH);
+    await run();
+    revalidatePath(PATH);
+    return { status: 'success', message };
+  } catch (error) {
+    unstable_rethrow(error);
+    return errorResult(error);
+  }
+}
 
 export default async function AccountSettingsPage({
   searchParams,
 }: {
   searchParams: Promise<{ spotify?: string }>;
 }) {
-  await requireUserOrRedirect('/dashboard/settings');
-  const [profile, sessions, spotify, spotifyConfigured, params] = await Promise.all([
-    data('getProfile'),
-    data('listSessions'),
-    data('getSpotifyStatus'),
-    data('isSpotifyConfigured'),
-    searchParams,
-  ]);
-  const spotifyOutcome = params.spotify;
+  const [{ profile, sessions, spotify, spotifyConfigured }, { spotify: outcome }] =
+    await Promise.all([loadPage(PATH, () => data('getSettingsPage')), searchParams]);
+  const account = [spotify.country, readAccess(spotify.scopes)]
+    .filter((part) => part !== null)
+    .join(' · ');
 
-  async function unlinkSpotify() {
+  async function disconnect() {
     'use server';
-    await requireUserOrRedirect('/dashboard/settings');
-    await data('disconnectSpotify');
-    revalidatePath('/dashboard/settings');
+    return change(() => data('disconnectSpotify'), 'Spotify disconnected');
   }
 
-  async function toggleAutoplayOptIn(formData: FormData) {
+  async function saveAutoplay(optIn: boolean) {
     'use server';
-    await requireUserOrRedirect('/dashboard/settings');
-    await data('setSpotifyAutoplayOptIn', formData.get('optIn') === 'on');
-    revalidatePath('/dashboard/settings');
+    return change(
+      () => data('setSpotifyAutoplayOptIn', optIn),
+      optIn ? 'Autoplay now uses your Spotify' : 'Autoplay no longer uses your Spotify',
+    );
   }
 
-  async function revokeOne(formData: FormData) {
+  async function revoke(sessionId: string) {
     'use server';
-    await requireUserOrRedirect('/dashboard/settings');
-    await data('revokeSession', formString(formData, 'sessionId'));
-    revalidatePath('/dashboard/settings');
+    return change(
+      () =>
+        data('revokeSession', sessionId).catch((error: unknown) => {
+          // Already revoked elsewhere: reload so the stale row goes.
+          if (isAppError(error) && error.code === ErrorCode.NOT_FOUND) revalidatePath(PATH);
+          throw error;
+        }),
+      'Device signed out',
+    );
   }
 
   async function revokeOthers() {
     'use server';
-    await requireUserOrRedirect('/dashboard/settings');
-    await data('revokeOtherSessions');
-    revalidatePath('/dashboard/settings');
+    return change(() => data('revokeOtherSessions'), 'Other devices signed out');
   }
 
   return (
@@ -66,153 +90,130 @@ export default async function AccountSettingsPage({
         title="Account settings"
         description="Your profile, theme, Spotify link and active sessions."
       >
-        {/* The sidebar has it on wide screens. */}
-        <div className="md:hidden">
+        {/* From 640px the sidebar has it. */}
+        <div className="sm:hidden">
           <SignOutButton />
         </div>
       </PageHeader>
 
       <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-2">
-        <Card>
-          <CardHeader>
-            <CardTitle>Profile</CardTitle>
-            <CardDescription>Synced from Discord at each sign-in.</CardDescription>
-          </CardHeader>
-          <CardContent>
-            <dl className="grid gap-4 sm:grid-cols-2">
-              {[
-                ['Username', profile.globalName ?? profile.username],
-                ['Email', profile.email ?? 'Not shared'],
-                ['Discord ID', profile.discordId],
-                ['Member since', profile.createdAt.toLocaleDateString()],
-              ].map(([label, value]) => (
-                <div key={label} className="min-w-0">
-                  <dt className="text-muted-foreground text-sm">{label}</dt>
-                  <dd className="break-words font-medium">{value}</dd>
-                </div>
-              ))}
-            </dl>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader>
-            <CardTitle>Theme</CardTitle>
-            <CardDescription>Remembered on this device.</CardDescription>
-          </CardHeader>
-          <CardContent>
-            <ThemePicker />
-          </CardContent>
-        </Card>
-      </div>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>Spotify</CardTitle>
-          <CardDescription>
-            Link your Spotify account to import playlists, albums and Liked Songs.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="flex flex-col items-start gap-5">
-          {spotifyOutcome === 'linked' && <p role="status">Spotify account linked.</p>}
-          {(spotifyOutcome === 'denied' ||
-            spotifyOutcome === 'invalid' ||
-            spotifyOutcome === 'failed') && (
-            <p role="alert" className="text-destructive">
-              Spotify linking did not complete. Please try again.
-            </p>
-          )}
-          {!spotifyConfigured ? (
-            <p className="text-muted-foreground">
-              Spotify integration is not configured on this deployment (SPOTIFY_CLIENT_ID /
-              SPOTIFY_CLIENT_SECRET).
-            </p>
-          ) : spotify.linked ? (
-            <>
-              <div className="flex w-full flex-wrap items-center justify-between gap-3">
+        <div className="flex min-w-0 flex-col gap-6">
+          <Card>
+            <CardHeader>
+              <CardTitle role="heading" aria-level={2}>
+                Profile
+              </CardTitle>
+              <CardDescription>Synced from Discord at each sign-in.</CardDescription>
+            </CardHeader>
+            <CardContent>
+              {/* Columns wide enough that a Discord ID stays in one piece. */}
+              <dl className="grid grid-cols-[repeat(auto-fit,minmax(min(11.5rem,100%),1fr))] gap-4">
                 <div className="min-w-0">
-                  <p className="font-medium">{spotify.displayName ?? spotify.spotifyId}</p>
-                  <p className="text-muted-foreground break-words text-sm">
-                    {spotify.country !== null ? `${spotify.country}, ` : ''}
-                    scopes: {spotify.scopes.join(', ')}
-                  </p>
+                  <dt className="text-muted-foreground text-sm">Username</dt>
+                  <dd className="wrap-anywhere font-medium">
+                    {profile.globalName ?? profile.username}
+                  </dd>
                 </div>
-                <form action={unlinkSpotify}>
-                  <PendingSubmitButton
-                    variant="destructive"
-                    size="sm"
-                    pendingLabel="Disconnecting…"
-                  >
-                    Disconnect
-                  </PendingSubmitButton>
-                </form>
-              </div>
-              <form action={toggleAutoplayOptIn} className="flex flex-col items-start gap-4">
-                <SwitchField
-                  name="optIn"
-                  label="Use my Spotify for autoplay"
-                  help="Lets the bot treat your playlists and Liked Songs as music you already like, and pick new songs in the same taste, but only in voice channels you are actually sitting in. Turn this off to keep Spotify linked for playback alone."
-                  defaultChecked={spotify.autoplayOptIn}
-                />
-                <PendingSubmitButton size="sm" variant="secondary" pendingLabel="Saving…">
-                  Save preference
-                </PendingSubmitButton>
-              </form>
-            </>
-          ) : (
-            <Button asChild>
-              <a href="/api/spotify/authorize">Connect Spotify</a>
-            </Button>
-          )}
-        </CardContent>
-      </Card>
+                <div className="min-w-0">
+                  <dt className="text-muted-foreground text-sm">Discord ID</dt>
+                  <dd className="wrap-anywhere font-medium">{profile.discordId}</dd>
+                </div>
+                <div className="col-span-full min-w-0">
+                  <dt className="text-muted-foreground text-sm">Email</dt>
+                  <dd className="wrap-anywhere font-medium">{profile.email ?? 'Not shared'}</dd>
+                </div>
+                <div className="min-w-0">
+                  <dt className="text-muted-foreground text-sm">Member since</dt>
+                  <dd className="font-medium">
+                    <LocalDate date={profile.createdAt} />
+                  </dd>
+                </div>
+              </dl>
+            </CardContent>
+          </Card>
 
-      <Card>
-        <CardHeader>
-          <CardTitle>Active sessions</CardTitle>
-          <CardDescription>
-            Signed-in devices. Revoke anything you do not recognise.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="flex flex-col items-start gap-5">
-          <ul className="flex w-full flex-col gap-4">
-            {sessions.map((session) => (
-              <li key={session.id} className="flex items-center justify-between gap-3">
-                <span className="min-w-0">
-                  <span
-                    className="block truncate font-medium"
-                    title={session.userAgent ?? undefined}
-                  >
-                    {describeDevice(session.userAgent)}
-                  </span>
-                  <span className="text-muted-foreground block text-sm">
-                    {session.ipAddress ?? 'Unknown IP'}, signed in{' '}
-                    {session.createdAt.toLocaleString()}
-                  </span>
-                </span>
-                {session.current ? (
-                  <Badge variant="success">This device</Badge>
-                ) : (
-                  <form action={revokeOne}>
-                    <input type="hidden" name="sessionId" value={session.id} />
-                    <PendingSubmitButton size="sm" variant="outline" pendingLabel="Revoking…">
-                      Revoke
-                    </PendingSubmitButton>
-                  </form>
+          <Card>
+            <CardHeader>
+              <CardTitle role="heading" aria-level={2}>
+                Spotify
+              </CardTitle>
+              <CardDescription>
+                Link your Spotify account to import playlists, albums and Liked Songs.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="flex flex-col items-start gap-5">
+              {outcome === 'linked' && spotify.linked && (
+                <p role="status">Spotify account linked.</p>
+              )}
+              {(outcome === 'denied' || outcome === 'invalid' || outcome === 'failed') && (
+                <p role="alert" className="text-destructive">
+                  Spotify linking did not complete. Please try again.
+                </p>
+              )}
+              {!spotifyConfigured ? (
+                <p className="text-muted-foreground">
+                  Spotify linking is not available on this site yet.
+                </p>
+              ) : (
+                <SpotifyConnection
+                  linked={spotify.linked}
+                  name={spotify.displayName ?? spotify.spotifyId}
+                  account={account}
+                  disconnect={disconnect}
+                >
+                  <AutoSaveSwitch
+                    label="Use my Spotify for autoplay"
+                    help="Lets the bot treat your playlists and Liked Songs as music you already like, and pick new songs in the same taste, but only in voice channels you are actually sitting in. Turn this off to keep Spotify linked for playback alone."
+                    defaultChecked={spotify.autoplayOptIn}
+                    save={saveAutoplay}
+                  />
+                </SpotifyConnection>
+              )}
+            </CardContent>
+          </Card>
+        </div>
+
+        <div className="flex min-w-0 flex-col gap-6">
+          <Card>
+            <CardHeader>
+              <CardTitle role="heading" aria-level={2}>
+                Theme
+              </CardTitle>
+              <CardDescription>Remembered on this device.</CardDescription>
+            </CardHeader>
+            <CardContent>
+              <ThemePicker />
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle role="heading" aria-level={2}>
+                Active sessions
+              </CardTitle>
+              <CardDescription>
+                Signed-in devices. Revoke anything you do not recognise.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="flex flex-col items-start gap-5">
+              <SessionList
+                sessions={sessions.map(
+                  ({ id, current, browser, system, location, signedInAt }) => ({
+                    id,
+                    current,
+                    browser,
+                    system,
+                    location,
+                    signedInAt,
+                  }),
                 )}
-              </li>
-            ))}
-          </ul>
-
-          {sessions.some((session) => !session.current) && (
-            <form action={revokeOthers}>
-              <PendingSubmitButton variant="destructive" size="sm" pendingLabel="Signing out…">
-                Sign out all other devices
-              </PendingSubmitButton>
-            </form>
-          )}
-        </CardContent>
-      </Card>
+                revoke={revoke}
+                revokeOthers={revokeOthers}
+              />
+            </CardContent>
+          </Card>
+        </div>
+      </div>
     </div>
   );
 }
