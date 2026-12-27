@@ -51,7 +51,8 @@ env AUTH_TEST_DATABASE_URL="$test_db_url" HAND_OVER_TEST_REDIS_URL="$test_redis_
   pnpm --filter @discord-music/web exec vitest run \
   src/lib/auth/adapter.integration.test.ts src/lib/interactions/hand-over.test.ts \
   src/lib/services/playlist-sync.integration.test.ts \
-  src/lib/services/playlist-callers.integration.test.ts --maxWorkers=2
+  src/lib/services/playlist-callers.integration.test.ts \
+  src/lib/services/lock-and-repair.integration.test.ts --maxWorkers=2
 
 # Install Chromium once with: pnpm --filter @discord-music/web exec playwright install chromium
 # Inert test secrets below are not credentials for any running deployment.

@@ -25,7 +25,12 @@ import {
 } from '@discord-music/shared';
 import { Prisma, type Playlist, type PrismaClient } from '@prisma/client';
 
-import { isLockTimeoutError, isUniqueConstraintError } from './client.js';
+import {
+  isLockTimeoutError,
+  isUniqueConstraintError,
+  limitLockWait,
+  TRANSACTION_LIMITS,
+} from './client.js';
 
 export interface SpotifyPlaylistInput {
   /** Internal user id of the owner. */
@@ -74,19 +79,6 @@ export interface SyncPlan {
 
 /** Moves rows clear of the live range, so no step breaks (playlistId, position). */
 const SHIFT_OFFSET = 1_000_000;
-/** A web request has to end inside 55 seconds. */
-const TRANSACTION = { maxWait: 3_000, timeout: 15_000 } as const;
-
-/**
- * The transaction timeout does not interrupt a query waiting for a lock, so
- * Postgres has to give up by itself. One row lock can mean two waits in a row,
- * each with its own `lock_timeout`; the statement timeout bounds their sum. A
- * sync takes two locks, and both waits have to fit in the transaction.
- */
-const limitLockWait = (tx: Prisma.TransactionClient) =>
-  tx.$executeRaw`SELECT set_config('lock_timeout', '5s', true),
-    set_config('statement_timeout', '6s', true)`;
-
 const busy = (cause: unknown): ConflictError =>
   new ConflictError('This playlist is being synced. Try again in a moment.', { cause });
 
@@ -393,7 +385,7 @@ export async function syncPlaylistFromSpotify(
       if (existing !== undefined) return resyncPlaylist(tx, existing.id, input);
       if (input.playlistId !== undefined) throw new NotFoundError('Playlist not found.');
       return importPlaylist(tx, input);
-    }, TRANSACTION);
+    }, TRANSACTION_LIMITS);
   } catch (error) {
     if (isLockTimeoutError(error)) throw busy(error);
     if (isUniqueConstraintError(error)) {
@@ -429,7 +421,7 @@ export async function syncedPlaylistIfCurrent(
     [row] = await db.$transaction(async (tx) => {
       await limitLockWait(tx);
       return tx.$queryRaw<{ id: string; name: string; trackCount: number }[]>(update);
-    }, TRANSACTION);
+    }, TRANSACTION_LIMITS);
   } catch (error) {
     if (isLockTimeoutError(error)) throw busy(error);
     throw error;
@@ -469,7 +461,7 @@ export async function editPlaylistTracks<T>(
       const result = await edit(tx, playlist);
       await tx.playlist.update({ where: { id: playlistId }, data: { spotifySnapshotId: null } });
       return result;
-    }, TRANSACTION);
+    }, TRANSACTION_LIMITS);
   } catch (error) {
     if (isLockTimeoutError(error)) throw busy(error);
     throw error;

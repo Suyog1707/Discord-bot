@@ -5,6 +5,7 @@
  * reload opens a fresh connection pool until Postgres refuses new connections.
  * Caching on `globalThis` keeps exactly one client per process.
  */
+import { ConflictError } from '@discord-music/shared';
 import { Prisma, PrismaClient } from '@prisma/client';
 
 export interface CreatePrismaClientOptions {
@@ -71,20 +72,47 @@ export async function pingDatabase(client: PrismaClient): Promise<boolean> {
   }
 }
 
+/** A web request has to end inside 55 seconds. */
+export const TRANSACTION_LIMITS = { maxWait: 3_000, timeout: 15_000 } as const;
+
+/**
+ * The transaction timeout does not interrupt a query waiting for a lock, so
+ * Postgres has to give up by itself. One row lock can mean two waits in a row,
+ * each with its own `lock_timeout`; the statement timeout bounds their sum. A
+ * sync takes two locks, and both waits have to fit in the transaction.
+ */
+export async function limitLockWait(tx: Prisma.TransactionClient): Promise<void> {
+  await tx.$queryRaw`SELECT set_config('lock_timeout', '5s', true),
+    set_config('statement_timeout', '6s', true)`;
+}
+
 /**
  * Run a check and the write that depends on it, one at a time per user, so two
  * at once cannot both pass a per-user limit. The dashboard's undo locks the
  * same row. The lock does not hold up rows that only refer to the user.
  */
-export function withUserLock<T>(
+export async function withUserLock<T>(
   client: PrismaClient,
   userId: string,
   run: (tx: Prisma.TransactionClient) => Promise<T>,
 ): Promise<T> {
-  return client.$transaction(async (tx) => {
-    await tx.$queryRaw(Prisma.sql`SELECT id FROM users WHERE id = ${userId} FOR NO KEY UPDATE`);
-    return run(tx);
-  });
+  try {
+    return await client.$transaction(async (tx) => {
+      await limitLockWait(tx);
+      await tx.$queryRaw(Prisma.sql`SELECT id FROM users WHERE id = ${userId} FOR NO KEY UPDATE`);
+      return run(tx);
+    }, TRANSACTION_LIMITS);
+  } catch (error) {
+    if (isLockTimeoutError(error)) {
+      throw new ConflictError(
+        'Another change of yours is still being saved. Try again in a moment.',
+        {
+          cause: error,
+        },
+      );
+    }
+    throw error;
+  }
 }
 
 /** Prisma's "unique constraint violated" error. */
