@@ -138,7 +138,9 @@ export default async function AccountSettingsPage({
                 Spotify
               </CardTitle>
               <CardDescription>
-                Link your Spotify account to import playlists, albums and Liked Songs.
+                {spotify.linked
+                  ? 'Your account is linked, so you can import your playlists and Liked Songs.'
+                  : 'Link your Spotify account to import playlists and Liked Songs.'}
               </CardDescription>
             </CardHeader>
             <CardContent className="flex flex-col items-start gap-5">
