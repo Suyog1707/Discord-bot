@@ -26,7 +26,7 @@ import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/ui/empty-state';
 import { SearchInput } from '@/components/ui/search-input';
 import { Select } from '@/components/ui/select';
-import { SONG_SORT_OPTIONS, type SongSort } from '@/lib/song-sort';
+import type { SongSort } from '@/lib/song-sort';
 import { cn } from '@/lib/utils';
 
 /** Pass these on to the `TrackRow`. */
@@ -76,7 +76,7 @@ const PLACED_CLASS = cn('absolute left-0 top-0 w-full', ROW_CLASS);
 const rowHeight = () => (typeof window !== 'undefined' && window.innerWidth < 768 ? 76 : 60);
 const subscribe = () => () => undefined;
 
-export function SongList<T>({
+export function SongList<T, S extends string = SongSort>({
   pages,
   keyOf,
   searchLabel,
@@ -86,7 +86,7 @@ export function SongList<T>({
   note,
   renderRow,
 }: {
-  pages: SongPages<T>;
+  pages: SongPages<T, S>;
   /** Must be stable between renders. */
   keyOf: (row: T) => string;
   searchLabel: string;
@@ -186,10 +186,10 @@ export function SongList<T>({
             />
             <Select
               aria-label="Sort"
-              options={SONG_SORT_OPTIONS}
+              options={pages.sortOptions}
               value={query.sort}
               onValueChange={(sort) => {
-                pages.setQuery({ sort: sort as SongSort });
+                pages.setQuery({ sort: sort as S });
               }}
               className="w-full sm:w-48"
             />
@@ -272,13 +272,13 @@ function LoadError({ message, retry }: { message: string; retry: (keyboard: bool
   );
 }
 
-function Rows<T>({
+function Rows<T, S extends string>({
   pages,
   keyOf,
   wanted,
   renderRow,
 }: {
-  pages: SongPages<T>;
+  pages: SongPages<T, S>;
   keyOf: (row: T) => string;
   /** A row about to be focused, which must be drawn however far away it is. */
   wanted: string | null;

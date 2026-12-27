@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { StrictMode } from 'react';
 import { hydrateRoot } from 'react-dom/client';
 import { renderToString } from 'react-dom/server';
@@ -14,7 +14,12 @@ import {
   setUpList,
   tearDownList,
 } from './song-list.test-utils';
-import type { ChangeOutcome, TakeOutOutcome } from './use-song-pages';
+import {
+  useSongPages,
+  type ChangeOutcome,
+  type SortSet,
+  type TakeOutOutcome,
+} from './use-song-pages';
 
 import { Toaster } from '@/components/ui/toast';
 
@@ -535,5 +540,88 @@ describe('StrictMode', () => {
       expect(rowTitles()).toHaveLength(6);
     });
     expect(screen.queryByText(/Loading more/u)).toBeNull();
+  });
+});
+
+describe('a list with sorts of its own', () => {
+  const sorts: SortSet<'first' | 'last'> = {
+    parse: ({ q, sort }) => ({ q: q ?? '', sort: sort === 'last' ? 'last' : 'first' }),
+    defaultSort: 'first',
+    options: [
+      { value: 'first', label: 'First' },
+      { value: 'last', label: 'Last' },
+    ],
+  };
+  const keyOfRow = (row: FavoriteRow) => row.id;
+
+  it('takes its options, URL and default from them', () => {
+    fetchMock.mockImplementation(() => answer(page([])));
+    const initial = page(songs(1, 2));
+    const initialQuery = { q: '', sort: 'first' as const };
+    const { result } = renderHook(() =>
+      useSongPages({ endpoint: '/api/x', keyOf: keyOfRow, initial, initialQuery, sorts }),
+    );
+    expect(result.current.sortOptions).toBe(sorts.options);
+    act(() => {
+      result.current.setQuery({ sort: 'last' });
+    });
+    expect(window.location.search).toBe('?sort=last');
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/x?sort=last&limit=50');
+    act(() => {
+      result.current.setQuery({ sort: 'first' });
+    });
+    expect(window.location.search).toBe('');
+    expect(fetchMock.mock.calls[1]?.[0]).toBe('/api/x?limit=50');
+  });
+});
+
+describe('a list remounted with a new key', () => {
+  it('starts from the fresh songs, whatever it had loaded or removed', async () => {
+    fetchMock.mockImplementation(() => answer({ items: songs(4, 2), nextCursor: null }));
+    const view = (key: string, items: readonly FavoriteRow[], nextCursor: string | null) => (
+      <FavoritesList
+        key={key}
+        initial={{ items, nextCursor, total: items.length }}
+        initialQuery={{ q: '', sort: 'newest' }}
+        takeOut={takeOut}
+        restore={restore}
+      />
+    );
+    const { rerender } = render(view('a', songs(1, 3), 'next'));
+    await waitFor(() => {
+      expect(rowTitles()).toHaveLength(5);
+    });
+    press('Remove Song 1');
+    rerender(view('b', songs(1, 2), null));
+    expect(rowTitles()).toEqual(['Song 1', 'Song 2']);
+  });
+});
+
+describe('further pages that repeat songs', () => {
+  it('keeps going while the cursor moves', async () => {
+    fetchMock.mockImplementation((url) =>
+      url.includes('cursor=a')
+        ? answer({ items: songs(1, 3), nextCursor: 'b' })
+        : answer({ items: songs(4, 2), nextCursor: null }),
+    );
+    setup(songs(1, 3), { nextCursor: 'a', total: 5 });
+    await waitFor(() => {
+      expect(rowTitles()).toEqual(['Song 1', 'Song 2', 'Song 3', 'Song 4', 'Song 5']);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('stops when the cursor does not move', async () => {
+    fetchMock.mockImplementation(() => answer({ items: songs(1, 3), nextCursor: 'a' }));
+    setup(songs(1, 3), { nextCursor: 'a', total: 5 });
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/Loading more/u)).toBeNull();
+    expect(rowTitles()).toHaveLength(3);
   });
 });

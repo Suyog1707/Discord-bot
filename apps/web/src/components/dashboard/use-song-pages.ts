@@ -12,12 +12,28 @@ import type { ApiResponse } from '@discord-music/shared';
 
 import { toast } from '@/components/ui/toast';
 import { errorResult } from '@/lib/action-result';
-import { DEFAULT_SORT, parseSongQuery, type SongSort } from '@/lib/song-sort';
+import { DEFAULT_SORT, parseSongQuery, SONG_SORT_OPTIONS, type SongSort } from '@/lib/song-sort';
 
-export interface SongQuery {
+export interface SongQuery<S extends string = SongSort> {
   readonly q: string;
-  readonly sort: SongSort;
+  readonly sort: S;
 }
+
+/** The orders a list can be shown in. */
+export interface SortSet<S extends string> {
+  readonly parse: (params: {
+    readonly q?: string | undefined;
+    readonly sort?: string | undefined;
+  }) => SongQuery<S>;
+  readonly defaultSort: S;
+  readonly options: readonly { readonly value: S; readonly label: string }[];
+}
+
+const SONG_SORT_SET: SortSet<SongSort> = {
+  parse: parseSongQuery,
+  defaultSort: DEFAULT_SORT,
+  options: SONG_SORT_OPTIONS,
+};
 
 export interface SongPage<T> {
   readonly items: readonly T[];
@@ -43,14 +59,14 @@ export interface Removal<T> {
   restore: (some?: readonly T[]) => void;
 }
 
-interface Loaded<T> {
+interface Loaded<T, S extends string> {
   readonly rows: readonly T[];
   readonly nextCursor: string | null;
   /** Songs matching the query. */
   readonly total: number;
   /** Songs in the whole list, once a load without a search has told us. */
   readonly fullTotal: number | null;
-  readonly shown: SongQuery;
+  readonly shown: SongQuery<S>;
   /** Which first-page load the rows came from; 0 for the server's. */
   readonly load: number;
 }
@@ -65,21 +81,22 @@ const PAGE_SIZE = 50;
 /** How each mounted list is told that the server's songs changed behind its back. */
 const mounted = new Map<string, Set<() => void>>();
 
-const sameQuery = (a: SongQuery, b: SongQuery) => a.q === b.q && a.sort === b.sort;
+const sameQuery = <S extends string>(a: SongQuery<S>, b: SongQuery<S>) =>
+  a.q === b.q && a.sort === b.sort;
 
-function urlQuery(): SongQuery {
-  return parseSongQuery(Object.fromEntries(new URLSearchParams(window.location.search)));
+function urlQuery<S extends string>(sorts: SortSet<S>): SongQuery<S> {
+  return sorts.parse(Object.fromEntries(new URLSearchParams(window.location.search)));
 }
 
-function params(query: SongQuery): URLSearchParams {
+function params<S extends string>(query: SongQuery<S>, sorts: SortSet<S>): URLSearchParams {
   const search = new URLSearchParams();
   if (query.q !== '') search.set('q', query.q);
-  if (query.sort !== DEFAULT_SORT) search.set('sort', query.sort);
+  if (query.sort !== sorts.defaultSort) search.set('sort', query.sort);
   return search;
 }
 
-function writeUrl(query: SongQuery): void {
-  const search = params(query).toString();
+function writeUrl<S extends string>(query: SongQuery<S>, sorts: SortSet<S>): void {
+  const search = params(query, sorts).toString();
   const path = window.location.pathname;
   // `null` state, so Next keeps its own history entry and sees the new URL.
   window.history.replaceState(null, '', search === '' ? path : `${path}?${search}`);
@@ -97,19 +114,22 @@ async function fetchPage<T>(url: string, signal: AbortSignal): Promise<SongPage<
   return body.data;
 }
 
-export function useSongPages<T>({
+export function useSongPages<T, S extends string = SongSort>({
   endpoint,
   keyOf,
   initial,
   initialQuery,
+  sorts = SONG_SORT_SET as unknown as SortSet<S>,
 }: {
   endpoint: string;
   /** Must be stable between renders. */
   keyOf: (row: T) => string;
   initial: SongPage<T>;
-  initialQuery: SongQuery;
+  initialQuery: SongQuery<S>;
+  /** Must be stable between renders. Without it, the song lists' orders. */
+  sorts?: SortSet<S>;
 }) {
-  const [loaded, setLoaded] = useState<Loaded<T>>(() => ({
+  const [loaded, setLoaded] = useState<Loaded<T, S>>(() => ({
     rows: initial.items,
     nextCursor: initial.nextCursor,
     total: initial.total ?? initial.items.length,
@@ -118,7 +138,7 @@ export function useSongPages<T>({
     load: 0,
   }));
   const current = useRef(loaded);
-  const commit = useCallback((change: (state: Loaded<T>) => Loaded<T>) => {
+  const commit = useCallback((change: (state: Loaded<T, S>) => Loaded<T, S>) => {
     current.current = change(current.current);
     setLoaded(current.current);
   }, []);
@@ -160,14 +180,14 @@ export function useSongPages<T>({
   const visible = (items: readonly T[], at: number) =>
     items.filter((row) => at > (removed.current.get(keyOf(row)) ?? -1));
 
-  const pageUrl = (of: SongQuery, cursor?: string) => {
-    const search = params(of);
+  const pageUrl = (of: SongQuery<S>, cursor?: string) => {
+    const search = params(of, sorts);
     if (cursor !== undefined) search.set('cursor', cursor);
     search.set('limit', String(PAGE_SIZE));
     return `${endpoint}?${search.toString()}`;
   };
 
-  const load = (next: SongQuery) => {
+  const load = (next: SongQuery<S>) => {
     controller.current?.abort();
     const abort = new AbortController();
     controller.current = abort;
@@ -249,10 +269,10 @@ export function useSongPages<T>({
     latest.current.loadMore();
   }, []);
 
-  const setQuery = (patch: Partial<SongQuery>) => {
-    const next = parseSongQuery({ ...queryRef.current, ...patch });
+  const setQuery = (patch: Partial<SongQuery<S>>) => {
+    const next = sorts.parse({ ...queryRef.current, ...patch });
     if (sameQuery(next, queryRef.current) && failureRef.current === null) return;
-    writeUrl(next);
+    writeUrl(next, sorts);
     load(next);
   };
 
@@ -264,7 +284,7 @@ export function useSongPages<T>({
     path.current ??= window.location.pathname;
     const follow = () => {
       if (window.location.pathname !== path.current) return;
-      const next = urlQuery();
+      const next = urlQuery(sorts);
       const dropped = pendingRef.current && controller.current?.signal.aborted === true;
       if (!sameQuery(next, queryRef.current) || dropped) latest.current.load(next);
     };
@@ -273,7 +293,7 @@ export function useSongPages<T>({
     return () => {
       window.removeEventListener('popstate', follow);
     };
-  }, [searchParams]);
+  }, [searchParams, sorts]);
 
   useEffect(() => {
     alive.current = true;
@@ -347,11 +367,11 @@ export function useSongPages<T>({
     const wasPending = pendingRef.current;
     for (const key of keys) removed.current.set(key, Infinity);
     const count = (
-      state: Loaded<T>,
+      state: Loaded<T, S>,
       rows: readonly T[],
       change: number,
       fullChange = change,
-    ): Loaded<T> => ({
+    ): Loaded<T, S> => ({
       ...state,
       rows,
       total: Math.max(state.total + change, 0),
@@ -413,7 +433,7 @@ export function useSongPages<T>({
     const next = { q: '', sort: queryRef.current.sort };
     queryRef.current = next;
     setQueryState(next);
-    writeUrl(next);
+    writeUrl(next, sorts);
     setPending(false);
     setFailure(null);
     setLoadingMore(false);
@@ -432,6 +452,7 @@ export function useSongPages<T>({
 
   return {
     ...loaded,
+    sortOptions: sorts.options,
     query,
     pending,
     loadingMore,
@@ -445,7 +466,7 @@ export function useSongPages<T>({
   };
 }
 
-export type SongPages<T> = ReturnType<typeof useSongPages<T>>;
+export type SongPages<T, S extends string = SongSort> = ReturnType<typeof useSongPages<T, S>>;
 
 /** Run a server action, turning a lost connection into an error outcome. */
 export async function attempt<TOutcome>(
@@ -470,6 +491,7 @@ export async function removeWithUndo<T>({
   restore,
   removedMessage,
   restoredMessage,
+  duration,
 }: {
   remove: (keys: readonly string[]) => Removal<T>;
   keys: readonly string[];
@@ -479,7 +501,9 @@ export async function removeWithUndo<T>({
   restore: (undoToken: string) => Promise<ChangeOutcome>;
   removedMessage: (count: number) => string;
   restoredMessage: string;
-}): Promise<void> {
+  /** How long the message and its Undo stay. */
+  duration?: number | undefined;
+}): Promise<string | undefined> {
   const removal = remove(keys);
   const done: { items: readonly T[]; token: string | null }[] = [];
 
@@ -512,7 +536,8 @@ export async function removeWithUndo<T>({
     else toast.error(failed);
   };
 
-  toast.success(removedMessage(done.reduce((sum, part) => sum + part.items.length, 0)), {
+  return toast.success(removedMessage(done.reduce((sum, part) => sum + part.items.length, 0)), {
+    duration,
     ...(undoable.length > 0 && { action: { label: 'Undo', onClick: () => void undo() } }),
   });
 }
