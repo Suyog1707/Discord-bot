@@ -8,7 +8,7 @@ if [[ -n "$mode" && "$mode" != --integration ]]; then
   echo 'Usage: bash scripts/test-system.sh [--integration]' >&2
   exit 2
 fi
-unset AUTH_TEST_DATABASE_URL HAND_OVER_TEST_REDIS_URL
+unset AUTH_TEST_DATABASE_URL HAND_OVER_TEST_REDIS_URL SYNC_TEST_DATABASE_URL
 pnpm --filter @discord-music/shared build
 pnpm --filter @discord-music/database build
 pnpm -r typecheck
@@ -47,8 +47,11 @@ test_db_url="postgresql://music_test:isolated-test-password@${test_pg_port}/musi
 test_redis_url="redis://${test_redis_port}"
 env DATABASE_URL="$test_db_url" DIRECT_URL="$test_db_url" pnpm --filter @discord-music/database run deploy
 env AUTH_TEST_DATABASE_URL="$test_db_url" HAND_OVER_TEST_REDIS_URL="$test_redis_url" \
+  SYNC_TEST_DATABASE_URL="$test_db_url" \
   pnpm --filter @discord-music/web exec vitest run \
-  src/lib/auth/adapter.integration.test.ts src/lib/interactions/hand-over.test.ts --maxWorkers=2
+  src/lib/auth/adapter.integration.test.ts src/lib/interactions/hand-over.test.ts \
+  src/lib/services/playlist-sync.integration.test.ts \
+  src/lib/services/playlist-callers.integration.test.ts --maxWorkers=2
 
 # Install Chromium once with: pnpm --filter @discord-music/web exec playwright install chromium
 # Inert test secrets below are not credentials for any running deployment.
