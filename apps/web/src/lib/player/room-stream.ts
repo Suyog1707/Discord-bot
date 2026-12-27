@@ -140,13 +140,17 @@ export function useRoom(
     receivedAt: Date.now(),
   }));
   const [live, setLive] = useState(false);
-  const [now, setNow] = useState(() => Date.now());
+  // The same reading of the clock, so the first render has no time elapsed and
+  // the server and the browser draw the same text.
+  const [now, setNow] = useState(snapshot.receivedAt);
   /** The room on screen; null once unmounted. */
   const shown = useRef<string | null>(null);
 
   // Another room starts from its own seed, never from the last room's state.
   if (snapshot.url !== url) {
-    setSnapshot({ url, state: initial, receivedAt: Date.now() });
+    const receivedAt = Date.now();
+    setSnapshot({ url, state: initial, receivedAt });
+    setNow(receivedAt);
     setLive(false);
   }
 
