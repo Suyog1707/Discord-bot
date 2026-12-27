@@ -35,10 +35,12 @@ const SORTS: SortSet<PlaylistSort> = {
 const keyOf = (row: PlaylistTrackView) => row.id;
 
 /**
- * The latest removal of each playlist. Only it keeps its Undo: taking two back
- * in the wrong order could swap neighbouring songs.
+ * The latest successful removal of each playlist. Only it keeps its Undo: taking
+ * two back in the wrong order could swap neighbouring songs.
  */
-const latestRemoval = new Map<string, { toastId?: string }>();
+const latestRemoval = new Map<string, { order: number; toastId: string }>();
+/** Counts removals as they start, so a late answer cannot pass for the latest. */
+let removals = 0;
 
 interface Props {
   playlistId: string;
@@ -66,11 +68,7 @@ function Songs({ playlistId, fromSpotify, initial, initialQuery, takeOut, restor
   const numbered = pages.shown.sort === 'position' && pages.shown.q === '';
 
   const removeOne = async (row: PlaylistTrackView) => {
-    const previous = latestRemoval.get(playlistId)?.toastId;
-    if (previous !== undefined) toast.dismiss(previous);
-    const mine: { toastId?: string } = {};
-    latestRemoval.set(playlistId, mine);
-
+    const order = ++removals;
     const comesBack = fromSpotify && row.fromSpotify;
     const note = comesBack ? ' It comes back on the next re-sync if it is still on Spotify.' : '';
     const id = await removeWithUndo({
@@ -85,9 +83,14 @@ function Songs({ playlistId, fromSpotify, initial, initialQuery, takeOut, restor
       duration: comesBack ? 10_000 : undefined,
     });
     if (id === undefined) return;
-    // Another song was removed while this one was still on its way.
-    if (latestRemoval.get(playlistId) === mine) mine.toastId = id;
-    else toast.dismiss(id);
+    const latest = latestRemoval.get(playlistId);
+    // A song removed after this one has already gone: its Undo stays.
+    if (latest !== undefined && latest.order > order) {
+      toast.dismiss(id);
+      return;
+    }
+    if (latest !== undefined) toast.dismiss(latest.toastId);
+    latestRemoval.set(playlistId, { order, toastId: id });
   };
 
   return (

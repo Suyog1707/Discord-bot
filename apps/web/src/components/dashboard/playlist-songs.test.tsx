@@ -182,6 +182,44 @@ describe('removing a song', () => {
     expect(screen.getAllByRole('button', { name: 'Undo' })).toHaveLength(1);
   });
 
+  it('keeps the earlier Undo when the next removal fails', async () => {
+    setup(songs(3));
+    press('Remove Song 1');
+    await waitFor(() => {
+      expect(toasts()).toEqual(['Removed “Song 1”.']);
+    });
+    takeOut.mockResolvedValue({ status: 'error', message: 'No luck.' });
+    press('Remove Song 2');
+    await waitFor(() => {
+      expect(toasts()).toEqual(['Removed “Song 1”.', 'No luck.']);
+    });
+    expect(screen.getAllByRole('button', { name: 'Undo' })).toHaveLength(1);
+  });
+
+  it('keeps the newest Undo when the older removal answers last', async () => {
+    const waiting: ((outcome: TakeOutOutcome) => void)[] = [];
+    takeOut.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          waiting.push(resolve);
+        }),
+    );
+    setup(songs(3));
+    press('Remove Song 1');
+    press('Remove Song 2');
+    await act(async () => {
+      waiting[1]?.({ status: 'done', undoToken: 'b' });
+      await Promise.resolve();
+    });
+    await act(async () => {
+      waiting[0]?.({ status: 'done', undoToken: 'a' });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(toasts()).toEqual(['Removed “Song 2”.']);
+    });
+  });
+
   it('drops the Undo of a removal that was still running', async () => {
     const waiting: ((outcome: TakeOutOutcome) => void)[] = [];
     takeOut.mockImplementation(
