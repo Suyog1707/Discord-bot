@@ -116,26 +116,33 @@ function ToastCard({ item, paused }: { item: ToastItem; paused: boolean }) {
   useEffect(() => {
     // setTimeout treats Infinity as 0; such a message stays until dismissed.
     if (paused || !Number.isFinite(remaining.current)) return;
-    const started = Date.now();
-    let unseen = false;
-    const close = () => {
+    let started = 0;
+    let timer: ReturnType<typeof setTimeout>;
+    const spend = () => {
       const { current } = card;
+      // Behind a newer message over an open sheet (globals.css): it gets its
+      // full time once it can be read.
       if (current !== null && getComputedStyle(current).display === 'none') {
-        // Behind a newer message over an open sheet (globals.css): it gets its
-        // full time once it can be read.
-        unseen = true;
-        timer = setTimeout(close, 500);
-      } else if (unseen) {
-        unseen = false;
-        timer = setTimeout(close, duration);
+        remaining.current = duration;
       } else {
-        dismiss(id);
+        remaining.current = Math.max(remaining.current - (Date.now() - started), 0);
       }
     };
-    let timer = setTimeout(close, remaining.current);
+    const run = () => {
+      started = Date.now();
+      timer = setTimeout(
+        () => {
+          spend();
+          if (remaining.current > 0) run();
+          else dismiss(id);
+        },
+        Math.min(remaining.current, 250),
+      );
+    };
+    run();
     return () => {
       clearTimeout(timer);
-      remaining.current = Math.max(remaining.current - (Date.now() - started), 0);
+      spend();
     };
   }, [id, paused, duration]);
 
@@ -146,33 +153,35 @@ function ToastCard({ item, paused }: { item: ToastItem; paused: boolean }) {
     >
       {ICONS[tone]}
       <p className="min-w-0 flex-1 break-words text-sm font-medium">{message}</p>
-      {action && (
+      <div className="ml-auto flex shrink-0 items-center gap-3">
+        {action && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="pointer-coarse:h-11"
+            onClick={(event) => {
+              // No pointer behind the click.
+              action.onClick(event.detail === 0);
+              dismiss(id);
+            }}
+          >
+            {action.label}
+          </Button>
+        )}
         <Button
           type="button"
-          variant="outline"
-          size="sm"
-          className="pointer-coarse:h-11"
-          onClick={(event) => {
-            // No pointer behind the click.
-            action.onClick(event.detail === 0);
+          variant="ghost"
+          size="icon"
+          aria-label="Dismiss"
+          className="md:pointer-fine:size-9 size-11"
+          onClick={() => {
             dismiss(id);
           }}
         >
-          {action.label}
+          <X aria-hidden />
         </Button>
-      )}
-      <Button
-        type="button"
-        variant="ghost"
-        size="icon"
-        aria-label="Dismiss"
-        className="md:pointer-fine:size-9 size-11"
-        onClick={() => {
-          dismiss(id);
-        }}
-      >
-        <X aria-hidden />
-      </Button>
+      </div>
     </li>
   );
 }

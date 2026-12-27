@@ -131,12 +131,13 @@ describe('Toaster', () => {
     show(() => toast('Hidden'));
     const card = shown()[0]!;
     card.style.display = 'none';
-    wait(60_000);
+    // Shorter than its time on screen, which must not count either.
+    wait(4_500);
     expect(list()).toContainElement(card);
     card.style.display = '';
-    wait(4_900);
+    wait(4_700);
     expect(shown()).toHaveLength(1);
-    wait(700);
+    wait(600);
     expect(shown()).toHaveLength(0);
   });
 

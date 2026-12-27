@@ -330,9 +330,21 @@
     [data-toaster] > :not(:last-child) {
       display: none;
     }
+    /* Low enough for the space above; the whole text is back once it closes. */
+    [data-toaster] > li {
+      flex-wrap: wrap;
+      row-gap: 0;
+    }
+    [data-toaster] > li > p {
+      min-width: 10rem;
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 3;
+      overflow: hidden;
+    }
     &:has([data-toaster] > li)
       :is([role$='dialog'][data-state='open']:not([data-side]), [data-sheet][data-state='open']) {
-      max-height: min(75dvh, 100dvh - 8.5rem - env(safe-area-inset-top, 0px));
+      max-height: min(75dvh, 100dvh - 9.5rem - env(safe-area-inset-top, 0px));
     }
   }
 }
