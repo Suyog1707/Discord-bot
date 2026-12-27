@@ -8,7 +8,7 @@ import 'server-only';
  *   adapter at sign-in.
  * - `getValidAccessToken` refreshes ahead of expiry (60s skew), persists the
  *   rotated pair, and revokes nothing — Discord rotates refresh tokens on use.
- * - A failed refresh throws `UnauthenticatedError`, which the API layer maps
+ * - A refused refresh throws `UnauthenticatedError`, which the API layer maps
  *   to 401 so the client knows to re-authenticate.
  */
 import {
@@ -56,6 +56,12 @@ interface TokenResponse {
  */
 function unreachable(): never {
   throw new UpstreamError('Discord is unavailable. Please try again shortly.');
+}
+
+/** Discord's 429: temporary, and never a reason to sign in again. */
+function rateLimited(response: Response): RateLimitError {
+  const retryAfter = Number(response.headers.get('Retry-After') ?? '5');
+  return new RateLimitError(Number.isFinite(retryAfter) ? retryAfter : 5);
 }
 
 /** `fetch` that cannot hang: the limit covers reading the body too. */
@@ -130,7 +136,10 @@ async function refreshIfNeeded(userId: string): Promise<string> {
       throw new UpstreamError('Discord is unavailable. Please try again shortly.');
     }
 
-    // 4xx usually means the refresh token was already used — possibly by a
+    // The refresh token was not spent, so the user is still signed in.
+    if (response.status === 429) throw rateLimited(response);
+
+    // Any other 4xx usually means the refresh token was already used — possibly by a
     // concurrent request on another instance that won the rotation. Re-read
     // once: if a fresh token landed meanwhile, use it instead of failing.
     const rechecked = await db.account.findFirst({
@@ -181,10 +190,7 @@ async function discordFetch<T>(userId: string, path: string): Promise<T> {
   if (response.status === 401) {
     throw new UnauthenticatedError('Your Discord session has expired. Please sign in again.');
   }
-  if (response.status === 429) {
-    const retryAfter = Number(response.headers.get('Retry-After') ?? '5');
-    throw new RateLimitError(Number.isFinite(retryAfter) ? retryAfter : 5);
-  }
+  if (response.status === 429) throw rateLimited(response);
   if (!response.ok) {
     throw new UpstreamError(`Discord API request failed (${String(response.status)}).`);
   }

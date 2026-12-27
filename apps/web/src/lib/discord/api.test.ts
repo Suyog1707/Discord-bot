@@ -196,6 +196,31 @@ describe('a Discord call that fails to answer', () => {
     }
   });
 
+  it('treats a rate limit as temporary, also while refreshing the token', async () => {
+    // A current token reaches the guild list; an expired one the token refresh.
+    for (const expiresAt of [4_000_000_000, 0]) {
+      mocks.expiresAt = expiresAt;
+      fetchMock
+        .mockReset()
+        .mockImplementation(() =>
+          Promise.resolve(new Response('{}', { status: 429, headers: { 'Retry-After': '7' } })),
+        );
+      await expect((await instance())()).rejects.toMatchObject({
+        code: 'RATE_LIMITED',
+        statusCode: 429,
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('still asks for a new sign-in when Discord refuses the refresh token', async () => {
+    mocks.expiresAt = 0;
+    fetchMock
+      .mockReset()
+      .mockImplementation(() => Promise.resolve(new Response('{}', { status: 400 })));
+    await expect((await instance())()).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+  });
+
   it('gives every call a time limit', async () => {
     const limit = vi.spyOn(AbortSignal, 'timeout');
     await (
