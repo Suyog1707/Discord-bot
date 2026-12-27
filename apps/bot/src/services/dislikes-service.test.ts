@@ -74,6 +74,8 @@ function fakePrisma(seed: readonly Row[] = []) {
   let nextId = seed.length;
 
   const stub = {
+    $transaction: vi.fn((run: (tx: unknown) => Promise<unknown>) => run(stub)),
+    $queryRaw: vi.fn(() => Promise.resolve([])),
     user: {
       upsert: vi.fn((args: { where: { discordId: string } }) =>
         Promise.resolve({ id: userIdOf(args.where.discordId) }),

@@ -10,6 +10,7 @@ import {
   MusicSource as DbMusicSource,
   type FavoriteTrack,
   type PrismaClient,
+  withUserLock,
 } from '@discord-music/database';
 import { LIMITS, type MusicSource } from '@discord-music/shared';
 
@@ -46,30 +47,33 @@ export class FavoritesService {
   async add(discordId: string, username: string, track: QueuedTrack): Promise<boolean> {
     const userId = await this.#userIdFor(discordId, username);
 
-    const count = await this.#prisma.favoriteTrack.count({ where: { userId } });
-    if (count >= FAVORITES_MAX_PER_USER) {
-      throw new Error(`You can save up to ${String(FAVORITES_MAX_PER_USER)} favorites.`);
-    }
+    // One add at a time per user, or several at once would all pass the cap.
+    return withUserLock(this.#prisma, userId, async (tx) => {
+      const count = await tx.favoriteTrack.count({ where: { userId } });
+      if (count >= FAVORITES_MAX_PER_USER) {
+        throw new Error(`You can save up to ${String(FAVORITES_MAX_PER_USER)} favorites.`);
+      }
 
-    const existing = await this.#prisma.favoriteTrack.findUnique({
-      where: { userId_identifier: { userId, identifier: track.identifier } },
-      select: { id: true },
-    });
-    if (existing !== null) return false;
+      const existing = await tx.favoriteTrack.findUnique({
+        where: { userId_identifier: { userId, identifier: track.identifier } },
+        select: { id: true },
+      });
+      if (existing !== null) return false;
 
-    await this.#prisma.favoriteTrack.create({
-      data: {
-        userId,
-        identifier: track.identifier,
-        title: track.title,
-        author: track.author,
-        durationMs: track.durationMs,
-        uri: track.uri,
-        source: TO_DB_SOURCE[track.source],
-        artworkUrl: track.artworkUrl,
-      },
+      await tx.favoriteTrack.create({
+        data: {
+          userId,
+          identifier: track.identifier,
+          title: track.title,
+          author: track.author,
+          durationMs: track.durationMs,
+          uri: track.uri,
+          source: TO_DB_SOURCE[track.source],
+          artworkUrl: track.artworkUrl,
+        },
+      });
+      return true;
     });
-    return true;
   }
 
   /** Newest first. */

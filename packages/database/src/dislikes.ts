@@ -23,7 +23,7 @@
 import { identityOf, LIMITS, normaliseIsrc, ValidationError } from '@discord-music/shared';
 import type { DislikedTrack, PrismaClient } from '@prisma/client';
 
-import { isUniqueConstraintError } from './client.js';
+import { isUniqueConstraintError, withUserLock } from './client.js';
 
 /** Where the dislike was expressed. Mirrors `DislikedTrack.source`. */
 export type DislikeSource = 'button' | 'command' | 'dashboard';
@@ -78,10 +78,10 @@ async function userIdFor(
 /**
  * Persist a dislike. `added` is false when the song was already disliked.
  *
- * The pre-read is the common path, but the unique constraint is what makes
- * this safe: a button press and a `/dislike` racing on the same track both
- * see "not there yet", and the loser must report "already disliked" rather
- * than blow up in the interaction handler.
+ * The user lock is what keeps the cap: without it, several adds at once all
+ * count the same rows and all pass. The unique constraint stays the last word
+ * on duplicates, and a writer that loses to it must report "already disliked"
+ * rather than blow up in the interaction handler.
  *
  * The resolved `trackKey` comes back either way, because the caller usually
  * needs it next — to publish a `dislike` player command, or to skip the track
@@ -98,35 +98,38 @@ export async function addDislike(
 
   const trackKey = track.trackKey ?? identityOf(track.author, track.title).key;
 
-  const existing = await prisma.dislikedTrack.findUnique({
-    where: { userId_trackKey: { userId, trackKey } },
-    select: { id: true },
-  });
-  if (existing !== null) return { added: false, trackKey };
-
-  // Checked AFTER the idempotency return: a listener at the cap pressing 👎
-  // on a song already on their list is not adding anything.
-  const count = await prisma.dislikedTrack.count({ where: { userId } });
-  if (count >= DISLIKES_MAX_PER_USER) {
-    throw new ValidationError(`You can dislike up to ${String(DISLIKES_MAX_PER_USER)} tracks.`);
-  }
-
   try {
-    await prisma.dislikedTrack.create({
-      data: {
-        userId,
-        trackKey,
-        isrc: normaliseIsrc(track.isrc),
-        title: track.title,
-        author: track.author,
-        source,
-      },
+    const added = await withUserLock(prisma, userId, async (tx) => {
+      const existing = await tx.dislikedTrack.findUnique({
+        where: { userId_trackKey: { userId, trackKey } },
+        select: { id: true },
+      });
+      if (existing !== null) return false;
+
+      // Checked AFTER the idempotency return: a listener at the cap pressing 👎
+      // on a song already on their list is not adding anything.
+      const count = await tx.dislikedTrack.count({ where: { userId } });
+      if (count >= DISLIKES_MAX_PER_USER) {
+        throw new ValidationError(`You can dislike up to ${String(DISLIKES_MAX_PER_USER)} tracks.`);
+      }
+
+      await tx.dislikedTrack.create({
+        data: {
+          userId,
+          trackKey,
+          isrc: normaliseIsrc(track.isrc),
+          title: track.title,
+          author: track.author,
+          source,
+        },
+      });
+      return true;
     });
+    return { added, trackKey };
   } catch (error) {
     if (isUniqueConstraintError(error)) return { added: false, trackKey };
     throw error;
   }
-  return { added: true, trackKey };
 }
 
 /** Undo a dislike, by canonical key. Returns false when there was none. */

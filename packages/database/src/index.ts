@@ -14,6 +14,7 @@ export {
   isRecordNotFoundError,
   isUniqueConstraintError,
   pingDatabase,
+  withUserLock,
   type CreatePrismaClientOptions,
 } from './client.js';
 

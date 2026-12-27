@@ -71,6 +71,22 @@ export async function pingDatabase(client: PrismaClient): Promise<boolean> {
   }
 }
 
+/**
+ * Run a check and the write that depends on it, one at a time per user, so two
+ * at once cannot both pass a per-user limit. The dashboard's undo locks the
+ * same row. The lock does not hold up rows that only refer to the user.
+ */
+export function withUserLock<T>(
+  client: PrismaClient,
+  userId: string,
+  run: (tx: Prisma.TransactionClient) => Promise<T>,
+): Promise<T> {
+  return client.$transaction(async (tx) => {
+    await tx.$queryRaw(Prisma.sql`SELECT id FROM users WHERE id = ${userId} FOR NO KEY UPDATE`);
+    return run(tx);
+  });
+}
+
 /** Prisma's "unique constraint violated" error. */
 export function isUniqueConstraintError(error: unknown): boolean {
   return error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002';
