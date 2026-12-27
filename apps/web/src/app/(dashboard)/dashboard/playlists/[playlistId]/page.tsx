@@ -22,6 +22,8 @@ import { Label } from '@/components/ui/label';
 
 export const metadata: Metadata = { title: 'Playlist' };
 export const dynamic = 'force-dynamic';
+/** Its Spotify sync answers within 55 seconds; Vercel would stop it sooner. */
+export const maxDuration = 60;
 
 export default async function PlaylistDetailPage({
   params,

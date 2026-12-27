@@ -24,6 +24,8 @@ import { cn } from '@/lib/utils';
 
 export const metadata: Metadata = { title: 'Playlists' };
 export const dynamic = 'force-dynamic';
+/** Its Spotify sync answers within 55 seconds; Vercel would stop it sooner. */
+export const maxDuration = 60;
 
 export default async function PlaylistsPage({
   searchParams,
