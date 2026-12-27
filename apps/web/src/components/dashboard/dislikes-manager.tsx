@@ -1,445 +1,181 @@
 'use client';
 
 /**
- * "Not like" list manager.
- *
- * The page behind this used to render every dislike a listener had, straight
- * from the server, with one form per row. That is fine at ten rows and hostile
- * at five hundred — the cap — so the list is paged here instead: page one is
- * fetched on mount, "Load more" walks the cursor, and rows can be cleared in
- * bulk rather than one round-trip at a time.
- *
- * Everything goes through the JSON API rather than server actions because the
- * list is now stateful on the client: after a removal the rows already on
- * screen must stay exactly where they are, which a `revalidatePath` refetch of
- * the whole list would undo (and would re-collapse every page the listener has
- * loaded back to the first fifty).
+ * The disliked songs: the shared song list plus selecting several to remove.
  */
 import { ThumbsDown } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
-import type { ApiResponse } from '@discord-music/shared';
+import { fromKeyboard, RemoveSongButton, SongList } from './song-list';
+import {
+  removeWithUndo,
+  useSongPages,
+  type ChangeOutcome,
+  type SongPage,
+  type SongQuery,
+  type TakeOutOutcome,
+} from './use-song-pages';
 
-import { EmptyState } from '@/components/dashboard/page-header';
-import { ListSkeleton } from '@/components/dashboard/skeletons';
-import { TrackRow } from '@/components/dashboard/track-row';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { TrackRow } from '@/components/ui/track-row';
+import type { DislikeView } from '@/lib/services/dislikes';
 
-/** One rejected song as the API serialises it — `createdAt` crosses as ISO text. */
-export interface DislikeRow {
-  readonly trackKey: string;
-  readonly title: string;
-  readonly author: string;
-  readonly isrc: string | null;
-  readonly source: string;
-  readonly createdAt: string;
-}
-
-/** Body of `GET /api/user/dislikes`; `total` only comes back on the first page. */
-interface DislikePageBody {
-  readonly items: readonly DislikeRow[];
-  readonly nextCursor: string | null;
-  readonly total?: number;
-}
-
-const ENDPOINT = '/api/user/dislikes';
-const PAGE_SIZE = 50;
+export type DislikeRow = Omit<DislikeView, 'createdAt'> & { readonly createdAt: Date | string };
 
 /**
- * Hard ceiling the API enforces per listener. Mirrored here only to warn before
- * it bites: hitting it turns the next thumbs-down in Discord into an error, and
- * "why did my 👎 stop working" is a bad way to learn about a limit.
+ * The most dislikes one person can have. Warned about before it bites: at the
+ * cap the next thumbs-down in Discord fails.
  */
 const CAP = 500;
 const CAP_WARNING_AT = 450;
-/** Keys per bulk request — the remove route's own body cap. */
+/** Songs one removal request may name. */
 const BULK_CHUNK = 100;
 
-/** Same-day rejections show a clock, older ones a date — as in History. */
-export function formatDislikedAt(iso: string): string {
-  const at = new Date(iso);
-  if (Number.isNaN(at.getTime())) return '';
+const SOURCES: Record<string, string> = {
+  button: 'Player button',
+  command: 'Discord command',
+  dashboard: 'Dashboard',
+};
 
-  const now = new Date();
-  const sameDay =
-    at.getFullYear() === now.getFullYear() &&
-    at.getMonth() === now.getMonth() &&
-    at.getDate() === now.getDate();
+const keyOf = (row: DislikeRow) => row.trackKey;
 
-  return sameDay
-    ? at.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
-    : at.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
-}
-
-/** Unwrap the shared `ApiResponse` envelope, turning a failed one into a throw. */
-async function requestJson<TData>(input: string, init?: RequestInit): Promise<TData> {
-  let response: Response;
-  try {
-    response = await fetch(input, init);
-  } catch {
-    throw new Error('Could not reach the server.');
-  }
-
-  let body: ApiResponse<TData>;
-  try {
-    body = (await response.json()) as ApiResponse<TData>;
-  } catch {
-    throw new Error('The server sent something this page could not read.');
-  }
-
-  if (!body.success) throw new Error(body.error.message);
-  return body.data;
-}
-
-/** Every thrown value reaches the user as a sentence, never as `[object Object]`. */
-function messageOf(cause: unknown): string {
-  return cause instanceof Error ? cause.message : 'Something went wrong.';
-}
-
-/**
- * Two-step confirm for the bulk removal, in the shape `ClearHistoryButton`
- * established: the first press arms, the second commits, and moving away —
- * Escape, a click elsewhere, an emptied selection — disarms. The UI kit has no
- * dialog and one destructive button is a poor reason to add one.
- */
-function RemoveSelectedButton({
-  count,
-  pending,
-  onConfirm,
+export function DislikesManager({
+  initial,
+  initialQuery,
+  takeOut,
+  restore,
 }: {
-  readonly count: number;
-  readonly pending: boolean;
-  readonly onConfirm: () => void;
+  initial: SongPage<DislikeRow>;
+  initialQuery: SongQuery;
+  takeOut: (trackKeys: string[]) => Promise<TakeOutOutcome>;
+  restore: (undoToken: string) => Promise<ChangeOutcome>;
 }) {
-  const [armed, setArmed] = useState(false);
-  const wrapperRef = useRef<HTMLDivElement>(null);
+  const pages = useSongPages({ endpoint: '/api/user/dislikes', keyOf, initial, initialQuery });
+  const { rows, fullTotal } = pages;
+  const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
+  const selectAll = useRef<HTMLInputElement>(null);
 
+  // A song a new search no longer lists must not stay selected out of sight.
   useEffect(() => {
-    if (!armed) return undefined;
-    function onPointerDown(event: MouseEvent | TouchEvent) {
-      const node = wrapperRef.current;
-      if (node !== null && !node.contains(event.target as Node)) setArmed(false);
-    }
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.key === 'Escape') setArmed(false);
-    }
-    document.addEventListener('mousedown', onPointerDown);
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown);
-    };
-  }, [armed]);
-
-  // An armed button whose selection has gone away would delete the *next*
-  // selection on a stray click.
-  useEffect(() => {
-    if (count === 0) setArmed(false);
-  }, [count]);
-
-  if (count === 0) return null;
-
-  if (!armed) {
-    return (
-      <Button
-        type="button"
-        size="sm"
-        variant="destructive"
-        onClick={() => {
-          setArmed(true);
-        }}
-      >
-        Remove selected ({String(count)})
-      </Button>
-    );
-  }
-
-  return (
-    <div ref={wrapperRef} className="flex flex-wrap items-center gap-2">
-      <span className="text-muted-foreground text-sm">This cannot be undone.</span>
-      <Button type="button" size="sm" variant="destructive" disabled={pending} onClick={onConfirm}>
-        {pending ? 'Removing…' : `Yes, remove ${String(count)}`}
-      </Button>
-      <Button
-        type="button"
-        size="sm"
-        variant="ghost"
-        disabled={pending}
-        onClick={() => {
-          setArmed(false);
-        }}
-      >
-        Cancel
-      </Button>
-    </div>
-  );
-}
-
-export function DislikesManager() {
-  const [rows, setRows] = useState<readonly DislikeRow[]>([]);
-  const [cursor, setCursor] = useState<string | null>(null);
-  const [total, setTotal] = useState<number | null>(null);
-  const [selected, setSelected] = useState<ReadonlySet<string>>(new Set<string>());
-  const [loading, setLoading] = useState(true);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [bulkPending, setBulkPending] = useState(false);
-  const [removingKey, setRemovingKey] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const selectAllRef = useRef<HTMLInputElement>(null);
-
-  /* ------------------------------------------------------------ first page */
-  useEffect(() => {
-    const controller = new AbortController();
-
-    requestJson<DislikePageBody>(`${ENDPOINT}?limit=${String(PAGE_SIZE)}`, {
-      signal: controller.signal,
-    })
-      .then((page) => {
-        if (controller.signal.aborted) return;
-        setRows(page.items);
-        setCursor(page.nextCursor);
-        setTotal(page.total ?? null);
-      })
-      .catch((cause: unknown) => {
-        if (!controller.signal.aborted) setError(messageOf(cause));
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
-      });
-
-    return () => {
-      controller.abort();
-    };
-  }, []);
-
-  /* ------------------------------------------------------------- next page */
-  const loadMore = useCallback(() => {
-    if (cursor === null) return;
-    setError(null);
-    setLoadingMore(true);
-
-    requestJson<DislikePageBody>(
-      `${ENDPOINT}?cursor=${encodeURIComponent(cursor)}&limit=${String(PAGE_SIZE)}`,
-    )
-      .then((page) => {
-        setRows((current) => [...current, ...page.items]);
-        setCursor(page.nextCursor);
-        if (page.total !== undefined) setTotal(page.total);
-      })
-      .catch((cause: unknown) => {
-        setError(messageOf(cause));
-      })
-      .finally(() => {
-        setLoadingMore(false);
-      });
-  }, [cursor]);
-
-  /* -------------------------------------------------------------- removals */
-  /**
-   * Drop keys from the local list without refetching.
-   *
-   * A key the server reports as *not* deleted is a key that is not there any
-   * more either way, so every requested key leaves the list; only the count
-   * follows the server's number, which is the one figure a guess could get
-   * visibly wrong.
-   */
-  const forget = useCallback((keys: readonly string[], removed: number) => {
-    const gone = new Set(keys);
-    setRows((current) => current.filter((row) => !gone.has(row.trackKey)));
     setSelected((current) => {
-      const next = new Set(current);
-      for (const key of keys) next.delete(key);
-      return next;
+      const listed = rows.map(keyOf).filter((key) => current.has(key));
+      return listed.length === current.size ? current : new Set(listed);
     });
-    setTotal((current) => (current === null ? null : Math.max(current - removed, 0)));
-  }, []);
+  }, [rows]);
 
-  const removeOne = useCallback(
-    (trackKey: string) => {
-      setError(null);
-      setRemovingKey(trackKey);
-
-      requestJson<{ removed: boolean }>(`${ENDPOINT}/${encodeURIComponent(trackKey)}`, {
-        method: 'DELETE',
-      })
-        .then((result) => {
-          forget([trackKey], result.removed ? 1 : 0);
-        })
-        .catch((cause: unknown) => {
-          setError(messageOf(cause));
-        })
-        .finally(() => {
-          setRemovingKey(null);
-        });
-    },
-    [forget],
-  );
-
-  const removeSelected = useCallback(() => {
-    const keys = rows.map((row) => row.trackKey).filter((key) => selected.has(key));
-    if (keys.length === 0) return;
-    setError(null);
-    setBulkPending(true);
-
-    // One request per hundred keys, not one per row: the bulk route caps a
-    // body at 100 (its own abuse guard), and a select-all across several
-    // loaded pages can legitimately exceed that. Chunks run sequentially so
-    // a failure stops cleanly — everything already removed stays removed,
-    // everything not yet attempted stays on screen.
-    void (async () => {
-      try {
-        for (let start = 0; start < keys.length; start += BULK_CHUNK) {
-          const chunk = keys.slice(start, start + BULK_CHUNK);
-          const result = await requestJson<{ removed: number }>(`${ENDPOINT}/remove`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ trackKeys: chunk }),
-          });
-          forget(chunk, result.removed);
-        }
-      } catch (cause) {
-        setError(messageOf(cause));
-      } finally {
-        setBulkPending(false);
-      }
-    })();
-  }, [forget, rows, selected]);
-
-  /* ------------------------------------------------------------- selection */
-  const toggleOne = useCallback((trackKey: string) => {
-    setSelected((current) => {
-      const next = new Set(current);
-      if (!next.delete(trackKey)) next.add(trackKey);
-      return next;
-    });
-  }, []);
-
-  const allSelected = rows.length > 0 && rows.every((row) => selected.has(row.trackKey));
-  const someSelected = selected.size > 0 && !allSelected;
-
-  const toggleAll = useCallback(() => {
-    setSelected(allSelected ? new Set<string>() : new Set(rows.map((row) => row.trackKey)));
-  }, [allSelected, rows]);
-
+  const chosen = rows.map(keyOf).filter((key) => selected.has(key));
+  const allSelected = rows.length > 0 && chosen.length === rows.length;
+  const someSelected = chosen.length > 0 && !allSelected;
   // "Some but not all" has no HTML attribute, only a DOM property.
   useEffect(() => {
-    if (selectAllRef.current !== null) selectAllRef.current.indeterminate = someSelected;
-  }, [someSelected]);
+    if (selectAll.current !== null) selectAll.current.indeterminate = someSelected;
+  });
 
-  /* ----------------------------------------------------------------- views */
-  if (loading) return <ListSkeleton rows={6} />;
+  const removeSongs = (keys: readonly string[]) =>
+    removeWithUndo({
+      remove: pages.remove,
+      keys,
+      keyOf,
+      chunkSize: BULK_CHUNK,
+      takeOut,
+      restore,
+      removedMessage: (count) =>
+        count === 1 ? 'Removed from Disliked' : `Removed ${String(count)} songs from Disliked`,
+      restoredMessage: 'Back in Disliked',
+    });
 
-  const busy = bulkPending || loadingMore || removingKey !== null;
-
-  const alert = error !== null && (
-    <p role="alert" className="text-destructive text-sm">
-      {error}
-    </p>
-  );
-
-  if (rows.length === 0) {
-    return (
-      <div className="flex flex-col gap-3">
-        <EmptyState icon={ThumbsDown} title="Nothing rejected yet">
-          Songs you mark as not liked, in Discord or here, never come back through autoplay.
-        </EmptyState>
-        {alert}
-      </div>
-    );
-  }
+  const toggle = (key: string) => {
+    setSelected((current) => {
+      const next = new Set(current);
+      if (!next.delete(key)) next.add(key);
+      return next;
+    });
+  };
 
   return (
-    <section className="flex flex-col gap-3">
-      <div className="flex min-h-11 flex-wrap items-center justify-between gap-x-4 gap-y-2">
-        <div className="flex flex-wrap items-center gap-x-5 gap-y-1">
-          <label className="flex min-h-11 cursor-pointer items-center gap-3 pl-1 font-medium">
-            <input
-              ref={selectAllRef}
-              type="checkbox"
-              className="accent-song size-5"
-              checked={allSelected}
-              disabled={busy}
-              onChange={toggleAll}
-              aria-label="Select all loaded tracks"
-            />
-            Select all
-          </label>
-          <p className="text-muted-foreground">
-            {total === null
-              ? `${String(rows.length)} rejected track${rows.length === 1 ? '' : 's'}`
-              : `${String(rows.length)} of ${String(total)} rejected track${total === 1 ? '' : 's'}`}
-          </p>
-        </div>
-        <RemoveSelectedButton
-          count={selected.size}
-          pending={bulkPending}
-          onConfirm={removeSelected}
-        />
-      </div>
-      {total !== null && total >= CAP_WARNING_AT && (
-        <p className="text-muted-foreground text-sm">
-          The list is capped at {String(CAP)}. Remove some to make room for new ones.
-        </p>
-      )}
-
-      <ol className="-mx-2">
-        {rows.map((row) => (
-          <TrackRow
-            key={row.trackKey}
-            lead={
-              <label className="-m-2 flex size-11 shrink-0 cursor-pointer items-center justify-center">
-                <input
-                  type="checkbox"
-                  className="accent-song size-5"
-                  checked={selected.has(row.trackKey)}
-                  disabled={busy}
-                  onChange={() => {
-                    toggleOne(row.trackKey);
-                  }}
-                  aria-label={`Select ${row.title} by ${row.author}`}
-                />
-              </label>
-            }
-            title={row.title}
-            author={row.author}
-            meta={
-              <>
-                <Badge variant="outline">{row.source}</Badge>
-                <span title={row.createdAt}>{formatDislikedAt(row.createdAt)}</span>
-              </>
-            }
-            action={
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                disabled={busy}
-                onClick={() => {
-                  removeOne(row.trackKey);
-                }}
-              >
-                {removingKey === row.trackKey ? 'Removing…' : 'Remove'}
-              </Button>
-            }
+    <SongList
+      pages={pages}
+      keyOf={keyOf}
+      searchLabel="Search disliked songs"
+      empty={{
+        icon: ThumbsDown,
+        title: 'Nothing disliked yet',
+        children: 'Songs you dislike, in Discord or here, never come back through autoplay.',
+      }}
+      lead={
+        <label className="flex min-h-11 cursor-pointer items-center gap-3 pl-1 font-medium">
+          <input
+            ref={selectAll}
+            type="checkbox"
+            className="accent-brand size-5"
+            checked={allSelected}
+            disabled={rows.length === 0}
+            onChange={() => {
+              setSelected(new Set(allSelected ? [] : rows.map(keyOf)));
+            }}
+            aria-label="Select all loaded songs"
           />
-        ))}
-      </ol>
-
-      {alert}
-
-      {cursor !== null && (
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          className="self-start"
-          disabled={busy}
-          onClick={loadMore}
-        >
-          {loadingMore ? 'Loading…' : 'Load more'}
-        </Button>
+          Select all
+        </label>
+      }
+      actions={(toList) =>
+        chosen.length > 0 && (
+          <Button
+            type="button"
+            size="sm"
+            variant="destructive"
+            onClick={(event) => {
+              // This button goes away with the selection, so focus needs a home.
+              if (fromKeyboard(event)) toList();
+              setSelected(new Set());
+              void removeSongs(chosen);
+            }}
+          >
+            Remove selected ({String(chosen.length)})
+          </Button>
+        )
+      }
+      note={
+        fullTotal !== null &&
+        fullTotal >= CAP_WARNING_AT && (
+          <p className="text-muted-foreground text-sm">
+            The list is capped at {String(CAP)}. Remove some to make room for new ones.
+          </p>
+        )
+      }
+      renderRow={(row, { rowProps, moveFocus }) => (
+        <TrackRow
+          {...rowProps}
+          lead={
+            <label className="-m-2 flex size-11 shrink-0 cursor-pointer items-center justify-center">
+              <input
+                type="checkbox"
+                className="accent-brand size-5"
+                checked={selected.has(row.trackKey)}
+                onChange={() => {
+                  toggle(row.trackKey);
+                }}
+                aria-label={`Select ${row.title} by ${row.author}`}
+              />
+            </label>
+          }
+          title={row.title}
+          author={row.author}
+          cover={null}
+          meta={<Badge variant="outline">{SOURCES[row.source] ?? row.source}</Badge>}
+          date={row.createdAt}
+          action={
+            <RemoveSongButton
+              title={row.title}
+              onClick={(event) => {
+                if (fromKeyboard(event)) moveFocus();
+                void removeSongs([row.trackKey]);
+              }}
+            />
+          }
+        />
       )}
-    </section>
+    />
   );
 }

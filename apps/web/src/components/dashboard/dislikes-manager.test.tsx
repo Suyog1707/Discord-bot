@@ -1,145 +1,146 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { DislikesManager, formatDislikedAt } from './dislikes-manager';
+import { DislikesManager, type DislikeRow } from './dislikes-manager';
+import { answer, fetchMock, rowTitles, setUpList, tearDownList } from './song-list.test-utils';
+import type { ChangeOutcome, TakeOutOutcome } from './use-song-pages';
 
-const ROW_A = {
-  trackKey: 'alpha::1',
-  title: 'Alpha',
-  author: 'Artist A',
+import { Toaster } from '@/components/ui/toast';
+
+const song = (title: string, source = 'button'): DislikeRow => ({
+  trackKey: `key-${title}`,
+  title,
+  author: 'Artist',
   isrc: null,
-  source: 'button',
-  createdAt: '2026-01-02T03:04:05.000Z',
-};
-const ROW_B = { ...ROW_A, trackKey: 'beta::2', title: 'Beta', author: 'Artist B' };
-const ROW_C = { ...ROW_A, trackKey: 'gamma::3', title: 'Gamma', author: 'Artist C' };
+  source,
+  createdAt: '2026-01-02T12:00:00.000Z',
+});
 
-const PAGE_ONE = { items: [ROW_A, ROW_B], nextCursor: 'cursor-2', total: 3 };
-const PAGE_TWO = { items: [ROW_C], nextCursor: null };
+const takeOut = vi.fn<(keys: string[]) => Promise<TakeOutOutcome>>();
+const restore = vi.fn<(token: string) => Promise<ChangeOutcome>>();
 
-/** Only the two members the component touches — enough for a `Response`. */
-function response(body: unknown): Response {
-  return { ok: true, json: () => Promise.resolve(body) } as unknown as Response;
+function setup(items: readonly DislikeRow[], total = items.length) {
+  render(
+    <>
+      <DislikesManager
+        initial={{ items, nextCursor: null, total }}
+        initialQuery={{ q: '', sort: 'newest' }}
+        takeOut={takeOut}
+        restore={restore}
+      />
+      <Toaster />
+    </>,
+  );
 }
-const success = (data: unknown) => response({ success: true, data });
-const failure = (message: string) => response({ success: false, error: { code: 'X', message } });
 
-const fetchMock = vi.fn<(input: string, init?: RequestInit) => Promise<Response>>();
-
-/** The whole fetch surface of the component, per test overridable. */
-let routes: {
-  page: (url: string) => Promise<Response>;
-  bulk: () => Promise<Response>;
-  remove: () => Promise<Response>;
+const check = (name: string) => {
+  fireEvent.click(screen.getByRole('checkbox', { name }));
 };
-
-/** Every call the component made with this HTTP method. */
-function callsWithMethod(method: string) {
-  return fetchMock.mock.calls.filter(([, init]) => (init?.method ?? 'GET') === method);
-}
 
 beforeEach(() => {
-  routes = {
-    page: (url) => Promise.resolve(success(url.includes('cursor=') ? PAGE_TWO : PAGE_ONE)),
-    bulk: () => Promise.resolve(success({ removed: 2 })),
-    remove: () => Promise.resolve(success({ removed: true })),
-  };
-
-  fetchMock.mockImplementation((input, init) => {
-    const method = init?.method ?? 'GET';
-    if (method === 'POST') return routes.bulk();
-    if (method === 'DELETE') return routes.remove();
-    return routes.page(input);
-  });
-
-  vi.stubGlobal('fetch', fetchMock);
+  setUpList('/dashboard/dislikes');
+  takeOut.mockReset().mockResolvedValue({ status: 'done', undoToken: 'token' });
+  restore.mockReset().mockResolvedValue({ status: 'done' });
 });
-
-afterEach(() => {
-  fetchMock.mockReset();
-  vi.unstubAllGlobals();
-});
-
-describe('formatDislikedAt', () => {
-  it('shows a clock for today and a date for anything older', () => {
-    expect(formatDislikedAt(new Date().toISOString())).toContain(':');
-    expect(formatDislikedAt('2020-03-04T05:06:07.000Z')).not.toContain(':');
-    expect(formatDislikedAt('not a date')).toBe('');
-  });
-});
+afterEach(tearDownList);
 
 describe('DislikesManager', () => {
-  it('renders the first page once it arrives', async () => {
-    render(<DislikesManager />);
-
-    expect(await screen.findByText('Alpha')).toBeInTheDocument();
-    expect(screen.getByText('Beta')).toBeInTheDocument();
-    expect(screen.getByText('2 of 3 rejected tracks')).toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/user/dislikes?limit=50');
+  it('says where each dislike came from', () => {
+    setup([song('A'), song('B', 'command'), song('C', 'dashboard'), song('D', 'import')]);
+    for (const label of ['Player button', 'Discord command', 'Dashboard', 'import']) {
+      expect(screen.getByText(label)).toBeInTheDocument();
+    }
+    expect(screen.queryByText(/not like|rejected/iu)).toBeNull();
+    expect(screen.queryByText(/capped/u)).toBeNull();
   });
 
-  it('appends the next page and drops "Load more" at the end', async () => {
-    render(<DislikesManager />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Load more' }));
-
-    expect(await screen.findByText('Gamma')).toBeInTheDocument();
-    expect(screen.getByText('Alpha')).toBeInTheDocument();
-    expect(screen.getByText('3 of 3 rejected tracks')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Load more' })).toBeNull();
-    expect(fetchMock.mock.calls[1]?.[0]).toBe('/api/user/dislikes?cursor=cursor-2&limit=50');
+  it('warns near the cap', () => {
+    setup([song('A')], 460);
+    expect(screen.getByText(/capped at 500/u)).toBeInTheDocument();
   });
 
-  it('removes a selection with one bulk request', async () => {
-    render(<DislikesManager />);
-    await screen.findByText('Alpha');
+  it('shows an empty state', () => {
+    setup([]);
+    expect(screen.getByRole('heading', { name: 'Nothing disliked yet' })).toBeInTheDocument();
+  });
 
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Alpha by Artist A' }));
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Beta by Artist B' }));
-    fireEvent.click(screen.getByRole('button', { name: /Remove selected \(2\)/ }));
-    fireEvent.click(screen.getByRole('button', { name: /Yes, remove 2/ }));
-
+  it('removes all selected songs and restores them', async () => {
+    setup([song('A'), song('B')]);
+    check('Select all loaded songs');
+    fireEvent.click(screen.getByRole('button', { name: 'Remove selected (2)' }));
+    expect(takeOut).toHaveBeenCalledWith(['key-A', 'key-B']);
+    expect(rowTitles()).toEqual([]);
+    fireEvent.click(await screen.findByRole('button', { name: 'Undo' }));
     await waitFor(() => {
-      expect(screen.queryByText('Alpha')).toBeNull();
+      expect(rowTitles()).toEqual(['A', 'B']);
     });
-    expect(screen.queryByText('Beta')).toBeNull();
-
-    const posts = callsWithMethod('POST');
-    expect(posts).toHaveLength(1);
-    expect(posts[0]?.[0]).toBe('/api/user/dislikes/remove');
-    expect(JSON.parse(posts[0]?.[1]?.body as string)).toEqual({
-      trackKeys: ['alpha::1', 'beta::2'],
-    });
+    expect(screen.queryByRole('button', { name: /Remove selected/u })).toBeNull();
   });
 
-  it('keeps the rows and shows the error when a bulk removal fails', async () => {
-    routes.bulk = () => Promise.resolve(failure('Too many at once.'));
-    render(<DislikesManager />);
-    await screen.findByText('Alpha');
-
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Alpha by Artist A' }));
-    fireEvent.click(screen.getByRole('button', { name: /Remove selected \(1\)/ }));
-    fireEvent.click(screen.getByRole('button', { name: /Yes, remove 1/ }));
-
-    expect(await screen.findByRole('alert')).toHaveTextContent('Too many at once.');
-    expect(screen.getByText('Alpha')).toBeInTheDocument();
-    expect(screen.getByText('Beta')).toBeInTheDocument();
-  });
-
-  it('removes a single row through the DELETE route', async () => {
-    render(<DislikesManager />);
-    await screen.findByText('Alpha');
-
-    fireEvent.click(screen.getAllByRole('button', { name: 'Remove' })[0]!);
-
+  it('removes in chunks of 100 and undoes every chunk', async () => {
+    takeOut.mockImplementation((keys) =>
+      Promise.resolve({ status: 'done', undoToken: String(keys.length) }),
+    );
+    setup(Array.from({ length: 150 }, (_, index) => song(`S${String(index)}`)));
+    check('Select all loaded songs');
+    fireEvent.click(screen.getByRole('button', { name: 'Remove selected (150)' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Undo' }));
     await waitFor(() => {
-      expect(screen.queryByText('Alpha')).toBeNull();
+      expect(restore.mock.calls).toEqual([['100'], ['50']]);
     });
-    expect(screen.getByText('Beta')).toBeInTheDocument();
+    expect(screen.getByText('150 songs', { selector: 'p:not([role])' })).toBeInTheDocument();
+  });
 
-    const deletes = callsWithMethod('DELETE');
-    expect(deletes).toHaveLength(1);
-    expect(deletes[0]?.[0]).toBe('/api/user/dislikes/alpha%3A%3A1');
-    expect(screen.getByText('1 of 2 rejected tracks')).toBeInTheDocument();
+  it('brings back only what a failing bulk removal did not delete', async () => {
+    takeOut
+      .mockResolvedValueOnce({ status: 'done', undoToken: null })
+      .mockResolvedValueOnce({ status: 'error', message: 'Too fast.' });
+    setup(Array.from({ length: 101 }, (_, index) => song(`S${String(index)}`)));
+    check('Select all loaded songs');
+    fireEvent.click(screen.getByRole('button', { name: 'Remove selected (101)' }));
+    await waitFor(() => {
+      expect(rowTitles()).toEqual(['S100']);
+    });
+    expect(screen.getAllByText('Too fast.')).not.toHaveLength(0);
+    expect(screen.getAllByText('Removed 100 songs from Disliked')).not.toHaveLength(0);
+    expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull();
+  });
+
+  it('drops selections a search no longer lists', async () => {
+    fetchMock.mockImplementation(() => answer({ items: [song('B')], nextCursor: null, total: 1 }));
+    setup([song('A'), song('B')]);
+    check('Select all loaded songs');
+    const box = screen.getByRole('searchbox', { name: 'Search disliked songs' });
+    fireEvent.change(box, { target: { value: 'b' } });
+    fireEvent.keyDown(box, { key: 'Enter' });
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Remove selected (1)' })).toBeInTheDocument();
+    });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/user/dislikes?q=b&limit=50');
+  });
+
+  it('puts focus in the list after removing everything by keyboard', async () => {
+    setup([song('A'), song('B')]);
+    check('Select all loaded songs');
+    const remove = screen.getByRole('button', { name: 'Remove selected (2)' });
+    remove.focus();
+    fireEvent.click(remove);
+    await waitFor(() => {
+      expect(document.activeElement?.tagName).toBe('SECTION');
+    });
+  });
+
+  it('warns again after an Undo under a search', async () => {
+    fetchMock.mockImplementation(() => answer({ items: [song('A')], nextCursor: null, total: 1 }));
+    setup([song('A'), song('B')], 450);
+    fireEvent.click(screen.getByRole('button', { name: 'Remove B' }));
+    const box = screen.getByRole('searchbox', { name: 'Search disliked songs' });
+    fireEvent.change(box, { target: { value: 'a' } });
+    fireEvent.keyDown(box, { key: 'Enter' });
+    expect(screen.queryByText(/capped at 500/u)).toBeNull();
+    fireEvent.click(await screen.findByRole('button', { name: 'Undo' }));
+    await waitFor(() => {
+      expect(screen.getByText(/capped at 500/u)).toBeInTheDocument();
+    });
   });
 });
