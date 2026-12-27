@@ -43,6 +43,8 @@ const CACHE_TIMEOUT_MS = 1_000;
 /** Discord's JSON codes that mean the person is not there any more. */
 const GONE_CODES: ReadonlySet<number> = new Set([10007, 10013]);
 const UNAVAILABLE = 'Role and member names are not available right now.';
+/** The limit is on our bot token, so the reader is not told to slow down. */
+const BUSY = 'Discord is busy. Please try again shortly.';
 
 export interface GuildRole {
   readonly id: string;
@@ -426,7 +428,7 @@ async function discordGet<T>(
   const pauseKey = `${lookup}:${guildId}`;
   if (isRefused(pauseKey)) throw new UpstreamError(UNAVAILABLE);
   const wait = pausedFor(pauseKey);
-  if (wait > 0) throw new RateLimitError(Math.ceil(wait / 1000));
+  if (wait > 0) throw new RateLimitError(Math.ceil(wait / 1000), BUSY);
 
   const { BOT_TOKEN } = getEnv();
   if (BOT_TOKEN === undefined) throw new UpstreamError(UNAVAILABLE);
@@ -476,5 +478,5 @@ function pause(pauseKey: string, headers: Headers): RateLimitError {
     }
     pausedUntil.set(pauseKey, until);
   }
-  return new RateLimitError(seconds);
+  return new RateLimitError(seconds, BUSY);
 }

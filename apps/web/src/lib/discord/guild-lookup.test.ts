@@ -263,8 +263,14 @@ describe('429', () => {
     await expect(listGuildRoles(GUILD)).rejects.toMatchObject({
       statusCode: 429,
       retryAfterSeconds: 2,
+      message: 'Discord is busy. Please try again shortly.',
     });
-    await expect(listGuildRoles(GUILD)).rejects.toMatchObject({ statusCode: 429 });
+    // The fail-fast while paused says the same.
+    await expect(listGuildRoles(GUILD)).rejects.toMatchObject({
+      statusCode: 429,
+      retryAfterSeconds: 2,
+      message: 'Discord is busy. Please try again shortly.',
+    });
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
     await expect(listGuildRoles(OTHER)).resolves.toEqual([]);
