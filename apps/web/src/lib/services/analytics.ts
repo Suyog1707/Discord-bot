@@ -147,17 +147,18 @@ export async function listAnalyticsServers(userId: string): Promise<readonly Ana
 }
 
 /** Each song's latest play in the window, newest first. */
+/** The latest songs, each with the number of different songs in the window. */
 function recentSongs(
   guildId: string,
   since: Date,
   until: Date,
-): Promise<readonly Omit<RecentPlay, 'artworkUrl'>[]> {
+): Promise<readonly (Omit<RecentPlay, 'artworkUrl'> & { readonly songs: number })[]> {
   const latest = latestPerSong(
     Prisma.sql`h.id, h.title, h.author, h.uri, h.source::text AS source, h.skipped, h."playedAt"`,
     Prisma.sql`h."guildId" = ${guildId} AND h."playedAt" BETWEEN ${since} AND ${until}`,
   );
   return getDb().$queryRaw(Prisma.sql`
-    SELECT * FROM (${latest}) songs
+    SELECT *, COUNT(*) OVER ()::int AS songs FROM (${latest}) latest
     ORDER BY "playedAt" DESC, id DESC
     LIMIT ${RECENT_LIMIT}
   `);
@@ -229,7 +230,7 @@ async function loadGuildAnalytics(guildId: string, days: AnalyticsDays): Promise
   return {
     days,
     totalPlays,
-    uniqueTracks: grouped.length,
+    uniqueTracks: recent[0]?.songs ?? 0,
     skipRate: totalPlays === 0 ? 0 : skippedPlays / totalPlays,
     topTracks: grouped.map((row) => ({
       identifier: row.identifier,
@@ -238,7 +239,7 @@ async function loadGuildAnalytics(guildId: string, days: AnalyticsDays): Promise
       plays: row._count.identifier,
       artworkUrl: covers(uriOf.get(row.identifier) ?? null),
     })),
-    recentPlays: recent.map((row) => ({
+    recentPlays: recent.map(({ songs: _, ...row }) => ({
       ...row,
       source: row.source.toLowerCase(),
       artworkUrl: covers(row.uri),

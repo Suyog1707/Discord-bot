@@ -302,6 +302,23 @@ describe.runIf(url !== undefined)('history and analytics against PostgreSQL', ()
     expect(mocks.redis.size).toBe(0);
   });
 
+  it('counts different songs past the length of either list', async () => {
+    await newGuild();
+    const user = await newUser();
+    await play(
+      user,
+      ...Array.from({ length: 31 }, (_, index) => ({
+        title: `Song ${String(index)}`,
+        identifier: `id-${String(index)}`,
+        playedAt: ago((index + 1) * HOUR),
+      })),
+    );
+    const month = await getGuildAnalytics(user, 'discord');
+    expect(month.uniqueTracks).toBe(31);
+    expect(month.recentPlays).toHaveLength(25);
+    expect(month.recentPlays[0]).not.toHaveProperty('songs');
+  });
+
   it('counts every play in analytics but lists each song once', async () => {
     await newGuild();
     const user = await newUser();
@@ -316,7 +333,7 @@ describe.runIf(url !== undefined)('history and analytics against PostgreSQL', ()
 
     const month = await getGuildAnalytics(user, 'discord');
 
-    expect(month).toMatchObject({ days: 30, totalPlays: 3, uniqueTracks: 2 });
+    expect(month).toMatchObject({ days: 30, totalPlays: 3, uniqueTracks: 1 });
     expect(month.skipRate).toBeCloseTo(1 / 3);
     expect(month.topTracks.map((track) => track.plays)).toEqual([2, 1]);
     expect(month.recentPlays.map((one) => [one.title, one.uri, one.source])).toEqual([
