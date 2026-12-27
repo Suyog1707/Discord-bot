@@ -73,7 +73,7 @@ export default async function ServerDetailPage({
         <div className="flex min-w-0 items-center gap-4">
           <ServerIcon icon={icon} />
           <div className="min-w-0">
-            <h1 className="truncate text-3xl font-semibold tracking-tight">{detail.name}</h1>
+            <h1 className="break-words text-3xl font-semibold tracking-tight">{detail.name}</h1>
             <div className="mt-1.5 flex flex-wrap items-center gap-3">
               <Badge variant="success">Bot active</Badge>
               <AppLink

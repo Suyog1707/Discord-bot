@@ -117,7 +117,7 @@ export async function sendPlayerCommand(
   if (owner === null) {
     throw new UpstreamError(
       (await anyPlayerOnline())
-        ? 'The bot is not in that voice channel any more. Use `/play` or `/join` to bring it back.'
+        ? 'The bot is not in that voice channel any more. Use /play or /join to bring it back.'
         : 'The bot is not running right now.',
     );
   }

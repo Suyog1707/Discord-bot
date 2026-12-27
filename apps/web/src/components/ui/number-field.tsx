@@ -149,7 +149,8 @@ export function NumberField({
           const number = parse(event.target.value);
           if (number !== null && number !== clamp(number)) write(clamp(number));
         }}
-        className="md:pointer-fine:text-sm h-full w-16 min-w-0 flex-1 appearance-none bg-transparent text-center text-base tabular-nums [-moz-appearance:textfield] focus-visible:-outline-offset-2 [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+        // 44px like the buttons: h-full would lose the border's 2px.
+        className="md:pointer-fine:text-sm -my-px h-11 w-16 min-w-0 flex-1 appearance-none bg-transparent text-center text-base tabular-nums [-moz-appearance:textfield] focus-visible:-outline-offset-2 [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
       />
       {suffix !== undefined && <span className="text-muted-foreground pr-1 text-sm">{suffix}</span>}
       <button

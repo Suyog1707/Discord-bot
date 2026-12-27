@@ -67,6 +67,11 @@ describe('NumberField', () => {
     expect(box()).toHaveValue(down);
   });
 
+  it('gives the input the full 44px inside the border', () => {
+    render(<NumberField aria-label="Minutes" />);
+    expect(box()).toHaveClass('h-11', '-my-px');
+  });
+
   it('clamps on blur, not while typing', () => {
     const change = vi.fn();
     render(<NumberField aria-label="Minutes" min={10} max={60} onValueChange={change} />);
