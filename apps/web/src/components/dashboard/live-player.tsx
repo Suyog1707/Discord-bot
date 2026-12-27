@@ -7,7 +7,7 @@
  * comes back on the same stream, so nothing here guesses at the result.
  */
 import { Play, Volume2, VolumeX, X } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import type { PlayerSnapshot } from '@discord-music/shared';
 
@@ -188,13 +188,30 @@ export function LivePlayer({
   );
 }
 
+/** How long an accepted level may take to come back from the bot. */
+const VOLUME_WAIT_MS = 6_000;
+
 /** Sends once, when the thumb is let go, rather than on every step of a drag. */
 function VolumeSlider({ volume, send }: { volume: number; send: Room['send'] }) {
   const [draft, setDraft] = useState<number | null>(null);
+  /** Counts moves of the thumb, so an older command's answer changes nothing. */
+  const moves = useRef(0);
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const newMove = () => {
+    moves.current += 1;
+    clearTimeout(timer.current);
+    return moves.current;
+  };
   // The new level has come back from the bot: follow it again.
   useEffect(() => {
     setDraft(null);
   }, [volume]);
+  useEffect(
+    () => () => {
+      newMove();
+    },
+    [],
+  );
 
   return (
     <div className="text-muted-foreground flex min-h-11 w-full items-center gap-3 md:ml-auto md:w-56">
@@ -205,9 +222,23 @@ function VolumeSlider({ volume, send }: { volume: number; send: Room['send'] }) 
         max={200}
         suffix="%"
         value={draft ?? volume}
-        onValueChange={setDraft}
+        onValueChange={(next) => {
+          newMove();
+          setDraft(next);
+        }}
         onValueCommit={(next) => {
-          if (next !== volume) void send({ action: 'volume', volume: next });
+          if (next === volume) return;
+          const move = newMove();
+          void send({ action: 'volume', volume: next }).then((accepted) => {
+            if (move !== moves.current) return;
+            if (!accepted) setDraft(null);
+            else {
+              // Accepted but never applied: show the real level again.
+              timer.current = setTimeout(() => {
+                setDraft(null);
+              }, VOLUME_WAIT_MS);
+            }
+          });
         }}
       />
     </div>

@@ -1,11 +1,12 @@
-import { fireEvent, render, screen } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { LivePlayer } from './live-player';
 
 const mocks = vi.hoisted(() => ({
   send: vi.fn(),
   volume: 150,
+  accept: true,
   uri: null as string | null,
   source: 'youtube',
   requestedByName: 'me',
@@ -43,6 +44,8 @@ const slider = () => screen.getByRole('slider', { name: 'Volume percent' });
 
 beforeEach(() => {
   mocks.send.mockReset();
+  mocks.send.mockImplementation(() => Promise.resolve(mocks.accept));
+  mocks.accept = true;
   mocks.volume = 150;
   mocks.uri = null;
 });
@@ -100,5 +103,70 @@ describe('LivePlayer', () => {
   it('lets a long room name wrap', () => {
     render(<LivePlayer guildId="g" voiceChannelId="v" name={'x'.repeat(100)} initial={null} />);
     expect(screen.getByText(/Live in x+/)).toHaveClass('min-w-0', 'break-words');
+  });
+});
+
+describe('volume that does not take', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+  const drag = (value: number) => {
+    fireEvent.change(slider(), { target: { value: String(value) } });
+    fireEvent.pointerUp(slider());
+  };
+  const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+
+  it('returns at once when the command is refused', async () => {
+    mocks.accept = false;
+    render(player());
+    await act(async () => {
+      drag(90);
+      await Promise.resolve();
+    });
+    expect(slider()).toHaveValue('150');
+  });
+
+  it('returns after six seconds without a change', async () => {
+    vi.useFakeTimers();
+    render(player());
+    drag(90);
+    await pass(5_900);
+    expect(slider()).toHaveValue('90');
+    await pass(100);
+    expect(slider()).toHaveValue('150');
+  });
+
+  it('leaves a newer move alone when an older command answers or times out', async () => {
+    vi.useFakeTimers();
+    let answer: (accepted: boolean) => void = () => undefined;
+    mocks.send.mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          answer = resolve;
+        }),
+    );
+    render(player());
+    drag(90);
+    fireEvent.change(slider(), { target: { value: '60' } });
+    await act(async () => {
+      answer(false);
+      await Promise.resolve();
+    });
+    expect(slider()).toHaveValue('60');
+    fireEvent.pointerUp(slider());
+    await pass(3_000);
+    fireEvent.change(slider(), { target: { value: '30' } });
+    await pass(10_000);
+    expect(slider()).toHaveValue('30');
+  });
+
+  it('clears its timer when the player goes', async () => {
+    vi.useFakeTimers();
+    const { unmount } = render(player());
+    drag(90);
+    await pass(0);
+    expect(vi.getTimerCount()).toBe(1);
+    unmount();
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
