@@ -8,6 +8,8 @@ import { NotFoundError } from '@discord-music/shared';
 
 import { getDb } from '@/lib/db';
 import { detectDevice } from '@/lib/device';
+import { getSpotifyStatus } from '@/lib/services/spotify';
+import { isSpotifyConfigured } from '@/lib/spotify/client';
 
 export async function getProfile(userId: string) {
   const db = getDb();
@@ -102,3 +104,15 @@ export async function revokeOtherSessions(
 export async function endSession(sessionToken: string): Promise<void> {
   await getDb().session.deleteMany({ where: { sessionToken } });
 }
+
+/** Everything the settings page shows, read at once. */
+export async function getSettingsPage(userId: string, currentSessionToken: string | null) {
+  const [profile, sessions, spotify] = await Promise.all([
+    getProfile(userId),
+    listSessions(userId, currentSessionToken),
+    getSpotifyStatus(userId),
+  ]);
+  return { profile, sessions, spotify, spotifyConfigured: isSpotifyConfigured() };
+}
+
+export type SettingsPage = Awaited<ReturnType<typeof getSettingsPage>>;

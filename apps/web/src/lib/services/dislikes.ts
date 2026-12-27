@@ -17,10 +17,9 @@ import 'server-only';
  */
 import {
   addDislike,
-  countDislikes,
   listDislikes as listDislikeRows,
-  pageDislikes,
   removeDislike,
+  Prisma,
   removeDislikes,
 } from '@discord-music/database';
 import {
@@ -36,6 +35,14 @@ import {
 import { getDb } from '@/lib/db';
 import { getLogger } from '@/lib/logger';
 import { getRedis } from '@/lib/redis';
+import {
+  normaliseSongQuery,
+  SONG_PAGE_SIZE,
+  songPage,
+  songPageQuerySchema,
+  type SongPageQuery,
+} from '@/lib/services/song-page';
+import { cachedForUser, clearUserCache } from '@/lib/services/user-cache';
 
 /** One rejected song, as the dashboard renders it. */
 export interface DislikeView {
@@ -50,7 +57,7 @@ export interface DislikeView {
 }
 
 /** Ceiling on one page of the list, in the spirit of `HISTORY_PAGE_SIZE`. */
-export const DISLIKES_PAGE_SIZE = 100;
+export const DISLIKES_PAGE_SIZE = SONG_PAGE_SIZE;
 
 /**
  * How many keys a bulk removal may still announce to a live player.
@@ -63,11 +70,8 @@ export const DISLIKES_PAGE_SIZE = 100;
  */
 const LIVE_COMMAND_MAX_KEYS = 10;
 
-/** `?cursor=&limit=` on the list route. */
-export const dislikePageQuerySchema = z.object({
-  cursor: z.string().min(1).max(200).optional(),
-  limit: z.coerce.number().int().min(1).max(DISLIKES_PAGE_SIZE).optional(),
-});
+/** `?cursor=&limit=&q=&sort=` on the list route. */
+export const dislikePageQuerySchema = songPageQuerySchema;
 
 export type DislikePageQuery = z.input<typeof dislikePageQuerySchema>;
 
@@ -91,8 +95,8 @@ export interface DislikePageView {
   readonly items: readonly DislikeView[];
   /** Send back as `?cursor=` for the next page; `null` at the end of the list. */
   readonly nextCursor: string | null;
-  /** Present only on the first page — see `pageDislikesForUser`. */
-  readonly total?: number;
+  /** Dislikes matching the search, not only those on this page. */
+  readonly total: number;
 }
 
 /**
@@ -173,7 +177,7 @@ function toView(row: {
 /**
  * The listener's rejected songs, newest first.
  *
- * The unpaginated read the server-rendered page still uses. New callers want
+ * The unpaginated read, which the dashboard no longer calls. Use
  * `pageDislikesForUser`: at the 500-row cap this returns only the newest
  * hundred, which is a view of the list rather than the list.
  */
@@ -185,38 +189,23 @@ export async function listDislikes(user: {
   return rows.map(toView);
 }
 
-/**
- * One page of rejected songs, newest first.
- *
- * `total` comes back only when no cursor was given. It is there to say how
- * close this listener is to the 500 cap, which is a thing to show once at the
- * top of the list — paying for a `COUNT` on every "Load more" would be spending
- * a query per page on a number nobody re-reads.
- *
- * A cursor that is stale — the row behind it was just removed — is not an
- * error; the database layer serves the first page for it, and the caller sees a
- * list that starts over rather than a failure.
- */
-export async function pageDislikesForUser(
-  user: { readonly discordId: string },
-  // `| undefined` explicitly: under `exactOptionalPropertyTypes` a parsed query
-  // object with absent keys typed as optional cannot be passed otherwise.
-  options: {
-    readonly cursor?: string | null | undefined;
-    readonly limit?: number | undefined;
-  } = {},
+async function loadDislikes(userId: string, query: SongPageQuery): Promise<DislikePageView> {
+  const { rows, nextCursor, total } = await songPage<DislikeView & { id: string; at: Date }>(
+    Prisma.sql`SELECT id, "trackKey", title, author, isrc, source, "createdAt",
+                      "createdAt" AS "at"
+               FROM disliked_tracks WHERE "userId" = ${userId}`,
+    query,
+  );
+  return { items: rows.map(toView), nextCursor, total };
+}
+
+/** One page of rejected songs, newest first unless `sort` says otherwise. */
+export function pageDislikesForUser(
+  user: { readonly id: string },
+  query: SongPageQuery = {},
 ): Promise<DislikePageView> {
-  const db = getDb();
-  const cursor = options.cursor ?? null;
-
-  const page = await pageDislikes(db, user.discordId, {
-    ...(options.limit === undefined ? {} : { limit: options.limit }),
-    ...(cursor === null ? {} : { cursor }),
-  });
-  const items = page.rows.map(toView);
-
-  if (cursor !== null) return { items, nextCursor: page.nextCursor };
-  return { items, nextCursor: page.nextCursor, total: await countDislikes(db, user.discordId) };
+  const key = JSON.stringify(['dislikes', normaliseSongQuery(query)]);
+  return cachedForUser(user.id, key, () => loadDislikes(user.id, query));
 }
 
 /**
@@ -228,7 +217,7 @@ export async function pageDislikesForUser(
  *   double click is not an error.
  */
 export async function addDislikeForUser(
-  user: { readonly discordId: string; readonly username: string },
+  user: { readonly id: string; readonly discordId: string; readonly username: string },
   input: unknown,
   opts?: { readonly guildId?: string },
 ): Promise<{ readonly added: boolean; readonly trackKey: string }> {
@@ -249,7 +238,9 @@ export async function addDislikeForUser(
       ...(parsed.trackKey === undefined ? {} : { trackKey: parsed.trackKey }),
     },
     'dashboard',
-  );
+  ).finally(() => {
+    clearUserCache(user.id);
+  });
 
   // Both ids or neither: the live half of a dislike acts on one room, and
   // without knowing which there is nothing to tell. The database row — which
@@ -278,12 +269,14 @@ export async function addDislikeForUser(
  * @returns Whether a row was removed.
  */
 export async function removeDislikeForUser(
-  user: { readonly discordId: string },
+  user: { readonly id: string; readonly discordId: string },
   trackKey: string,
   guildId?: string,
   voiceChannelId?: string,
 ): Promise<boolean> {
-  const removed = await removeDislike(getDb(), user.discordId, trackKey);
+  const removed = await removeDislike(getDb(), user.discordId, trackKey).finally(() => {
+    clearUserCache(user.id);
+  });
 
   if (removed && guildId !== undefined && voiceChannelId !== undefined) {
     await publishToPlayer({
@@ -314,13 +307,15 @@ export async function removeDislikeForUser(
  * @returns How many rows were actually removed.
  */
 export async function removeDislikesForUser(
-  user: { readonly discordId: string },
+  user: { readonly id: string; readonly discordId: string },
   trackKeys: readonly string[],
   guildId?: string,
   voiceChannelId?: string,
 ): Promise<number> {
   const keys = [...new Set(trackKeys)];
-  const removed = await removeDislikes(getDb(), user.discordId, keys);
+  const removed = await removeDislikes(getDb(), user.discordId, keys).finally(() => {
+    clearUserCache(user.id);
+  });
 
   if (
     removed > 0 &&

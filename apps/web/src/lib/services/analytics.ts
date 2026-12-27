@@ -6,7 +6,7 @@ import 'server-only';
  * is limited to what `listServers` says the user manages.
  */
 import { Prisma } from '@discord-music/database';
-import { z } from '@discord-music/shared';
+import { ForbiddenError, NotFoundError, z } from '@discord-music/shared';
 
 import { requireManagedGuild } from '@/lib/authz';
 import { getDb } from '@/lib/db';
@@ -15,6 +15,8 @@ import { getReadyRedis } from '@/lib/redis';
 import { coversByUri } from '@/lib/services/covers';
 import { listServers, type ServerListEntry } from '@/lib/services/guilds';
 import { latestPerSong } from '@/lib/services/song-key';
+import { redisWithin } from '@/lib/services/undo';
+import { cachedForUser } from '@/lib/services/user-cache';
 
 export interface TopTrack {
   readonly identifier: string;
@@ -79,8 +81,6 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const RECENT_LIMIT = 25;
 
 const LAST_VIEWED_TTL_SECONDS = 90 * 24 * 60 * 60;
-/** How long the server list waits for Redis before going without the answer. */
-const REDIS_WAIT_MS = 300;
 
 const lastViewedKey = (userId: string) => `analytics:last-viewed:${userId}`;
 
@@ -102,23 +102,27 @@ async function rememberLastViewed(userId: string, discordGuildId: string): Promi
   }
 }
 
+/** The server list goes without this answer when Redis is slow or down. */
 async function readLastViewed(userId: string): Promise<string | null> {
-  let timer: NodeJS.Timeout | undefined;
-  const gaveUp = new Promise<null>((_resolve, reject) => {
-    timer = setTimeout(() => {
-      reject(new Error('Redis did not answer in time.'));
-    }, REDIS_WAIT_MS);
-  });
-  const read = async () => (await (await getReadyRedis())?.get(lastViewedKey(userId))) ?? null;
-
   try {
-    return await Promise.race([read(), gaveUp]);
+    return (await redisWithin((redis) => redis.get(lastViewedKey(userId)))) ?? null;
   } catch (error) {
     warnLastViewed(error);
     return null;
-  } finally {
-    clearTimeout(timer);
   }
+}
+
+function playsPerServer(
+  discordIds: readonly string[],
+): Promise<readonly { discordId: string; plays: number }[]> {
+  const since = new Date(Date.now() - 30 * DAY_MS);
+  return getDb().$queryRaw(Prisma.sql`
+    SELECT g."discordId", COUNT(*)::int AS plays
+    FROM guilds g
+    JOIN song_history h ON h."guildId" = g.id AND h."playedAt" >= ${since}
+    WHERE g."discordId" IN (${Prisma.join([...discordIds])})
+    GROUP BY g."discordId"
+  `);
 }
 
 /** The manageable servers, in `listServers` order, with what analytics shows of each. */
@@ -129,15 +133,8 @@ export async function listAnalyticsServers(userId: string): Promise<readonly Ana
     return servers.map((server) => ({ ...server, plays30d: 0, lastViewed: false }));
   }
 
-  const since = new Date(Date.now() - 30 * DAY_MS);
   const [rows, lastViewed] = await Promise.all([
-    getDb().$queryRaw<readonly { discordId: string; plays: number }[]>(Prisma.sql`
-      SELECT g."discordId", COUNT(*)::int AS plays
-      FROM guilds g
-      JOIN song_history h ON h."guildId" = g.id AND h."playedAt" >= ${since}
-      WHERE g."discordId" IN (${Prisma.join(present)})
-      GROUP BY g."discordId"
-    `),
+    cachedForUser(userId, JSON.stringify(['plays', present]), () => playsPerServer(present)),
     readLastViewed(userId),
   ]);
   const playsOf = new Map(rows.map((row) => [row.discordId, row.plays]));
@@ -196,40 +193,37 @@ function fillDates(rows: readonly DailyPlays[], since: Date, until: Date): Daily
   return dates;
 }
 
-export async function getGuildAnalytics(
-  userId: string,
-  discordGuildId: string,
-  days: AnalyticsDays = 30,
-): Promise<GuildAnalytics> {
-  const { guild } = await requireManagedGuild(userId, discordGuildId);
-  void rememberLastViewed(userId, discordGuildId);
-
+/** Grouping drops the link, which is what a cover is found by. */
+async function topTracks(where: Prisma.SongHistoryWhereInput) {
   const db = getDb();
-  const until = new Date();
-  const since = new Date(until.getTime() - days * DAY_MS);
-  const where = { guildId: guild.id, playedAt: { gte: since, lte: until } };
-
-  const [totalPlays, skippedPlays, grouped, recent, byDate] = await Promise.all([
-    db.songHistory.count({ where }),
-    db.songHistory.count({ where: { ...where, skipped: true } }),
-    db.songHistory.groupBy({
-      by: ['identifier', 'title', 'author'],
-      where,
-      _count: { identifier: true },
-      orderBy: { _count: { identifier: 'desc' } },
-      take: 10,
-    }),
-    recentSongs(guild.id, since, until),
-    playsByDate(guild.id, since, until),
-  ]);
-
-  // Grouping drops the link, which is what a cover is found by.
+  const grouped = await db.songHistory.groupBy({
+    by: ['identifier', 'title', 'author'],
+    where,
+    _count: { identifier: true },
+    orderBy: { _count: { identifier: 'desc' } },
+    take: 10,
+  });
   const links = await db.songHistory.findMany({
     where: { ...where, identifier: { in: grouped.map((row) => row.identifier) } },
     distinct: ['identifier'],
     select: { identifier: true, uri: true },
   });
-  const uriOf = new Map(links.map((row) => [row.identifier, row.uri]));
+  return { grouped, uriOf: new Map(links.map((row) => [row.identifier, row.uri])) };
+}
+
+async function loadGuildAnalytics(guildId: string, days: AnalyticsDays): Promise<GuildAnalytics> {
+  const db = getDb();
+  const until = new Date();
+  const since = new Date(until.getTime() - days * DAY_MS);
+  const where = { guildId, playedAt: { gte: since, lte: until } };
+
+  const [totalPlays, skippedPlays, { grouped, uriOf }, recent, byDate] = await Promise.all([
+    db.songHistory.count({ where }),
+    db.songHistory.count({ where: { ...where, skipped: true } }),
+    topTracks(where),
+    recentSongs(guildId, since, until),
+    playsByDate(guildId, since, until),
+  ]);
   const covers = await coversByUri([...uriOf.values(), ...recent.map((row) => row.uri)]);
 
   return {
@@ -252,4 +246,76 @@ export async function getGuildAnalytics(
     listeningMs: byDate.reduce((sum, row) => sum + row.ms, 0),
     daily: fillDates(byDate, since, until),
   };
+}
+
+export async function getGuildAnalytics(
+  userId: string,
+  discordGuildId: string,
+  days: AnalyticsDays = 30,
+): Promise<GuildAnalytics> {
+  // Outside the cache: permission is checked on every call.
+  const { guild } = await requireManagedGuild(userId, discordGuildId);
+  void rememberLastViewed(userId, discordGuildId);
+
+  return cachedForUser(userId, JSON.stringify(['analytics', guild.id, days]), () =>
+    loadGuildAnalytics(guild.id, days),
+  );
+}
+
+export interface AnalyticsPage {
+  /** Only the servers the bot is in. */
+  readonly servers: readonly AnalyticsServer[];
+  readonly selectedId: string | null;
+  readonly days: AnalyticsDays;
+  /** `null` with no server to show, or one that can no longer be managed. */
+  readonly analytics: GuildAnalytics | null;
+}
+
+/** Not the user's to see: the two ways `requireManagedGuild` refuses. */
+function unlessUnmanageable(error: unknown): null {
+  if (error instanceof ForbiddenError || error instanceof NotFoundError) return null;
+  throw error;
+}
+
+/**
+ * The analytics page in one call: the server list, which server is chosen and
+ * its figures. `guild` comes from the page address and is not trusted.
+ */
+export async function getAnalyticsPage(
+  userId: string,
+  options: {
+    readonly guild?: string | undefined;
+    readonly days?: AnalyticsDays | undefined;
+  } = {},
+): Promise<AnalyticsPage> {
+  const { guild, days = 30 } = options;
+  const listed = listAnalyticsServers(userId);
+  // Asked for alongside the list, so the usual case waits for one of them only.
+  const requested =
+    guild === undefined || guild === ''
+      ? null
+      : getGuildAnalytics(userId, guild, days).catch(unlessUnmanageable);
+  // Handled where it is awaited; the list may fail first and leave it behind.
+  requested?.catch(() => undefined);
+
+  const servers = (await listed).filter((server) => server.botPresent);
+  let refused: string | undefined;
+  if (requested !== null) {
+    const analytics = await requested;
+    if (analytics === null) refused = guild;
+    else if (servers.some((server) => server.discordId === guild)) {
+      return { servers, selectedId: guild ?? null, days, analytics };
+    }
+  }
+
+  const choices = servers.filter((server) => server.discordId !== refused);
+  // The sort is stable, so with no plays anywhere the first server wins.
+  const selected =
+    choices.find((server) => server.lastViewed) ??
+    [...choices].sort((a, b) => b.plays30d - a.plays30d)[0];
+  const analytics =
+    selected === undefined
+      ? null
+      : await getGuildAnalytics(userId, selected.discordId, days).catch(unlessUnmanageable);
+  return { servers, selectedId: selected?.discordId ?? null, days, analytics };
 }

@@ -28,6 +28,11 @@ vi.mock('@/lib/logger', () => ({ getLogger: () => ({ warn: vi.fn() }) }));
 
 const { countHistory, listHistory, pageHistory, removeHistoryEntry } = await import('./history');
 const { getGuildAnalytics, listAnalyticsServers } = await import('./analytics');
+const { pageFavorites, removeFavorite } = await import('./favorites');
+const { pageDislikesForUser, removeDislikesForUser } = await import('./dislikes');
+const { restoreDislikes, restoreFavorite, takeOutDislikes, takeOutFavorite } =
+  await import('./undo');
+const { clearUserCache } = await import('./user-cache');
 
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
@@ -77,6 +82,8 @@ describe.runIf(url !== undefined)('history and analytics against PostgreSQL', ()
   async function play(userId: string | null, ...plays: Play[]): Promise<string[]> {
     const data = plays.map((one) => row(userId, one));
     await db.songHistory.createMany({ data });
+    // Written behind the dashboard's back, as the bot does.
+    if (userId !== null) clearUserCache(userId);
     return data.map((one) => one.id ?? '');
   }
   const ago = (ms: number) => new Date(Date.now() - ms);
@@ -107,6 +114,7 @@ describe.runIf(url !== undefined)('history and analytics against PostgreSQL', ()
     mocks.getReadyRedis.mockReset().mockResolvedValue({
       get: (key: string) => Promise.resolve(mocks.redis.get(key) ?? null),
       set: (key: string, value: string) => Promise.resolve(mocks.redis.set(key, value)),
+      del: (key: string) => Promise.resolve(mocks.redis.delete(key)),
     });
   });
   afterAll(async () => {
@@ -239,7 +247,7 @@ describe.runIf(url !== undefined)('history and analytics against PostgreSQL', ()
   it('still reports the total past the last page', async () => {
     const user = await newUser();
     await play(user, {});
-    const cursor = Buffer.from('2000-01-01T00:00:00.000Z|x').toString('base64url');
+    const cursor = Buffer.from('["newest","2000-01-01T00:00:00.000Z","x"]').toString('base64url');
     await expect(pageHistory(user, { cursor })).resolves.toEqual({
       items: [],
       nextCursor: null,
@@ -395,6 +403,300 @@ describe.runIf(url !== undefined)('history and analytics against PostgreSQL', ()
     await expect(summary()).resolves.toMatchObject([{}, ['b', 0, true], {}]);
     mocks.redis.set('analytics:last-viewed:viewer', 'no-longer-managed');
     await expect(summary()).resolves.toMatchObject([['a', 2, false], ['b', 0, false], {}]);
+  });
+
+  // Sorting and search, the same pager behind all three lists.
+  interface Song {
+    readonly title: string;
+    readonly author: string;
+    /** Minutes ago; several songs share each, so pages break inside a tie. */
+    readonly age: number;
+  }
+  const titles = ['Same', 'same', 'Ärger', 'zebra', 'Żółć', '東京', 'alpha beta', '100% _real_'];
+  const authors = ['Twin', 'Ólafur', 'Gamma Ray', 'Delta'];
+  const songs: readonly Song[] = titles.flatMap((title, t) =>
+    authors.map((author, a) => ({
+      title,
+      // History groups ignoring case, so the two "same" titles need their own artists.
+      author: t === 1 ? `${author} two` : author,
+      age: (t + a) % 3,
+    })),
+  );
+
+  type Page = Awaited<ReturnType<typeof pageHistory | typeof pageFavorites>>;
+  interface List {
+    readonly name: string;
+    readonly seed: (userId: string) => Promise<unknown>;
+    readonly page: (userId: string, query: Parameters<typeof pageHistory>[1]) => Promise<unknown>;
+  }
+  const minutes = (age: number) => new Date(Date.UTC(2026, 0, 1, 0, -age));
+  const lists: readonly List[] = [
+    {
+      name: 'history',
+      seed: (userId) =>
+        play(
+          userId,
+          ...songs.map(({ title, author, age }) => ({ title, author, playedAt: minutes(age) })),
+        ),
+      page: (userId, query) => pageHistory(userId, query),
+    },
+    {
+      name: 'favorites',
+      seed: (userId) =>
+        db.favoriteTrack.createMany({
+          data: songs.map(({ title, author, age }, n) => ({
+            userId,
+            identifier: String(n),
+            title,
+            author,
+            durationMs: 1,
+            source: 'YOUTUBE' as const,
+            createdAt: minutes(age),
+          })),
+        }),
+      page: (userId, query) => pageFavorites(userId, query),
+    },
+    {
+      name: 'dislikes',
+      seed: (userId) =>
+        db.dislikedTrack.createMany({
+          data: songs.map(({ title, author, age }, n) => ({
+            userId,
+            trackKey: `key-${String(n)}`,
+            title,
+            author,
+            createdAt: minutes(age),
+          })),
+        }),
+      page: (userId, query) => pageDislikesForUser({ id: userId }, query),
+    },
+  ];
+
+  interface Item {
+    id?: string;
+    trackKey?: string;
+    title: string;
+    author: string;
+  }
+  async function walk(list: List, userId: string, query: object, limit = 5) {
+    const items: Item[] = [];
+    const totals = new Set<number>();
+    let cursor: string | null = null;
+    do {
+      const page = (await list.page(userId, { ...query, limit, cursor })) as Page;
+      items.push(...(page.items as unknown as Item[]));
+      totals.add(page.total);
+      cursor = page.nextCursor;
+    } while (cursor !== null);
+    return { items, totals: [...totals] };
+  }
+  const nameOf = (song: { title: string; author: string }) => `${song.title} / ${song.author}`;
+
+  describe.each(lists)('the $name list', (list) => {
+    it.each(['newest', 'oldest', 'title', 'artist'] as const)(
+      'walks every song once by %s',
+      async (sort) => {
+        const user = await newUser();
+        await list.seed(user);
+
+        const { items, totals } = await walk(list, user, { sort });
+
+        expect(totals).toEqual([songs.length]);
+        expect(items.map(nameOf).sort()).toEqual(songs.map(nameOf).sort());
+        // One page holds them all, so its order is the database's own.
+        const whole = (await list.page(user, { sort, limit: 100 })) as Page;
+        expect(items).toEqual(whole.items);
+        if (sort === 'newest' || sort === 'oldest') {
+          const ages = items.map((item) => songs.find((s) => nameOf(s) === nameOf(item))?.age ?? 0);
+          expect(ages).toEqual([...ages].sort((a, b) => (sort === 'newest' ? a - b : b - a)));
+        } else {
+          const field = sort === 'title' ? 'title' : 'author';
+          const values = items.map((item) => item[field].toLowerCase());
+          const ordered = await db.$queryRaw<{ v: string }[]>`
+            SELECT v FROM unnest(${values}::text[]) AS v ORDER BY v`;
+          expect(values).toEqual(ordered.map((row) => row.v));
+        }
+      },
+    );
+
+    it('searches title and artist, every word, with % and _ as themselves', async () => {
+      const user = await newUser();
+      await list.seed(user);
+      const count = async (q: string) => (await walk(list, user, { q })).items.length;
+
+      await expect(count('ZEBRA')).resolves.toBe(4);
+      await expect(count('  gamma   ALPHA ')).resolves.toBe(1);
+      await expect(count('żół ólaf')).resolves.toBe(1);
+      await expect(count('%')).resolves.toBe(4);
+      await expect(count('_real_')).resolves.toBe(4);
+      await expect(count('a_p')).resolves.toBe(0);
+      await expect(list.page(user, { q: 'nothing here' })).resolves.toEqual({
+        items: [],
+        nextCursor: null,
+        total: 0,
+      });
+      await expect(walk(list, user, { q: 'zebra', sort: 'artist' }, 3)).resolves.toMatchObject({
+        totals: [4],
+      });
+    });
+
+    it('survives a search with half an emoji in it', async () => {
+      const user = await newUser();
+      await list.seed(user);
+      await expect(walk(list, user, { q: 'zebra\uD83C' })).resolves.toMatchObject({
+        totals: [4],
+      });
+    });
+
+    it('shows each user only their own rows', async () => {
+      const [mine, theirs] = [await newUser(), await newUser()];
+      await list.seed(mine);
+      await list.seed(theirs);
+
+      const a = (await walk(list, mine, {})).items.map((item) => item.id ?? item.trackKey);
+      const b = (await walk(list, theirs, {})).items.map((item) => item.id ?? item.trackKey);
+
+      expect(a).toHaveLength(songs.length);
+      expect(b).toHaveLength(songs.length);
+      // Dislike keys are per user and may repeat; row ids may not.
+      if (list.name !== 'dislikes') expect(a.filter((id) => b.includes(id))).toEqual([]);
+    });
+  });
+
+  it.each(['newest', 'oldest', 'title', 'artist'] as const)(
+    'breaks a full tie by id when paging by %s',
+    async (sort) => {
+      const user = await newUser();
+      await db.favoriteTrack.createMany({
+        data: Array.from({ length: 7 }, (_, n) => ({
+          userId: user,
+          identifier: String(n),
+          title: n % 2 === 0 ? 'Twin' : 'TWIN',
+          author: 'Artist',
+          durationMs: 1,
+          source: 'YOUTUBE' as const,
+          createdAt: minutes(0),
+        })),
+      });
+      const list = lists[1];
+      if (list === undefined) throw new Error('No favorites list.');
+      const { items } = await walk(list, user, { sort }, 2);
+      expect(new Set(items.map((item) => item.id)).size).toBe(7);
+      expect(items).toHaveLength(7);
+    },
+  );
+
+  it('takes a favorite out and puts the identical row back, for its owner only', async () => {
+    const [user, other] = [await newUser(), await newUser()];
+    await lists[1]?.seed(user);
+    await lists[1]?.seed(other);
+    const rows = () =>
+      db.favoriteTrack.findMany({ where: { userId: user }, orderBy: { id: 'asc' } });
+    const before = await rows();
+    const id = before[0]?.id ?? '';
+
+    await expect(takeOutFavorite(other, id)).rejects.toBeInstanceOf(NotFoundError);
+    await expect(removeFavorite(other, id)).rejects.toBeInstanceOf(NotFoundError);
+    await pageFavorites(user);
+    const { undoToken } = await takeOutFavorite(user, id);
+    await expect(pageFavorites(user)).resolves.toMatchObject({ total: songs.length - 1 });
+    await expect(restoreFavorite(other, undoToken ?? '')).rejects.toThrow('no longer be undone');
+    await expect(restoreFavorite(user, 'nonsense')).rejects.toBeInstanceOf(NotFoundError);
+
+    await restoreFavorite(user, undoToken ?? '');
+
+    await expect(rows()).resolves.toEqual(before);
+    await expect(pageFavorites(user)).resolves.toMatchObject({ total: songs.length });
+    await expect(restoreFavorite(user, undoToken ?? '')).rejects.toBeInstanceOf(NotFoundError);
+    await expect(db.favoriteTrack.count({ where: { userId: other } })).resolves.toBe(songs.length);
+  });
+
+  it('takes dislikes out and puts the identical rows back, up to the cap', async () => {
+    const [user, other] = [await newUser(), await newUser()];
+    await lists[2]?.seed(user);
+    await lists[2]?.seed(other);
+    const rows = () =>
+      db.dislikedTrack.findMany({ where: { userId: user }, orderBy: { id: 'asc' } });
+    const before = await rows();
+    const keys = ['key-0', 'key-1', 'key-1', 'not-there'];
+
+    const { removed, undoToken } = await takeOutDislikes(user, keys);
+    expect(removed).toBe(2);
+    await expect(db.dislikedTrack.count({ where: { userId: other } })).resolves.toBe(songs.length);
+    await expect(restoreDislikes(other, undoToken ?? '')).rejects.toBeInstanceOf(NotFoundError);
+
+    const filler = Array.from({ length: 500 - (songs.length - 2) }, (_, n) => ({
+      userId: user,
+      trackKey: `filler-${String(n)}`,
+      title: 'f',
+      author: 'f',
+    }));
+    await db.dislikedTrack.createMany({ data: filler });
+    await expect(restoreDislikes(user, undoToken ?? '')).rejects.toThrow('up to 500');
+    await removeDislikesForUser(
+      { id: user, discordId: user },
+      filler.map((row) => row.trackKey),
+    );
+
+    await expect(restoreDislikes(user, undoToken ?? '')).resolves.toEqual({ restored: 2 });
+    await expect(rows()).resolves.toEqual(before);
+    await expect(takeOutDislikes(user, ['not-there'])).resolves.toEqual({
+      removed: 0,
+      undoToken: null,
+    });
+  });
+
+  it('keeps to the dislike cap when restores overlap', async () => {
+    const user = await newUser();
+    const dislikes = (prefix: string, length: number) =>
+      Array.from({ length }, (_, n) => ({
+        userId: user,
+        trackKey: `${prefix}-${String(n)}`,
+        title: 't',
+        author: 'a',
+      }));
+    const tokens: string[] = [];
+    for (const batch of ['a', 'b', 'c', 'd']) {
+      const rows = dislikes(batch, 100);
+      await db.dislikedTrack.createMany({ data: rows });
+      const taken = await takeOutDislikes(
+        user,
+        rows.map((row) => row.trackKey),
+      );
+      tokens.push(taken.undoToken ?? '');
+    }
+    // Room for exactly one of the four.
+    await db.dislikedTrack.createMany({ data: dislikes('held', 400) });
+
+    const results = await Promise.allSettled(tokens.map((token) => restoreDislikes(user, token)));
+
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    await expect(db.dislikedTrack.count({ where: { userId: user } })).resolves.toBe(500);
+  });
+
+  it('keeps to the favorites cap when restores overlap', async () => {
+    const user = await newUser();
+    const favorite = (identifier: string) => ({
+      userId: user,
+      identifier,
+      title: 't',
+      author: 'a',
+      durationMs: 1,
+      source: 'YOUTUBE' as const,
+    });
+    const tokens: string[] = [];
+    for (const identifier of ['a', 'b', 'c', 'd']) {
+      const { id } = await db.favoriteTrack.create({ data: favorite(identifier) });
+      tokens.push((await takeOutFavorite(user, id)).undoToken ?? '');
+    }
+    await db.favoriteTrack.createMany({
+      data: Array.from({ length: 499 }, (_, n) => favorite(`held-${String(n)}`)),
+    });
+
+    const results = await Promise.allSettled(tokens.map((token) => restoreFavorite(user, token)));
+
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    await expect(db.favoriteTrack.count({ where: { userId: user } })).resolves.toBe(500);
   });
 
   it('works without Redis, whether it is unset, failing or silent', async () => {

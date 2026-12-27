@@ -11,16 +11,19 @@ import { NotFoundError, parseOrThrow, z } from '@discord-music/shared';
 
 import {
   getProfile,
+  getSettingsPage,
   listSessions,
   revokeOtherSessions,
   revokeSession,
 } from '@/lib/services/account';
 import {
   analyticsDaysSchema,
+  getAnalyticsPage,
   getGuildAnalytics,
   listAnalyticsServers,
 } from '@/lib/services/analytics';
-import { listFavorites, removeFavorite } from '@/lib/services/favorites';
+import { dislikePageQuerySchema, pageDislikesForUser } from '@/lib/services/dislikes';
+import { listFavorites, pageFavorites, removeFavorite } from '@/lib/services/favorites';
 import { getServerDetail, listServers, updateGuildSettings } from '@/lib/services/guilds';
 import {
   clearHistory,
@@ -30,6 +33,7 @@ import {
   pageHistory,
   removeHistoryEntry,
 } from '@/lib/services/history';
+import { getOverviewPage } from '@/lib/services/overview';
 import {
   createPlaylist,
   deletePlaylist,
@@ -49,6 +53,12 @@ import {
   setSpotifyAutoplayOptIn,
   syncSpotifyPlaylist,
 } from '@/lib/services/spotify';
+import {
+  restoreDislikes,
+  restoreFavorite,
+  takeOutDislikes,
+  takeOutFavorite,
+} from '@/lib/services/undo';
 import { isSpotifyConfigured } from '@/lib/spotify/client';
 
 export interface OperationContext {
@@ -61,6 +71,12 @@ const id = z.tuple([z.string()]);
 const input = z.tuple([z.unknown()]);
 const idAndInput = z.tuple([z.string(), z.unknown()]);
 const historyPage = z.tuple([historyPageQuerySchema]);
+// The dislikes page takes the same query as the other lists.
+const songPage = z.tuple([dislikePageQuerySchema]);
+const trackKeys = z.tuple([z.array(z.string().min(1).max(600)).min(1).max(100)]);
+const analyticsPage = z.tuple([
+  z.object({ guild: z.string().optional(), days: analyticsDaysSchema.optional() }),
+]);
 // JSON turns a passed-on `undefined` into `null`, so both mean the default.
 const idAndDays = z.union([id, z.tuple([z.string(), analyticsDaysSchema.nullish()])]);
 
@@ -74,6 +90,8 @@ function operation<TArgs extends unknown[], TResult>(
 export const operations = {
   // Account
   getProfile: operation(none, ({ userId }) => getProfile(userId)),
+  getOverviewPage: operation(none, ({ userId }) => getOverviewPage(userId)),
+  getSettingsPage: operation(none, (c) => getSettingsPage(c.userId, c.sessionToken)),
   listSessions: operation(none, (c) => listSessions(c.userId, c.sessionToken)),
   revokeSession: operation(id, ({ userId }, sessionId) => revokeSession(userId, sessionId)),
   revokeOtherSessions: operation(none, (c) => revokeOtherSessions(c.userId, c.sessionToken)),
@@ -81,6 +99,14 @@ export const operations = {
   // Library
   listFavorites: operation(none, ({ userId }) => listFavorites(userId)),
   removeFavorite: operation(id, ({ userId }, favoriteId) => removeFavorite(userId, favoriteId)),
+  pageFavorites: operation(songPage, ({ userId }, page) => pageFavorites(userId, page)),
+  takeOutFavorite: operation(id, ({ userId }, favoriteId) => takeOutFavorite(userId, favoriteId)),
+  restoreFavorite: operation(id, ({ userId }, token) => restoreFavorite(userId, token)),
+  pageDislikes: operation(songPage, ({ userId }, page) =>
+    pageDislikesForUser({ id: userId }, page),
+  ),
+  takeOutDislikes: operation(trackKeys, ({ userId }, keys) => takeOutDislikes(userId, keys)),
+  restoreDislikes: operation(id, ({ userId }, token) => restoreDislikes(userId, token)),
   listHistory: operation(none, ({ userId }) => listHistory(userId)),
   countHistory: operation(none, ({ userId }) => countHistory(userId)),
   pageHistory: operation(historyPage, ({ userId }, page) => pageHistory(userId, page)),
@@ -127,6 +153,9 @@ export const operations = {
     getGuildAnalytics(userId, guildId, days ?? 30),
   ),
   listAnalyticsServers: operation(none, ({ userId }) => listAnalyticsServers(userId)),
+  getAnalyticsPage: operation(analyticsPage, ({ userId }, options) =>
+    getAnalyticsPage(userId, options),
+  ),
   listLiveRooms: operation(none, ({ userId }) => listLiveRooms(userId)),
 };
 

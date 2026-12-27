@@ -19,13 +19,6 @@ interface FakeRow {
   readonly createdAt: Date;
 }
 
-interface FindManyArgs {
-  readonly where: { readonly user: { readonly discordId: string } };
-  readonly take: number;
-  readonly cursor?: { readonly id: string };
-  readonly skip?: number;
-}
-
 interface DeleteManyArgs {
   readonly where: {
     readonly user: { readonly discordId: string };
@@ -36,14 +29,10 @@ interface DeleteManyArgs {
 /**
  * A `PrismaClient` stand-in for `disliked_tracks`.
  *
- * The pagination and bulk-delete logic under test is *made of* query shapes —
- * the ordering, the `cursor`/`skip` pair, the ownership `where`, the chunk size
- * — so mocking the database functions away would leave nothing to assert. This
- * fake answers the four calls they make and records the arguments, which is the
- * only place those shapes can actually be checked.
- *
- * It mirrors Prisma where the behaviour matters: `cursor` throws when the row
- * is not there, which is exactly the stale-cursor case the code must survive.
+ * The bulk-delete logic under test is *made of* query shapes (the ownership
+ * `where`, the chunk size), so mocking the database function away would leave
+ * nothing to assert. Paging is SQL and is tested against PostgreSQL in
+ * `history.integration.test.ts`.
  */
 const store = {
   rows: [] as FakeRow[],
@@ -51,42 +40,9 @@ const store = {
   owners: new Map<string, string>(),
 };
 
-/** Newest first, ties broken by id — the ordering the cursor resumes against. */
-function sorted(rows: readonly FakeRow[]): FakeRow[] {
-  return [...rows].sort(
-    (a, b) => b.createdAt.getTime() - a.createdAt.getTime() || (a.id < b.id ? 1 : -1),
-  );
-}
-
 function ownedBy(discordId: string): FakeRow[] {
   return store.rows.filter((row) => store.owners.get(row.userId) === discordId);
 }
-
-const findMany = vi.fn((args: FindManyArgs): Promise<FakeRow[]> => {
-  const rows = sorted(ownedBy(args.where.user.discordId));
-
-  let start = 0;
-  if (args.cursor !== undefined) {
-    const at = rows.findIndex((row) => row.id === args.cursor?.id);
-    if (at < 0) return Promise.reject(new Error('Prisma: cursor row not found'));
-    start = at + (args.skip ?? 0);
-  }
-  return Promise.resolve(rows.slice(start, start + args.take));
-});
-
-const findUnique = vi.fn(
-  (args: {
-    readonly where: { readonly id: string };
-  }): Promise<{ user: { discordId: string } } | null> => {
-    const row = store.rows.find((candidate) => candidate.id === args.where.id);
-    if (row === undefined) return Promise.resolve(null);
-    return Promise.resolve({ user: { discordId: store.owners.get(row.userId) ?? '' } });
-  },
-);
-
-const count = vi.fn((args: FindManyArgs): Promise<number> =>
-  Promise.resolve(ownedBy(args.where.user.discordId).length),
-);
 
 const deleteMany = vi.fn((args: DeleteManyArgs): Promise<{ count: number }> => {
   const keys = new Set(args.where.trackKey.in);
@@ -95,7 +51,7 @@ const deleteMany = vi.fn((args: DeleteManyArgs): Promise<{ count: number }> => {
   return Promise.resolve({ count: doomed.length });
 });
 
-const db = { dislikedTrack: { findMany, findUnique, count, deleteMany } };
+const db = { dislikedTrack: { deleteMany } };
 
 const publish = vi.fn<(channel: string, payload: string) => Promise<number>>();
 let redis: { publish: typeof publish } | undefined = { publish };
@@ -112,9 +68,8 @@ const domain = vi.hoisted(() => ({
   listDislikes: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
 }));
 
-// Only the single-row helpers are stubbed. `pageDislikes`, `countDislikes` and
-// `removeDislikes` stay real and run against the fake client above, because
-// their behaviour *is* the query they build.
+// Only the single-row helpers are stubbed. `removeDislikes` stays real and runs
+// against the fake client above, because its behaviour *is* the query it builds.
 vi.mock('@discord-music/database', async (importOriginal) => ({
   ...(await importOriginal<typeof DatabaseModule>()),
   ...domain,
@@ -122,15 +77,10 @@ vi.mock('@discord-music/database', async (importOriginal) => ({
 
 const { addDislike, removeDislike, listDislikes: listDislikeRows } = domain;
 
-const {
-  addDislikeForUser,
-  listDislikes,
-  pageDislikesForUser,
-  removeDislikeForUser,
-  removeDislikesForUser,
-} = await import('./dislikes');
+const { addDislikeForUser, listDislikes, removeDislikeForUser, removeDislikesForUser } =
+  await import('./dislikes');
 
-const USER = { discordId: '123456789012345678', username: 'listener' };
+const USER = { id: 'user-1', discordId: '123456789012345678', username: 'listener' };
 const OTHER = { discordId: '222222222222222222' };
 const GUILD_ID = '987654321098765432';
 /** The live half of a dislike acts on one room, so both ids travel together. */
@@ -300,95 +250,6 @@ describe('listDislikes', () => {
       },
     ]);
     expect(listDislikeRows).toHaveBeenCalledWith(db, USER.discordId, 100);
-  });
-});
-
-describe('pageDislikesForUser', () => {
-  it('walks the whole list once, newest first, across three pages', async () => {
-    seed(USER.discordId, 7);
-    seed(OTHER.discordId, 3, 'other');
-
-    const seen: string[] = [];
-    let cursor: string | null = null;
-    let pages = 0;
-
-    do {
-      const page: Awaited<ReturnType<typeof pageDislikesForUser>> = await pageDislikesForUser(
-        USER,
-        cursor === null ? { limit: 3 } : { limit: 3, cursor },
-      );
-      pages += 1;
-      seen.push(...page.items.map((item) => item.trackKey));
-      cursor = page.nextCursor;
-    } while (cursor !== null && pages < 10);
-
-    expect(pages).toBe(3);
-    // Every row exactly once, newest first, and nobody else's.
-    expect(seen).toEqual([
-      'artist::song-6',
-      'artist::song-5',
-      'artist::song-4',
-      'artist::song-3',
-      'artist::song-2',
-      'artist::song-1',
-      'artist::song-0',
-    ]);
-  });
-
-  it('counts only on the first page', async () => {
-    seed(USER.discordId, 7);
-
-    const first = await pageDislikesForUser(USER, { limit: 3 });
-    expect(first.total).toBe(7);
-    expect(count).toHaveBeenCalledOnce();
-
-    count.mockClear();
-    const second = await pageDislikesForUser(USER, { limit: 3, cursor: first.nextCursor });
-    expect(second.total).toBeUndefined();
-    expect(count).not.toHaveBeenCalled();
-  });
-
-  it('clamps the page size instead of rejecting it', async () => {
-    seed(USER.discordId, 2);
-
-    // take is limit + 1: the extra row is how "is there more" is answered.
-    await pageDislikesForUser(USER, { limit: 5000 });
-    expect(findMany.mock.calls[0]?.[0].take).toBe(101);
-
-    await pageDislikesForUser(USER, { limit: 0 });
-    expect(findMany.mock.calls[1]?.[0].take).toBe(2);
-
-    await pageDislikesForUser(USER);
-    expect(findMany.mock.calls[2]?.[0].take).toBe(51);
-  });
-
-  it('serves the first page again when the cursor row is gone', async () => {
-    seed(USER.discordId, 4);
-    const first = await pageDislikesForUser(USER, { limit: 2 });
-    expect(first.nextCursor).not.toBeNull();
-
-    // The listener purged the rows this cursor points into before clicking
-    // "Load more" — a stale cursor must restart the list, not fail it.
-    store.rows = [];
-    seed(USER.discordId, 2, 'fresh');
-    findMany.mockClear();
-
-    const stale = await pageDislikesForUser(USER, { limit: 2, cursor: first.nextCursor });
-
-    expect(stale.items.map((item) => item.trackKey)).toEqual(['artist::song-1', 'artist::song-0']);
-    expect(findMany.mock.calls[0]?.[0].cursor).toBeUndefined();
-  });
-
-  it('ignores a cursor pointing at another listener’s row', async () => {
-    seed(USER.discordId, 3);
-    seed(OTHER.discordId, 3, 'other');
-
-    const page = await pageDislikesForUser(USER, { limit: 2, cursor: 'other-001' });
-
-    // The ownership guard turns a guessed id into "start over" — it never
-    // positions this listener's page from a stranger's row.
-    expect(findMany.mock.calls[0]?.[0].cursor).toBeUndefined();
-    expect(page.items.map((item) => item.trackKey)).toEqual(['artist::song-2', 'artist::song-1']);
   });
 });
 

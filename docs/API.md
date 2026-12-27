@@ -24,9 +24,11 @@ Every route is rate-limited per user; 429 responses include `Retry-After`.
 | GET              | `/api/server/:guildId/events`       | Live player state (SSE stream)                                                                      |
 | POST             | `/api/player/:guildId`              | Live control: `{action: pause\|resume\|skip\|stop\|shuffle}` or `{action: "volume", volume: 0-200}` |
 | GET              | `/api/music/:guildId/history`       | Recent plays, each song once                                                                        |
-| GET/DELETE       | `/api/user/history`                 | Own history, each song once (`?cursor=&limit=`, default 50, max 100) / clear it                     |
+| GET/DELETE       | `/api/user/history`                 | Own history, each song once (paged, see below) / clear it                                           |
 | DELETE           | `/api/user/history/:historyId`      | Remove that song: every play of it                                                                  |
-| GET/POST         | `/api/user/dislikes`                | List (paged) / add "not like" tracks                                                                |
+| GET              | `/api/user/favorites`               | Own favorite tracks (paged, see below)                                                              |
+| DELETE           | `/api/user/favorites/:favoriteId`   | Remove one favorite                                                                                 |
+| GET/POST         | `/api/user/dislikes`                | List (paged, see below) / add disliked songs                                                        |
 | POST             | `/api/user/dislikes/remove`         | Un-reject many tracks at once                                                                       |
 | DELETE           | `/api/user/dislikes/:trackKey`      | Un-reject one track (key URL-encoded)                                                               |
 | GET/POST         | `/api/playlist`                     | List / create playlists                                                                             |
@@ -50,13 +52,15 @@ live player; `DELETE` accepts `?guildId=` to relay `undislike`. The relay is
 best-effort — the stored row is the dislike, and autoplay honours it on its next
 pass whether or not a player was listening.
 
-`GET /api/user/dislikes` is paged: `?limit=` (1..100, default 50, clamped
-rather than rejected) and `?cursor=` (the previous page's `nextCursor`). It
-answers `{ items, nextCursor, total? }`, newest first; `nextCursor` is `null` on
-the last page, and `total` is returned only when no cursor was sent — it exists
-to show the distance to the cap, not to be recounted on every page. A cursor
-whose row has since been deleted, or one belonging to somebody else, is treated
-as stale: the first page comes back rather than an error.
+`GET /api/user/history`, `/api/user/favorites` and `/api/user/dislikes` are paged
+the same way and answer `{ items, nextCursor, total }`. `?q=` (up to 200
+characters) keeps songs whose title or artist contains every word, ignoring case;
+only the first 8 words count. `?sort=` is `newest` (default), `oldest`, `title` or `artist`. `?limit=` is 1..100
+(default 50; anything else is refused) and `?cursor=` is the previous page's
+`nextCursor`, `null` on the last page; a cursor only works with the sort it was
+made under. An empty parameter means an absent one. `total` counts every song
+matching `q`. Pages can be up to 45 seconds behind songs played or added from
+Discord.
 
 `POST /api/user/dislikes/remove` takes `{ trackKeys: string[] (1..100),
 guildId? }` and answers `{ removed }` — how many of the caller's own rows went
