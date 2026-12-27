@@ -31,6 +31,7 @@ const DISCORD_API = 'https://discord.com/api/v10';
 const TOKEN_URL = `${DISCORD_API}/oauth2/token`;
 /** Refresh this many milliseconds before the recorded expiry. */
 const EXPIRY_SKEW_MS = 60_000;
+const REQUEST_TIMEOUT_MS = 10_000;
 
 export interface DiscordGuildSummary {
   readonly id: string;
@@ -47,6 +48,21 @@ interface TokenResponse {
   readonly expires_in: number;
   readonly token_type: string;
   readonly scope: string;
+}
+
+/**
+ * A time-out or network failure, as the error callers already handle. The cause
+ * is dropped on purpose: it could carry the token or the request.
+ */
+function unreachable(): never {
+  throw new UpstreamError('Discord is unavailable. Please try again shortly.');
+}
+
+/** `fetch` that cannot hang: the limit covers reading the body too. */
+function request(url: string, init: RequestInit): Promise<Response> {
+  return fetch(url, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) }).catch(
+    unreachable,
+  );
 }
 
 /**
@@ -98,7 +114,7 @@ async function refreshIfNeeded(userId: string): Promise<string> {
   const env = getEnv();
   const logger = getLogger('discord-api');
 
-  const response = await fetch(TOKEN_URL, {
+  const response = await request(TOKEN_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
@@ -132,7 +148,7 @@ async function refreshIfNeeded(userId: string): Promise<string> {
     throw new UnauthenticatedError('Your Discord session has expired. Please sign in again.');
   }
 
-  const token = (await response.json()) as TokenResponse;
+  const token = (await response.json().catch(unreachable)) as TokenResponse;
 
   // Guarded write: only the request that actually spent this refresh token may
   // persist the rotation. A racer whose token is already stale matches zero
@@ -156,7 +172,7 @@ async function refreshIfNeeded(userId: string): Promise<string> {
 async function discordFetch<T>(userId: string, path: string): Promise<T> {
   const accessToken = await getValidAccessToken(userId);
 
-  const response = await fetch(`${DISCORD_API}${path}`, {
+  const response = await request(`${DISCORD_API}${path}`, {
     headers: { Authorization: `Bearer ${accessToken}` },
     // Discord guild lists change rarely; our own Redis cache handles reuse.
     cache: 'no-store',
@@ -173,7 +189,7 @@ async function discordFetch<T>(userId: string, path: string): Promise<T> {
     throw new UpstreamError(`Discord API request failed (${String(response.status)}).`);
   }
 
-  return (await response.json()) as T;
+  return (await response.json().catch(unreachable)) as T;
 }
 
 /**
@@ -186,14 +202,21 @@ async function discordFetch<T>(userId: string, path: string): Promise<T> {
  * `listServers`/`requireManagedGuild`, not from this payload. Name, icon and
  * permission bits are what is cached here, and those change rarely.
  */
-const GUILDS_TTL_SECONDS = CACHE_TTL_SECONDS.MEDIUM;
-const GUILDS_TTL_MS = GUILDS_TTL_SECONDS * 1000;
+const GUILDS_TTL_MS = CACHE_TTL_SECONDS.MEDIUM * 1000;
+/** From this age a copy is still served, and replaced in the background. */
+const GUILDS_REFRESH_AFTER_MS = GUILDS_TTL_MS - 60_000;
 /** Bound the process-local mirror so a busy instance cannot grow it forever. */
 const LOCAL_GUILD_CACHE_MAX = 500;
 
 interface GuildCacheEntry {
   readonly guilds: readonly DiscordGuildSummary[];
-  readonly expiresAtMs: number;
+  /**
+   * When Discord was asked. Both tiers expire from this, never from when a
+   * copy was read, or permissions could outlive the TTL twice over.
+   */
+  readonly fetchedAtMs: number;
+  /** A copy is refreshed ahead of expiry once, whether or not that works. */
+  refreshStarted?: boolean;
 }
 
 /**
@@ -206,24 +229,27 @@ interface GuildCacheEntry {
  */
 const localGuildCache = new Map<string, GuildCacheEntry>();
 
-/** Concurrent misses for one user share a single upstream fetch. */
+/** Concurrent misses for one user share a single cache read and fetch. */
+const inFlightGuildLoads = new Map<string, Promise<readonly DiscordGuildSummary[]>>();
+/** And a background refresh shares its Discord call with them. */
 const inFlightGuildFetches = new Map<string, Promise<readonly DiscordGuildSummary[]>>();
 
-function readLocalGuilds(userId: string): readonly DiscordGuildSummary[] | undefined {
-  const entry = localGuildCache.get(userId);
-  if (entry === undefined) return undefined;
-  if (entry.expiresAtMs <= Date.now()) {
-    localGuildCache.delete(userId);
-    return undefined;
-  }
-  return entry.guilds;
+function isFresh(entry: GuildCacheEntry): boolean {
+  const age = Date.now() - entry.fetchedAtMs;
+  // A fetch time in the future means the clock moved back: the real age is
+  // unknown, so the copy cannot be trusted.
+  return age >= 0 && age < GUILDS_TTL_MS;
 }
 
-function writeLocalGuilds(userId: string, guilds: readonly DiscordGuildSummary[]): void {
+/** Named apart from the earlier list-only key, so that format is never read. */
+function guildsCacheKey(userId: string): string {
+  return redisKey(REDIS_NAMESPACE.CACHE, 'user-guilds-fetched', userId);
+}
+
+function writeLocalGuilds(userId: string, entry: GuildCacheEntry): void {
   if (localGuildCache.size >= LOCAL_GUILD_CACHE_MAX) {
-    const now = Date.now();
-    for (const [key, entry] of localGuildCache) {
-      if (entry.expiresAtMs <= now) localGuildCache.delete(key);
+    for (const [key, cached] of localGuildCache) {
+      if (!isFresh(cached)) localGuildCache.delete(key);
     }
     // Still full after pruning expired entries: drop the oldest insertion.
     if (localGuildCache.size >= LOCAL_GUILD_CACHE_MAX) {
@@ -231,7 +257,20 @@ function writeLocalGuilds(userId: string, guilds: readonly DiscordGuildSummary[]
       if (oldest.done !== true) localGuildCache.delete(oldest.value);
     }
   }
-  localGuildCache.set(userId, { guilds, expiresAtMs: Date.now() + GUILDS_TTL_MS });
+  localGuildCache.set(userId, entry);
+}
+
+function refreshAheadIfDue(userId: string, entry: GuildCacheEntry): void {
+  if (entry.refreshStarted === true) return;
+  if (Date.now() - entry.fetchedAtMs < GUILDS_REFRESH_AFTER_MS) return;
+  entry.refreshStarted = true;
+  void fetchFromDiscord(userId).catch((error: unknown) => {
+    // The copy in hand is still valid. Only the error's kind is logged.
+    getLogger('discord-api').debug(
+      { userId, error: error instanceof Error ? error.name : 'unknown' },
+      'Background guild list refresh failed',
+    );
+  });
 }
 
 /**
@@ -244,37 +283,64 @@ function writeLocalGuilds(userId: string, guilds: readonly DiscordGuildSummary[]
  */
 export const fetchUserGuilds = cache(
   async (userId: string): Promise<readonly DiscordGuildSummary[]> => {
-    const local = readLocalGuilds(userId);
-    if (local !== undefined) return local;
+    const local = localGuildCache.get(userId);
+    if (local !== undefined) {
+      if (isFresh(local)) {
+        refreshAheadIfDue(userId, local);
+        return local.guilds;
+      }
+      localGuildCache.delete(userId);
+    }
 
-    const existing = inFlightGuildFetches.get(userId);
+    const existing = inFlightGuildLoads.get(userId);
     if (existing !== undefined) return existing;
 
     const attempt = loadUserGuilds(userId).finally(() => {
-      inFlightGuildFetches.delete(userId);
+      inFlightGuildLoads.delete(userId);
     });
-    inFlightGuildFetches.set(userId, attempt);
+    inFlightGuildLoads.set(userId, attempt);
     return attempt;
   },
 );
 
 async function loadUserGuilds(userId: string): Promise<readonly DiscordGuildSummary[]> {
-  const cacheKey = redisKey(REDIS_NAMESPACE.CACHE, 'user-guilds', userId);
   const redis = getRedis();
 
   if (redis !== undefined) {
     try {
-      const cached = await redis.get(cacheKey);
+      const cached = await redis.get(guildsCacheKey(userId));
       if (cached !== null) {
-        const guilds = JSON.parse(cached) as DiscordGuildSummary[];
-        writeLocalGuilds(userId, guilds);
-        return guilds;
+        const { guilds, fetchedAtMs } = JSON.parse(cached) as Partial<GuildCacheEntry>;
+        if (guilds !== undefined && typeof fetchedAtMs === 'number') {
+          const entry: GuildCacheEntry = { guilds, fetchedAtMs };
+          if (isFresh(entry)) {
+            writeLocalGuilds(userId, entry);
+            refreshAheadIfDue(userId, entry);
+            return guilds;
+          }
+        }
       }
     } catch {
       // Cache is an optimisation; fall through to the API on any Redis error.
     }
   }
 
+  return fetchFromDiscord(userId);
+}
+
+function fetchFromDiscord(userId: string): Promise<readonly DiscordGuildSummary[]> {
+  const existing = inFlightGuildFetches.get(userId);
+  if (existing !== undefined) return existing;
+
+  const attempt = fetchAndStore(userId).finally(() => {
+    inFlightGuildFetches.delete(userId);
+  });
+  inFlightGuildFetches.set(userId, attempt);
+  return attempt;
+}
+
+async function fetchAndStore(userId: string): Promise<readonly DiscordGuildSummary[]> {
+  const fetchedAtMs = Date.now();
   const guilds = await discordFetch<DiscordGuildSummary[]>(userId, '/users/@me/guilds');
   const summary = guilds.map(({ id, name, icon, owner, permissions }) => ({
     id,
@@ -283,12 +349,15 @@ async function loadUserGuilds(userId: string): Promise<readonly DiscordGuildSumm
     owner,
     permissions,
   }));
+  const entry: GuildCacheEntry = { guilds: summary, fetchedAtMs };
 
-  writeLocalGuilds(userId, summary);
+  writeLocalGuilds(userId, entry);
 
-  if (redis !== undefined) {
+  const redis = getRedis();
+  const remainingMs = fetchedAtMs + GUILDS_TTL_MS - Date.now();
+  if (redis !== undefined && remainingMs > 0) {
     try {
-      await redis.set(cacheKey, JSON.stringify(summary), 'EX', GUILDS_TTL_SECONDS);
+      await redis.set(guildsCacheKey(userId), JSON.stringify(entry), 'PX', remainingMs);
     } catch {
       // Same: never let the cache break the request.
     }
