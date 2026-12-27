@@ -126,6 +126,20 @@ describe('Toaster', () => {
     expect(shown()).toHaveLength(0);
   });
 
+  it('gives a message hidden behind a newer one its full time once shown', () => {
+    render(<Toaster />);
+    show(() => toast('Hidden'));
+    const card = shown()[0]!;
+    card.style.display = 'none';
+    wait(60_000);
+    expect(list()).toContainElement(card);
+    card.style.display = '';
+    wait(4_900);
+    expect(shown()).toHaveLength(1);
+    wait(700);
+    expect(shown()).toHaveLength(0);
+  });
+
   it('runs the action, then closes', () => {
     const onClick = vi.fn();
     render(<Toaster />);

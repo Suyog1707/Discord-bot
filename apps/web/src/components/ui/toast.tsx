@@ -117,14 +117,27 @@ function ToastCard({ item, paused }: { item: ToastItem; paused: boolean }) {
     // setTimeout treats Infinity as 0; such a message stays until dismissed.
     if (paused || !Number.isFinite(remaining.current)) return;
     const started = Date.now();
-    const timer = setTimeout(() => {
-      dismiss(id);
-    }, remaining.current);
+    let unseen = false;
+    const close = () => {
+      const { current } = card;
+      if (current !== null && getComputedStyle(current).display === 'none') {
+        // Behind a newer message over an open sheet (globals.css): it gets its
+        // full time once it can be read.
+        unseen = true;
+        timer = setTimeout(close, 500);
+      } else if (unseen) {
+        unseen = false;
+        timer = setTimeout(close, duration);
+      } else {
+        dismiss(id);
+      }
+    };
+    let timer = setTimeout(close, remaining.current);
     return () => {
       clearTimeout(timer);
-      remaining.current -= Date.now() - started;
+      remaining.current = Math.max(remaining.current - (Date.now() - started), 0);
     };
-  }, [id, paused]);
+  }, [id, paused, duration]);
 
   return (
     <li

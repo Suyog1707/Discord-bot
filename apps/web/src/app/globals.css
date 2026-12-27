@@ -317,6 +317,26 @@
   }
 }
 
+/*
+ * Messages move to the top while a sheet or dialog fills the bottom of a phone,
+ * which leaves them room. One at a time there; toast.tsx keeps the others.
+ */
+@media (width < 40rem) {
+  :root:has([role$='dialog'][data-state='open']:not([data-side]), [data-sheet][data-state='open']) {
+    [data-toaster] {
+      top: calc(env(safe-area-inset-top, 0px) + 0.5rem);
+      bottom: auto;
+    }
+    [data-toaster] > :not(:last-child) {
+      display: none;
+    }
+    &:has([data-toaster] > li)
+      :is([role$='dialog'][data-state='open']:not([data-side]), [data-sheet][data-state='open']) {
+      max-height: min(75dvh, 100dvh - 8.5rem - env(safe-area-inset-top, 0px));
+    }
+  }
+}
+
 /* Covers in a grid: more columns as the screen widens, never a sideways scroll. */
 @utility cover-grid {
   display: grid;
