@@ -1,4 +1,5 @@
 import { Cover } from '@/components/cover';
+import { mosaicSource } from '@/components/cover-sources';
 import { artworkFor } from '@/lib/artwork';
 import { cn } from '@/lib/utils';
 
@@ -10,15 +11,24 @@ export function PlaylistCover({
   tracks: readonly { readonly artworkUrl: string | null; readonly uri: string | null }[];
   className?: string;
 }) {
-  const covers = tracks.map(artworkFor).filter((url) => url !== null);
+  const covers = tracks
+    .flatMap((track) => {
+      const url = artworkFor(track);
+      return url === null ? [] : [{ url, uri: track.uri }];
+    })
+    .slice(0, 4);
+  const square = cn('h-auto w-full rounded-lg', className);
   if (covers.length < 4) {
-    return <Cover url={covers[0] ?? null} className={cn('h-auto w-full rounded-lg', className)} />;
+    return <Cover url={covers[0]?.url ?? null} uri={covers[0]?.uri} className={square} />;
   }
-  return (
+  const grid = (
     <span className={cn('grid grid-cols-2 overflow-hidden rounded-lg', className)}>
-      {covers.slice(0, 4).map((url, index) => (
-        <Cover key={index} url={url} className="h-auto w-full rounded-none" />
+      {covers.map(({ url, uri }, index) => (
+        <Cover key={index} url={url} uri={uri} className="h-auto w-full rounded-none" />
       ))}
     </span>
   );
+  // One light picture for four Spotify covers, and the four if it fails.
+  const mosaic = mosaicSource(covers.map((cover) => cover.url));
+  return mosaic === null ? grid : <Cover url={mosaic} className={square} fallback={grid} />;
 }

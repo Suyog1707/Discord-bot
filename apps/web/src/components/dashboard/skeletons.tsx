@@ -71,7 +71,7 @@ export function ListSkeleton({ rows = 6 }: { rows?: number }) {
 /** Cover grid: playlists. */
 export function CoverGridSkeleton({ count = 6 }: { count?: number }) {
   return (
-    <div className="grid grid-cols-2 gap-x-3 gap-y-6 sm:grid-cols-[repeat(auto-fill,minmax(12rem,1fr))] sm:gap-x-5">
+    <div className="cover-grid">
       {Array.from({ length: count }, (_, index) => (
         <div key={index} className="flex flex-col gap-2.5">
           <Skeleton className="aspect-square w-full" />
