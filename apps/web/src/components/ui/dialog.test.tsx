@@ -1,0 +1,59 @@
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+
+import { Dialog, DialogContent, DialogTrigger } from './dialog';
+
+describe('Dialog', () => {
+  it('is named by its title and closes with the X, without Radix warnings', () => {
+    const warn = vi.spyOn(console, 'warn');
+    render(
+      <Dialog>
+        <DialogTrigger>Edit</DialogTrigger>
+        <DialogContent title="Edit playlist">Body</DialogContent>
+      </Dialog>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    expect(screen.getByRole('dialog', { name: 'Edit playlist' })).toBeVisible();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it('is described by its description', () => {
+    render(
+      <Dialog open>
+        <DialogContent title="Rename" description="Only you see this name." />
+      </Dialog>,
+    );
+    expect(screen.getByRole('dialog')).toHaveAccessibleDescription('Only you see this name.');
+  });
+
+  it('stays open when a toast is pressed, and closes for other outside presses', async () => {
+    const onOpenChange = vi.fn();
+    const onInteractOutside = vi.fn();
+    render(
+      <>
+        <ol data-toaster="">
+          <li>
+            <button type="button">Undo</button>
+          </li>
+        </ol>
+        <p>Elsewhere</p>
+        <Dialog open onOpenChange={onOpenChange}>
+          <DialogContent title="Rename" onInteractOutside={onInteractOutside} />
+        </Dialog>
+      </>,
+    );
+    // Radix starts listening for outside presses a tick after opening.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+
+    fireEvent.pointerDown(screen.getByText('Undo'), { button: 0, pointerType: 'mouse' });
+    expect(onInteractOutside).toHaveBeenCalledOnce();
+    expect(onOpenChange).not.toHaveBeenCalled();
+
+    fireEvent.pointerDown(screen.getByText('Elsewhere'), { button: 0, pointerType: 'mouse' });
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+});
