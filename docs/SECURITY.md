@@ -70,7 +70,7 @@ the session and permission check every minute, so it closes within a minute of a
 sign-out and within about 6 minutes of losing the permission. If Discord or the
 database cannot answer, it stays open and asks again a minute later.
 
-"Not like" is the one exception: `/api/user/dislikes`, `/api/user/dislikes/remove`
+Disliking a song is the one exception: `/api/user/dislikes`, `/api/user/dislikes/remove`
 and `/api/user/dislikes/:trackKey` may name a server without that permission. It
 is the listener's own preference, it returns nothing about the server, and the
 bot changes the live queue only when the person is part of that listening

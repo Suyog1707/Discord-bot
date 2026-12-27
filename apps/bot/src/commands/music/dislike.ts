@@ -1,5 +1,5 @@
 /**
- * `/dislike` — "not like": tell autoplay never to recommend a song again.
+ * `/dislike` — tell autoplay never to recommend a song again.
  *
  * Different from `/skip` on purpose. A skip says "not right now" and only
  * nudges the ranking; a dislike is remembered for good, keyed by the song's
@@ -20,7 +20,7 @@ import {
 export default defineCommand({
   data: new SlashCommandBuilder()
     .setName('dislike')
-    .setDescription('Not like: never recommend a song again.')
+    .setDescription('Never recommend a song again.')
     .addSubcommand((subcommand) =>
       subcommand
         .setName('add')
@@ -66,7 +66,7 @@ export default defineCommand({
       );
       const embed = new EmbedBuilder()
         .setColor(0x5865f2)
-        .setAuthor({ name: `${user.username}'s "not like" list` })
+        .setAuthor({ name: `${user.username}'s disliked songs` })
         .setDescription(lines.join('\n'));
       await interaction.editReply({ embeds: [embed] });
       return;
@@ -137,7 +137,7 @@ export default defineCommand({
       content:
         (persisted
           ? `👎 Won't recommend **${target.title}** again.`
-          : `**${target.title}** was already on your "not like" list.`) + effect,
+          : `**${target.title}** was already on your disliked list.`) + effect,
     });
   },
 });

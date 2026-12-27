@@ -198,7 +198,7 @@ async function applyMusicButton(
   }
 
   if (action === 'dislike') {
-    // "Not like" is stronger than a skip: remembered, and the song is pulled
+    // A dislike is stronger than a skip: remembered, and the song is pulled
     // from everywhere autoplay could bring it back from.
     const persisted = await client.services.dislikes.add(
       interaction.user.id,
@@ -216,7 +216,7 @@ async function applyMusicButton(
       interaction,
       persisted
         ? `👎 Won't recommend **${current.title}** again — skipped.`
-        : `**${current.title}** was already on your "not like" list — skipped.`,
+        : `**${current.title}** was already on your disliked list — skipped.`,
       logger,
     );
     logger.info('Music button applied');

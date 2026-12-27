@@ -292,7 +292,7 @@ with the window halved (never below 30 minutes), so the radio returns to songs
 from a few hours ago rather than stopping. What is playing, queued, reserved by
 a concurrent pass, or explicitly disliked never relaxes.
 
-### Not like
+### Dislike
 
 `/dislike` (or the 👎 controller button) is stronger than a skip. A skip says
 "not now" and only lowers the ranking; a dislike is stored per user
@@ -450,7 +450,7 @@ and, only then, the SoundCloud → YouTube walk.
 Discord buttons, `/dislike` and the dashboard all persist through one
 implementation, `packages/database/src/dislikes.ts`, keyed by the canonical
 identity now shared in `@discord-music/shared` (`music-identity`). The
-dashboard's **Not like** page lists and removes dislikes; its live player's 👎
+dashboard's **Disliked** page lists and removes dislikes; its live player's 👎
 button posts the snapshot's `trackKey` and publishes a `dislike` player
 command so the bot applies the live effect (queue, buffer, session) and skips
 the track — provided the person is a listener in that session.
