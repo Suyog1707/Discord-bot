@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, createEvent, fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 
 import { Dialog, DialogContent, DialogTrigger } from './dialog';
@@ -55,5 +55,40 @@ describe('Dialog', () => {
 
     fireEvent.pointerDown(screen.getByText('Elsewhere'), { button: 0, pointerType: 'mouse' });
     expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it('stays open when the pressed toast is gone before Radix looks at the press', async () => {
+    const onOpenChange = vi.fn();
+    render(
+      <>
+        <ol data-toaster="">
+          <li>
+            <button
+              type="button"
+              onClick={(event) => {
+                event.currentTarget.closest('ol')?.replaceChildren();
+              }}
+            >
+              Undo
+            </button>
+          </li>
+        </ol>
+        <Dialog open onOpenChange={onOpenChange}>
+          <DialogContent title="Rename" />
+        </Dialog>
+      </>,
+    );
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+
+    const undo = screen.getByText('Undo');
+    // jsdom drops these two, and Radix only waits for the click when it sees them.
+    const press = createEvent.pointerDown(undo);
+    Object.defineProperties(press, { button: { value: 0 }, pointerType: { value: 'touch' } });
+    fireEvent(undo, press);
+    fireEvent.click(undo);
+    await act(() => new Promise((resolve) => setTimeout(resolve, 10)));
+
+    expect(undo).not.toBeInTheDocument();
+    expect(onOpenChange).not.toHaveBeenCalled();
   });
 });

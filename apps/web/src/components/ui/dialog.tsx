@@ -69,9 +69,15 @@ function DialogContent({
         {...props}
         onInteractOutside={(event) => {
           onInteractOutside?.(event);
-          // Toasts sit outside the dialog; using one must not dismiss it.
+          // Toasts sit outside the dialog; using one must not dismiss it. Radix can ask
+          // after the click, when the pressed toast has already left the page.
           const { target } = event.detail.originalEvent;
-          if (target instanceof Element && target.closest('[data-toaster]')) event.preventDefault();
+          if (
+            target instanceof Element &&
+            (!target.isConnected || target.closest('[data-toaster]'))
+          ) {
+            event.preventDefault();
+          }
         }}
         onCloseAutoFocus={(event) => {
           onCloseAutoFocus?.(event);
