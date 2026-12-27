@@ -87,14 +87,16 @@ export function isForeignKeyError(error: unknown): boolean {
 }
 
 /**
- * Postgres gave up on a wait: `lock_timeout` (55P03) or `statement_timeout`
- * (57014).
+ * A wait took too long: `lock_timeout` (55P03) or `statement_timeout` (57014) in
+ * Postgres, or Prisma's own transaction limit (P2028).
  */
 export function isLockTimeoutError(error: unknown): boolean {
   // Raw queries report the Postgres code; model calls only have it in the text.
   if (error instanceof Prisma.PrismaClientKnownRequestError) {
     const code = error.meta?.code;
-    return error.code === 'P2010' && (code === '55P03' || code === '57014');
+    return (
+      error.code === 'P2028' || (error.code === 'P2010' && (code === '55P03' || code === '57014'))
+    );
   }
   return (
     error instanceof Prisma.PrismaClientUnknownRequestError &&

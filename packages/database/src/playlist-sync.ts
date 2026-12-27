@@ -80,11 +80,12 @@ const TRANSACTION = { maxWait: 3_000, timeout: 15_000 } as const;
 /**
  * The transaction timeout does not interrupt a query waiting for a lock, so
  * Postgres has to give up by itself. One row lock can mean two waits in a row,
- * each with its own `lock_timeout`; the statement timeout bounds their sum.
+ * each with its own `lock_timeout`; the statement timeout bounds their sum. A
+ * sync takes two locks, and both waits have to fit in the transaction.
  */
 const limitLockWait = (tx: Prisma.TransactionClient) =>
-  tx.$executeRaw`SELECT set_config('lock_timeout', '10s', true),
-    set_config('statement_timeout', '12s', true)`;
+  tx.$executeRaw`SELECT set_config('lock_timeout', '5s', true),
+    set_config('statement_timeout', '6s', true)`;
 
 const busy = (cause: unknown): ConflictError =>
   new ConflictError('This playlist is being synced. Try again in a moment.', { cause });
@@ -420,11 +421,19 @@ export async function syncedPlaylistIfCurrent(
 ): Promise<PlaylistSyncResult | null> {
   if (input.snapshotId === null) return null;
   // Raw, so that looking does not count as updating the playlist.
-  const [row] = await db.$queryRaw<{ id: string; name: string; trackCount: number }[]>(
-    Prisma.sql`UPDATE playlists SET "syncedAt" = ${new Date()}
-      WHERE id = (${savedCopy(input)}) AND "spotifySnapshotId" = ${input.snapshotId}
-      RETURNING id, name, "trackCount"`,
-  );
+  const update = Prisma.sql`UPDATE playlists SET "syncedAt" = ${new Date()}
+    WHERE id = (${savedCopy(input)}) AND "spotifySnapshotId" = ${input.snapshotId}
+    RETURNING id, name, "trackCount"`;
+  let row: { id: string; name: string; trackCount: number } | undefined;
+  try {
+    [row] = await db.$transaction(async (tx) => {
+      await limitLockWait(tx);
+      return tx.$queryRaw<{ id: string; name: string; trackCount: number }[]>(update);
+    }, TRANSACTION);
+  } catch (error) {
+    if (isLockTimeoutError(error)) throw busy(error);
+    throw error;
+  }
   if (row === undefined) return null;
   return {
     playlistId: row.id,

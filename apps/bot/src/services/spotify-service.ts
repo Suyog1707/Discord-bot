@@ -353,7 +353,14 @@ export class SpotifyService {
     }
     if (!response.ok)
       throw spotifyRequestError(response.status, response.headers.get('retry-after'));
-    return (await response.json()) as T;
+    try {
+      return (await response.json()) as T;
+    } catch (error) {
+      throw new UpstreamError('Spotify sent an unreadable answer. Try again shortly.', {
+        // A parse error quotes the body, which must not reach the logs.
+        ...(error instanceof SyntaxError ? {} : { cause: error }),
+      });
+    }
   }
 
   /** The user's playlists (Liked Songs first), newest-touched first. */
