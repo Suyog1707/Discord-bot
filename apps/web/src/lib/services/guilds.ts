@@ -2,8 +2,9 @@ import 'server-only';
 
 /**
  * Guild data for the dashboard: server list, detail (settings + queue
- * snapshot), and settings updates. Authorization always goes through
- * `requireManagedGuild`; this module never re-implements permission checks.
+ * snapshot), role and member names, and settings updates. Authorization always
+ * goes through `requireManagedGuild`; this module never re-implements
+ * permission checks.
  */
 import { LIMITS, parseOrThrow, z } from '@discord-music/shared';
 import type { GuildSettings } from '@discord-music/database';
@@ -17,12 +18,36 @@ import {
 import { requireManagedGuild } from '@/lib/authz';
 import { getDb } from '@/lib/db';
 import { fetchManageableGuilds } from '@/lib/discord/api';
+import {
+  listGuildRoles,
+  searchGuildMembers,
+  type GuildMemberMatch,
+  type GuildRole,
+} from '@/lib/discord/guild-lookup';
 import { omitUndefined } from '@/lib/object';
 import { getRedis } from '@/lib/redis';
-import { liveRoomIds, roomNames } from '@/lib/services/rooms';
+import { liveRoomIds, numberRooms } from '@/lib/services/rooms';
 
-/** Rooms shown on one server page. Comfortably above the fleet's size. */
-const MAX_ROOMS = 10;
+export type { GuildMemberMatch, GuildRole } from '@/lib/discord/guild-lookup';
+
+/** Tracks sent per room: the current one and the next hundred. */
+const ROOM_TRACKS = 101;
+
+/**
+ * Highest default volume the dashboard saves. `/volume` in Discord still allows
+ * up to `LIMITS.VOLUME_MAX`, so a saved value can be higher than this and the
+ * page clamps what it shows.
+ */
+const DASHBOARD_VOLUME_MAX = 100;
+
+const MEMBER_QUERY_MAX = 32;
+
+/** One saved DJ. `name` is null unless they have played something in this server. */
+export interface DjUser {
+  readonly id: string;
+  readonly name: string | null;
+  readonly avatar: string | null;
+}
 
 export interface ServerListEntry {
   readonly discordId: string;
@@ -87,6 +112,8 @@ export interface ServerDetail {
     | 'stayConnected'
     | 'autoplayEnabled'
   >;
+  /** One per `settings.djUserIds`, in the same order. */
+  readonly djUsers: readonly DjUser[];
   /**
    * Every room this server has a saved queue for, most recently active first.
    *
@@ -125,7 +152,66 @@ export interface ServerRoom {
   readonly loopMode: string;
   readonly currentIndex: number;
   readonly updatedAt: Date;
+  /**
+   * The current track first (`position === currentIndex`), then at most the
+   * next hundred. Already played tracks are not included.
+   */
   readonly tracks: readonly QueueTrackView[];
+  /** Length of the whole saved queue, played tracks included. */
+  readonly trackCount: number;
+}
+
+/** A server's settings row, written only the first time it is missing. */
+async function readSettings(guildId: string): Promise<GuildSettings> {
+  const db = getDb();
+  const existing = await db.guildSettings.findUnique({ where: { guildId } });
+  // Two requests may both have found nothing. An upsert with something to
+  // update is a single `ON CONFLICT` statement; with `update: {}` Prisma reads
+  // then creates, and one of the two fails.
+  return (
+    existing ??
+    db.guildSettings.upsert({ where: { guildId }, update: { guildId }, create: { guildId } })
+  );
+}
+
+function settingsView(settings: GuildSettings): ServerDetail['settings'] {
+  return {
+    defaultVolume: settings.defaultVolume,
+    djRoleId: settings.djRoleId,
+    djUserIds: settings.djUserIds,
+    announceNowPlaying: settings.announceNowPlaying,
+    leaveOnEmptyAfter: settings.leaveOnEmptyAfter,
+    musicChannelId: settings.musicChannelId,
+    stayConnected: settings.stayConnected,
+    autoplayEnabled: settings.autoplayEnabled,
+  };
+}
+
+/**
+ * Names for the saved DJs.
+ *
+ * Only for people who have played something in this server. A manager can save
+ * any id, so naming everyone in our User table would tell them whether an
+ * arbitrary person uses this service.
+ */
+async function namedDjs(
+  guildId: string,
+  discordIds: readonly string[],
+): Promise<readonly DjUser[]> {
+  if (discordIds.length === 0) return [];
+  const users = await getDb().user.findMany({
+    where: { discordId: { in: [...discordIds] }, songHistory: { some: { guildId } } },
+    select: { discordId: true, username: true, globalName: true, avatar: true },
+  });
+  const known = new Map(users.map((user) => [user.discordId, user]));
+  return discordIds.map((id) => {
+    const user = known.get(id);
+    return {
+      id,
+      name: user === undefined ? null : (user.globalName ?? user.username),
+      avatar: user?.avatar ?? null,
+    };
+  });
 }
 
 /** Settings + persisted queue snapshot for the server page. */
@@ -136,50 +222,86 @@ export async function getServerDetail(
   const { guild, summary } = await requireManagedGuild(userId, discordGuildId);
   const db = getDb();
 
-  const [settings, queues, fleet, presence, names] = await Promise.all([
-    db.guildSettings.upsert({
-      where: { guildId: guild.id },
-      update: {},
-      create: { guildId: guild.id },
-    }),
+  const [settings, queues, fleet, presence] = await Promise.all([
+    readSettings(guild.id),
     // A guild has one saved queue per voice channel, and several can be live
-    // at once. Newest first, so the room somebody is most likely looking for
-    // leads the page.
+    // at once. Oldest first, which is what numbers the rooms.
     db.queue.findMany({
       where: { guildId: guild.id },
-      orderBy: { updatedAt: 'desc' },
-      take: MAX_ROOMS,
-      include: { tracks: { orderBy: { position: 'asc' } } },
+      orderBy: [{ createdAt: 'asc' }, { voiceChannelId: 'asc' }],
+      select: {
+        id: true,
+        guildId: true,
+        voiceChannelId: true,
+        paused: true,
+        volume: true,
+        loopMode: true,
+        currentIndex: true,
+        updatedAt: true,
+      },
     }),
     db.playerBot.findMany({ orderBy: { createdAt: 'asc' } }),
     db.guildBot.findMany({
       where: { guildId: guild.id },
       select: { botClientId: true, present: true },
     }),
-    roomNames([discordGuildId]),
   ]);
+  const names = numberRooms(queues);
+  // Newest first, so the room somebody is most likely looking for leads.
+  const recent = [...queues].sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime());
 
-  const live = await liveRoomIds(
-    discordGuildId,
-    queues.map((queue) => queue.voiceChannelId),
-  );
+  const [live, tracks, trackCounts, djUsers] = await Promise.all([
+    liveRoomIds(
+      discordGuildId,
+      recent.map((queue) => queue.voiceChannelId),
+    ),
+    recent.length === 0
+      ? []
+      : db.queueTrack.findMany({
+          where: {
+            OR: recent.map((queue) => ({
+              queueId: queue.id,
+              position: { gte: queue.currentIndex, lte: queue.currentIndex + ROOM_TRACKS - 1 },
+            })),
+          },
+          orderBy: { position: 'asc' },
+          select: {
+            queueId: true,
+            position: true,
+            title: true,
+            author: true,
+            durationMs: true,
+            uri: true,
+            artworkUrl: true,
+            isStream: true,
+            sourceKey: true,
+          },
+        }),
+    recent.length === 0
+      ? []
+      : db.queueTrack.groupBy({
+          by: ['queueId'],
+          where: { queueId: { in: recent.map((queue) => queue.id) } },
+          _count: { _all: true },
+        }),
+    namedDjs(guild.id, settings.djUserIds),
+  ]);
+  const totals = new Map(trackCounts.map((row) => [row.queueId, row._count._all]));
+  const roomTracks = new Map<string, QueueTrackView[]>();
+  for (const { queueId, ...track } of tracks) {
+    const list = roomTracks.get(queueId);
+    if (list === undefined) roomTracks.set(queueId, [track]);
+    else list.push(track);
+  }
   const presentIds = new Set(presence.filter((row) => row.present).map((row) => row.botClientId));
 
   return {
     discordId: guild.discordId,
     name: summary.name,
     icon: summary.icon,
-    settings: {
-      defaultVolume: settings.defaultVolume,
-      djRoleId: settings.djRoleId,
-      djUserIds: settings.djUserIds,
-      announceNowPlaying: settings.announceNowPlaying,
-      leaveOnEmptyAfter: settings.leaveOnEmptyAfter,
-      musicChannelId: settings.musicChannelId,
-      stayConnected: settings.stayConnected,
-      autoplayEnabled: settings.autoplayEnabled,
-    },
-    rooms: queues.map((queue) => ({
+    settings: settingsView(settings),
+    djUsers,
+    rooms: recent.map((queue) => ({
       voiceChannelId: queue.voiceChannelId,
       name: names.get(queue.voiceChannelId) ?? 'Room',
       live: live.has(queue.voiceChannelId),
@@ -188,16 +310,8 @@ export async function getServerDetail(
       loopMode: queue.loopMode.toLowerCase(),
       currentIndex: queue.currentIndex,
       updatedAt: queue.updatedAt,
-      tracks: queue.tracks.map((track) => ({
-        position: track.position,
-        title: track.title,
-        author: track.author,
-        durationMs: track.durationMs,
-        uri: track.uri,
-        artworkUrl: track.artworkUrl,
-        isStream: track.isStream,
-        sourceKey: track.sourceKey,
-      })),
+      tracks: roomTracks.get(queue.id) ?? [],
+      trackCount: totals.get(queue.id) ?? 0,
     })),
     players: fleet.map((bot) => ({
       clientId: bot.clientId,
@@ -206,6 +320,32 @@ export async function getServerDetail(
       present: presentIds.has(bot.clientId),
     })),
   };
+}
+
+/** The server's roles, highest first, for choosing a DJ role. */
+export async function listServerRoles(
+  userId: string,
+  discordGuildId: string,
+): Promise<readonly GuildRole[]> {
+  await requireManagedGuild(userId, discordGuildId);
+  return listGuildRoles(discordGuildId);
+}
+
+const memberQuerySchema = z
+  .string()
+  .trim()
+  .min(1, 'Type a name to search for.')
+  .max(MEMBER_QUERY_MAX, `At most ${String(MEMBER_QUERY_MAX)} characters.`);
+
+/** People in the server matching `query`, for choosing DJs. */
+export async function searchServerMembers(
+  userId: string,
+  discordGuildId: string,
+  query: unknown,
+): Promise<readonly GuildMemberMatch[]> {
+  // The permission check comes before even reading what was asked for.
+  await requireManagedGuild(userId, discordGuildId);
+  return searchGuildMembers(discordGuildId, parseOrThrow(memberQuerySchema, query));
 }
 
 /**
@@ -240,8 +380,8 @@ export async function listServerPlayers(
 }
 
 export const updateGuildSettingsSchema = z
-  .object({
-    defaultVolume: z.number().int().min(LIMITS.VOLUME_MIN).max(LIMITS.VOLUME_MAX).optional(),
+  .strictObject({
+    defaultVolume: z.number().int().min(LIMITS.VOLUME_MIN).max(DASHBOARD_VOLUME_MAX).optional(),
     djRoleId: z
       .string()
       .regex(/^\d{17,20}$/u, 'Must be a Discord role ID.')
@@ -255,6 +395,7 @@ export const updateGuildSettingsSchema = z
     djUserIds: z
       .array(z.string().regex(/^\d{17,20}$/u, 'Must be a Discord user ID.'))
       .max(50, 'At most 50 named DJs.')
+      .transform((ids) => [...new Set(ids)])
       .optional(),
     announceNowPlaying: z.boolean().optional(),
     leaveOnEmptyAfter: z.number().int().min(60).max(3600).optional(),
@@ -313,14 +454,5 @@ export async function updateGuildSettings(
     }
   }
 
-  return {
-    defaultVolume: settings.defaultVolume,
-    djRoleId: settings.djRoleId,
-    djUserIds: settings.djUserIds,
-    announceNowPlaying: settings.announceNowPlaying,
-    leaveOnEmptyAfter: settings.leaveOnEmptyAfter,
-    musicChannelId: settings.musicChannelId,
-    stayConnected: settings.stayConnected,
-    autoplayEnabled: settings.autoplayEnabled,
-  };
+  return settingsView(settings);
 }

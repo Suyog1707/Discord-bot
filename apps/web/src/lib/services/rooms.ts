@@ -12,18 +12,19 @@ import { initialPlayerEvent } from '@/lib/sse';
 const MAX_CANDIDATES = 50;
 
 /**
- * What to call each of these servers' rooms, keyed by voice channel id.
+ * What to call each room, keyed by voice channel id.
  *
- * Only ids are stored. Discord would give the real names to the bot token, but
- * docs/SECURITY.md limits that token to one unrelated call, so rooms are
- * numbered in the order the bot first played in them, which never reshuffles.
+ * Only ids are stored. Discord would give the real channel names to the bot
+ * token, but that token is kept to a few narrow reads (docs/SECURITY.md), so
+ * rooms are numbered in the order the bot first played in them, which never
+ * reshuffles.
+ *
+ * `rows` must hold every queue of each server in them, ordered by `createdAt`
+ * then `voiceChannelId`.
  */
-export async function roomNames(guildIds: readonly string[]): Promise<ReadonlyMap<string, string>> {
-  const rows = await getDb().queue.findMany({
-    where: { guild: { discordId: { in: [...guildIds] } } },
-    orderBy: [{ createdAt: 'asc' }, { voiceChannelId: 'asc' }],
-    select: { voiceChannelId: true, guildId: true },
-  });
+export function numberRooms(
+  rows: readonly { readonly voiceChannelId: string; readonly guildId: string }[],
+): ReadonlyMap<string, string> {
   const counts = new Map<string, number>();
   return new Map(
     rows.map((row) => {
@@ -60,25 +61,47 @@ export async function liveRoomIds(
   return new Set(voiceChannelIds.filter((_, index) => owners[index] != null));
 }
 
-export async function listLiveRooms(userId: string): Promise<readonly LiveRoom[]> {
+/** Calls still running, per user: the page and the player bar ask together. */
+const inFlightLiveRooms = new Map<string, Promise<readonly LiveRoom[]>>();
+
+/** Nothing is kept once it settles: live state has to stay current. */
+export function listLiveRooms(userId: string): Promise<readonly LiveRoom[]> {
+  const existing = inFlightLiveRooms.get(userId);
+  if (existing !== undefined) return existing;
+
+  const attempt = readLiveRooms(userId).finally(() => {
+    inFlightLiveRooms.delete(userId);
+  });
+  inFlightLiveRooms.set(userId, attempt);
+  return attempt;
+}
+
+async function readLiveRooms(userId: string): Promise<readonly LiveRoom[]> {
   const redis = await getReadyRedis().catch(() => undefined);
   if (redis === undefined) return [];
 
   const guilds = new Map((await fetchManageableGuilds(userId)).map((guild) => [guild.id, guild]));
   if (guilds.size === 0) return [];
 
+  // Every queue, in numbering order: the same rows name the rooms and supply
+  // the most recently used ones to look for a player in.
   const queues = await getDb().queue.findMany({
     where: { guild: { discordId: { in: [...guilds.keys()] }, isActive: true } },
-    orderBy: { updatedAt: 'desc' },
-    take: MAX_CANDIDATES,
-    select: { voiceChannelId: true, guild: { select: { discordId: true } } },
+    orderBy: [{ createdAt: 'asc' }, { voiceChannelId: 'asc' }],
+    select: {
+      voiceChannelId: true,
+      guildId: true,
+      updatedAt: true,
+      guild: { select: { discordId: true } },
+    },
   });
   if (queues.length === 0) return [];
+  const names = numberRooms(queues);
 
-  const rooms = queues.map((queue) => ({
-    guildId: queue.guild.discordId,
-    voiceChannelId: queue.voiceChannelId,
-  }));
+  const rooms = [...queues]
+    .sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime())
+    .slice(0, MAX_CANDIDATES)
+    .map((queue) => ({ guildId: queue.guild.discordId, voiceChannelId: queue.voiceChannelId }));
   const values = await redis
     .mget(
       ...rooms.map((room) => playerRoomOwnerKey(room.guildId, room.voiceChannelId)),
@@ -86,19 +109,18 @@ export async function listLiveRooms(userId: string): Promise<readonly LiveRoom[]
     )
     .catch(() => []);
 
-  const playing = rooms.flatMap((room, index) => {
+  return rooms.flatMap((room, index) => {
     if (values[index] == null) return [];
     const raw = values[rooms.length + index] ?? null;
     const state = initialPlayerEvent(raw, room.guildId, room.voiceChannelId)?.state;
-    return state?.current == null ? [] : [{ ...room, state }];
+    if (state?.current == null) return [];
+    return [
+      {
+        ...room,
+        state,
+        guildName: guilds.get(room.guildId)?.name ?? '',
+        name: names.get(room.voiceChannelId) ?? 'Room',
+      },
+    ];
   });
-
-  if (playing.length === 0) return [];
-  const names = await roomNames([...new Set(playing.map((room) => room.guildId))]);
-
-  return playing.map((room) => ({
-    ...room,
-    guildName: guilds.get(room.guildId)?.name ?? '',
-    name: names.get(room.voiceChannelId) ?? 'Room',
-  }));
 }
