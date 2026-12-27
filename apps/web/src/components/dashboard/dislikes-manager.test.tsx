@@ -66,7 +66,7 @@ describe('DislikesManager', () => {
 
   it('removes all selected songs and restores them', async () => {
     setup([song('A'), song('B')]);
-    check('Select all loaded songs');
+    check('Select all');
     fireEvent.click(screen.getByRole('button', { name: 'Remove selected (2)' }));
     expect(takeOut).toHaveBeenCalledWith(['key-A', 'key-B']);
     expect(rowTitles()).toEqual([]);
@@ -82,7 +82,7 @@ describe('DislikesManager', () => {
       Promise.resolve({ status: 'done', undoToken: String(keys.length) }),
     );
     setup(Array.from({ length: 150 }, (_, index) => song(`S${String(index)}`)));
-    check('Select all loaded songs');
+    check('Select all');
     fireEvent.click(screen.getByRole('button', { name: 'Remove selected (150)' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Undo' }));
     await waitFor(() => {
@@ -96,7 +96,7 @@ describe('DislikesManager', () => {
       .mockResolvedValueOnce({ status: 'done', undoToken: null })
       .mockResolvedValueOnce({ status: 'error', message: 'Too fast.' });
     setup(Array.from({ length: 101 }, (_, index) => song(`S${String(index)}`)));
-    check('Select all loaded songs');
+    check('Select all');
     fireEvent.click(screen.getByRole('button', { name: 'Remove selected (101)' }));
     await waitFor(() => {
       expect(rowTitles()).toEqual(['S100']);
@@ -109,7 +109,7 @@ describe('DislikesManager', () => {
   it('drops selections a search no longer lists', async () => {
     fetchMock.mockImplementation(() => answer({ items: [song('B')], nextCursor: null, total: 1 }));
     setup([song('A'), song('B')]);
-    check('Select all loaded songs');
+    check('Select all');
     const box = screen.getByRole('searchbox', { name: 'Search disliked songs' });
     fireEvent.change(box, { target: { value: 'b' } });
     fireEvent.keyDown(box, { key: 'Enter' });
@@ -121,7 +121,7 @@ describe('DislikesManager', () => {
 
   it('puts focus in the list after removing everything by keyboard', async () => {
     setup([song('A'), song('B')]);
-    check('Select all loaded songs');
+    check('Select all');
     const remove = screen.getByRole('button', { name: 'Remove selected (2)' });
     remove.focus();
     fireEvent.click(remove);

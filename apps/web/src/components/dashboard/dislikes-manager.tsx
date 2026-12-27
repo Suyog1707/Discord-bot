@@ -115,9 +115,9 @@ export function DislikesManager({
             onChange={() => {
               setSelected(new Set(allSelected ? [] : rows.map(keyOf)));
             }}
-            aria-label="Select all loaded songs"
           />
-          Select all
+          {/* The rest of a long list is not loaded, so not selected either. */}
+          {pages.nextCursor === null ? 'Select all' : `Select the ${String(rows.length)} loaded`}
         </label>
       }
       actions={(toList) =>
