@@ -54,8 +54,9 @@ export function Select({
   const current = value ?? inner;
   const detachedFormId = useId();
 
-  const known = current !== undefined && options.some((option) => option.value === current);
-  const internal = known ? current || EMPTY : '';
+  const chosen = options.find((option) => option.value === current);
+  const known = chosen !== undefined;
+  const internal = known ? chosen.value || EMPTY : '';
   // A value whose option is gone (a deleted role) is still set, and still submitted.
   const missing = !known && current !== undefined && current !== '';
 
@@ -90,7 +91,10 @@ export function Select({
           )}
         >
           <span className="min-w-0 truncate">
-            <SelectPrimitive.Value placeholder={missing ? 'Unavailable' : placeholder} />
+            {/* The label itself, or Radix fills it in only once JavaScript runs. */}
+            <SelectPrimitive.Value placeholder={missing ? 'Unavailable' : placeholder}>
+              {chosen?.label}
+            </SelectPrimitive.Value>
           </span>
           <SelectPrimitive.Icon asChild>
             <ChevronDown aria-hidden className="text-muted-foreground size-4 shrink-0" />

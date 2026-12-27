@@ -1,4 +1,5 @@
 import { fireEvent, render, screen } from '@testing-library/react';
+import { renderToString } from 'react-dom/server';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { Select } from './select';
@@ -36,6 +37,15 @@ describe('Select', () => {
   it('shows the placeholder until something is chosen', () => {
     render(<Select aria-label="Channel" options={options.slice(1)} />);
     expect(trigger()).toHaveTextContent('Choose an option');
+  });
+
+  it.each([
+    ['a', 'Alpha'],
+    ['', 'No channel'],
+  ])('has the label of "%s" in the HTML of the server', (value, label) => {
+    expect(
+      renderToString(<Select aria-label="Channel" options={options} value={value} />),
+    ).toContain(label);
   });
 
   it('submits the chosen value once, including an empty one', () => {
