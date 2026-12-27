@@ -17,6 +17,8 @@ import { Cover } from '@/components/cover';
 import { IconButton, TransportButtons } from '@/components/dashboard/player-buttons';
 import { AppLink } from '@/components/navigation/app-link';
 import { ProgressBar } from '@/components/progress-bar';
+import { Select } from '@/components/ui/select';
+import { toast } from '@/components/ui/toast';
 import { artworkFor } from '@/lib/artwork';
 import { useRoom } from '@/lib/player/room-stream';
 import type { LiveRoom } from '@/lib/services/rooms';
@@ -81,6 +83,11 @@ function MiniPlayerBar({
   const track = state?.current ?? null;
   const cover = track === null ? null : artworkFor(track);
 
+  // Only the player that sent a command gets its error, so none is told twice.
+  useEffect(() => {
+    if (error !== null) toast.error(error);
+  }, [error]);
+
   useEffect(() => {
     setTone('player', cover);
     return () => {
@@ -91,10 +98,11 @@ function MiniPlayerBar({
   if (state === null || track === null) return null;
 
   return (
+    // globals.css places and sizes the bar, to follow the tab bar below it.
     <section
       aria-label="Player"
       data-mini-player
-      className="bg-popover/92 fixed inset-x-0 bottom-[calc(62px+env(safe-area-inset-bottom))] z-20 flex h-[68px] items-center gap-4 px-3 backdrop-blur-xl md:bottom-0 md:h-20 md:px-5"
+      className="bg-popover/92 fixed inset-x-0 z-20 flex items-center gap-4 px-3 backdrop-blur-xl sm:pl-[calc(1.25rem+env(safe-area-inset-left,0px))] sm:pr-[calc(1.25rem+env(safe-area-inset-right,0px))]"
     >
       <ProgressBar
         value={track.isStream || track.durationMs === 0 ? 1 : positionMs / track.durationMs}
@@ -102,48 +110,40 @@ function MiniPlayerBar({
       />
       <AppLink
         href={`/dashboard/servers/${room.guildId}?room=${room.voiceChannelId}`}
-        className="flex min-w-0 flex-1 items-center gap-3"
+        className="flex min-h-11 min-w-0 flex-1 items-center gap-3 rounded-md"
       >
-        <Cover url={cover} />
+        <Cover url={cover} uri={track.uri} size="small" />
         <span className="min-w-0">
           <span className="block truncate font-semibold">{track.title}</span>
-          {error === null ? (
-            <span className="text-muted-foreground block truncate text-sm">
-              {track.author}, {room.name}
-            </span>
-          ) : (
-            <span role="alert" className="text-destructive block truncate text-sm">
-              {error}
-            </span>
-          )}
+          <span className="text-muted-foreground block truncate text-sm">
+            {track.author}, {room.name}
+          </span>
         </span>
       </AppLink>
       <div className="flex shrink-0 items-center gap-1">
-        <TransportButtons paused={state.paused} send={send} previousClassName="max-md:hidden" />
+        <TransportButtons paused={state.paused} send={send} previousClassName="max-sm:hidden" />
       </div>
-      <div className="hidden min-w-0 flex-1 items-center justify-end gap-2 md:flex">
+      <div className="hidden min-w-0 flex-1 items-center justify-end gap-2 sm:flex">
         <IconButton
           icon={ThumbsDown}
-          label="Not like: never recommend this song to me again"
+          label="Dislike: never recommend this song to me again"
           onClick={() => {
             dislike(track);
           }}
         />
         {rooms.length > 1 && (
-          <select
+          <Select
+            size="sm"
+            align="end"
             aria-label="Room to control"
             value={room.voiceChannelId}
-            onChange={(event) => {
-              choose(event.target.value);
-            }}
-            className="border-input/60 bg-popover h-10 min-w-0 max-w-56 rounded-lg border px-2.5 text-sm"
-          >
-            {rooms.map((candidate) => (
-              <option key={candidate.voiceChannelId} value={candidate.voiceChannelId}>
-                {candidate.name}, {candidate.guildName}
-              </option>
-            ))}
-          </select>
+            onValueChange={choose}
+            options={rooms.map((candidate) => ({
+              value: candidate.voiceChannelId,
+              label: `${candidate.name}, ${candidate.guildName}`,
+            }))}
+            className="min-w-0 max-w-56"
+          />
         )}
       </div>
     </section>

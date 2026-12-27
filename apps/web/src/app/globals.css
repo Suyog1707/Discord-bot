@@ -139,7 +139,7 @@
   }
 }
 
-/* The tab bar exists below 40rem only; the player grows from 48rem. */
+/* The tab bar exists below 40rem only; from there up the player grows. */
 :root:has([data-mobile-nav]) {
   --tab-bar: 62px;
 }
@@ -150,8 +150,6 @@
   :root:has([data-mobile-nav]) {
     --tab-bar: 0px;
   }
-}
-@media (width >= 48rem) {
   :root:has([data-mini-player]) {
     --player-bar: 80px;
   }
