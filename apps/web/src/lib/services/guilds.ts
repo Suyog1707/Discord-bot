@@ -20,7 +20,9 @@ import { getDb } from '@/lib/db';
 import { fetchManageableGuilds } from '@/lib/discord/api';
 import {
   listGuildRoles,
+  lookUpGuildMembers,
   searchGuildMembers,
+  type GuildMemberLookup,
   type GuildMemberMatch,
   type GuildRole,
 } from '@/lib/discord/guild-lookup';
@@ -28,7 +30,7 @@ import { omitUndefined } from '@/lib/object';
 import { getRedis } from '@/lib/redis';
 import { liveRoomIds, numberRooms } from '@/lib/services/rooms';
 
-export type { GuildMemberMatch, GuildRole } from '@/lib/discord/guild-lookup';
+export type { GuildMemberLookup, GuildMemberMatch, GuildRole } from '@/lib/discord/guild-lookup';
 
 /** Tracks sent per room: the current one and the next hundred. */
 const ROOM_TRACKS = 101;
@@ -329,6 +331,27 @@ export async function listServerRoles(
 ): Promise<readonly GuildRole[]> {
   await requireManagedGuild(userId, discordGuildId);
   return listGuildRoles(discordGuildId);
+}
+
+/**
+ * Discord's answer for the saved DJs our own database cannot name.
+ *
+ * The ids asked about are the saved ones, never the request's. A manager can
+ * save any id first, but Discord only names people who are in this server.
+ * Separate from `getServerDetail` so that the page never waits for Discord.
+ */
+export async function nameSavedDjs(
+  userId: string,
+  discordGuildId: string,
+): Promise<readonly GuildMemberLookup[]> {
+  const { guild } = await requireManagedGuild(userId, discordGuildId);
+  const settings = await getDb().guildSettings.findUnique({
+    where: { guildId: guild.id },
+    select: { djUserIds: true },
+  });
+  const djs = await namedDjs(guild.id, settings?.djUserIds ?? []);
+  const unnamed = djs.filter((dj) => dj.name === null).map((dj) => dj.id);
+  return unnamed.length === 0 ? [] : lookUpGuildMembers(discordGuildId, unnamed);
 }
 
 const memberQuerySchema = z

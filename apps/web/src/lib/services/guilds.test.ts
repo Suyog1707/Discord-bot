@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   users: vi.fn(),
   listRoles: vi.fn(),
   searchMembers: vi.fn(),
+  lookUp: vi.fn(),
 }));
 
 vi.mock('@/lib/authz', () => ({ requireManagedGuild: mocks.managed }));
@@ -35,6 +36,7 @@ vi.mock('@/lib/discord/api', () => ({ fetchManageableGuilds: vi.fn() }));
 vi.mock('@/lib/discord/guild-lookup', () => ({
   listGuildRoles: mocks.listRoles,
   searchGuildMembers: mocks.searchMembers,
+  lookUpGuildMembers: mocks.lookUp,
 }));
 vi.mock('@/lib/redis', () => ({ getRedis: () => ({ publish: mocks.publish }) }));
 vi.mock('@/lib/services/rooms', async (importOriginal) => ({
@@ -45,6 +47,7 @@ vi.mock('@/lib/services/rooms', async (importOriginal) => ({
 import {
   getServerDetail,
   listServerRoles,
+  nameSavedDjs,
   searchServerMembers,
   updateGuildSettings,
 } from './guilds';
@@ -78,6 +81,7 @@ beforeEach(() => {
   mocks.users.mockReset().mockResolvedValue([]);
   mocks.listRoles.mockReset().mockResolvedValue([]);
   mocks.searchMembers.mockReset().mockResolvedValue([]);
+  mocks.lookUp.mockReset().mockResolvedValue([]);
 });
 
 describe('the permission check', () => {
@@ -85,6 +89,7 @@ describe('the permission check', () => {
     ['listServerRoles', () => listServerRoles('user', GUILD)],
     ['searchServerMembers', () => searchServerMembers('user', GUILD, '')],
     ['getServerDetail', () => getServerDetail('user', GUILD)],
+    ['nameSavedDjs', () => nameSavedDjs('user', GUILD)],
     ['updateGuildSettings', () => updateGuildSettings('user', GUILD, { nope: 1 })],
   ])('comes before anything else in %s', async (_name, call) => {
     mocks.managed.mockRejectedValue(new ForbiddenError('no'));
@@ -182,6 +187,35 @@ describe('getServerDetail', () => {
     const where = mocks.tracks.mock.calls[0]?.[0] as { where: { OR: unknown[] } };
     expect(where.where.OR).toHaveLength(12);
     expect(where.where.OR[0]).toEqual({ queueId: 'q11', position: { gte: 11, lte: 111 } });
+  });
+});
+
+describe('nameSavedDjs', () => {
+  it('looks up only the saved ids our database cannot name', async () => {
+    mocks.findSettings.mockResolvedValue({ djUserIds: DJS });
+    mocks.users.mockResolvedValue([
+      { discordId: DJS[1], username: 'bee', globalName: null, avatar: null },
+    ]);
+    const answers = [{ id: DJS[0], status: 'left' }];
+    mocks.lookUp.mockResolvedValue(answers);
+
+    await expect(nameSavedDjs('user', GUILD)).resolves.toBe(answers);
+    expect(mocks.lookUp).toHaveBeenCalledWith(GUILD, [DJS[0], DJS[2]]);
+    expect(mocks.findSettings.mock.calls[0]?.[0]).toMatchObject({ where: { guildId: 'guild' } });
+    expect(mocks.upsertSettings).not.toHaveBeenCalled();
+  });
+
+  it.each([null, { djUserIds: [] }])('asks Discord nothing for %j', async (settings) => {
+    mocks.findSettings.mockResolvedValue(settings);
+    await expect(nameSavedDjs('user', GUILD)).resolves.toEqual([]);
+    expect(mocks.lookUp).not.toHaveBeenCalled();
+  });
+
+  it('leaves the server page alone', async () => {
+    mocks.findSettings.mockResolvedValue({ ...stored, djUserIds: DJS });
+    mocks.lookUp.mockRejectedValue(new Error('down'));
+    await expect(getServerDetail('user', GUILD)).resolves.toBeDefined();
+    expect(mocks.lookUp).not.toHaveBeenCalled();
   });
 });
 

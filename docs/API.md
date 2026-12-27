@@ -22,6 +22,7 @@ Every route is rate-limited per user; 429 responses include `Retry-After`.
 | PATCH            | `/api/server/:guildId/settings`     | Update only the settings sent; `defaultVolume` is 0 to 100, unknown fields are refused               |
 | GET              | `/api/server/:guildId/roles`        | Roles as `{id, name, color}`, for the DJ role picker                                                 |
 | GET              | `/api/server/:guildId/members`      | People whose name starts with `?q=` (1 to 32 characters), at most 10, as `{id, name, avatar}`        |
+| GET              | `/api/server/:guildId/djs`          | Saved DJs our database cannot name: status `member` (with name, avatar), `left` or `unknown`         |
 | GET              | `/api/server/:guildId/analytics`    | Listening analytics, `?days=7\|30\|90` (default 30); recent plays list each song once                |
 | GET              | `/api/server/:guildId/events`       | Live player state (SSE stream)                                                                       |
 | POST             | `/api/player/:guildId`              | Live control: `{action: pause\|resume\|skip\|stop\|shuffle}` or `{action: "volume", volume: 0-200}`  |

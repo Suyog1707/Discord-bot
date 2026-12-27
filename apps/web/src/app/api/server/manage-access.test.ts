@@ -118,6 +118,7 @@ const settings = await import('./[guildId]/settings/route');
 const players = await import('./[guildId]/players/route');
 const roles = await import('./[guildId]/roles/route');
 const members = await import('./[guildId]/members/route');
+const djs = await import('./[guildId]/djs/route');
 const analytics = await import('./[guildId]/analytics/route');
 const events = await import('./[guildId]/events/route');
 const player = await import('../player/[guildId]/route');
@@ -134,6 +135,7 @@ const routes: [string, Route, string, object?][] = [
   ['GET players', players.GET, 'GET'],
   ['GET roles', roles.GET, 'GET'],
   ['GET members', members.GET, 'GET'],
+  ['GET djs', djs.GET, 'GET'],
   ['GET analytics', analytics.GET, 'GET'],
   ['GET events', events.GET, 'GET'],
   ['POST player', player.POST, 'POST', { action: 'pause', voiceChannelId: ROOM }],

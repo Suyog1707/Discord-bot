@@ -19,6 +19,8 @@ export interface DjMember {
   readonly id: string;
   readonly name: string | null;
   readonly avatar: string | null;
+  /** Discord says this person is not in the server. */
+  readonly left?: boolean;
 }
 
 const MAX_MEMBERS = 50;
@@ -62,7 +64,7 @@ export function MemberPicker({
       {members.length > 0 && (
         <ul className="flex w-full min-w-0 flex-wrap gap-2">
           {members.map((member) => {
-            const name = member.name ?? 'Unknown member';
+            const name = member.name ?? (member.left ? 'Not in this server' : 'Unknown member');
             return (
               <li
                 key={member.id}

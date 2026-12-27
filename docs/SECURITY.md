@@ -25,31 +25,38 @@ Three rules that are easy to break and expensive to break:
 The dashboard holds `DATABASE_URL`, `REDIS_URL` and — since the command router
 moved there — `BOT_TOKEN`.
 
-The bot token is used for exactly three calls, all of them reads:
+The bot token is used for exactly four calls, all of them reads:
 
 | Call                                     | Why                                                                                       | File                                           |
 | ---------------------------------------- | ----------------------------------------------------------------------------------------- | ---------------------------------------------- |
 | `GET /guilds/{id}/voice-states/{user}`   | Which voice channel is the caller standing in? The interaction payload does not carry it. | `apps/web/src/lib/interactions/discord-api.ts` |
 | `GET /guilds/{id}/roles`                 | The DJ role picker on the server page shows names instead of ids.                         | `apps/web/src/lib/discord/guild-lookup.ts`     |
 | `GET /guilds/{id}/members/search?query=` | The DJ member picker finds people by name.                                                | `apps/web/src/lib/discord/guild-lookup.ts`     |
+| `GET /guilds/{id}/members/{user}`        | Names a saved DJ our own database cannot name.                                            | `apps/web/src/lib/discord/guild-lookup.ts`     |
 
-The two lookups for the pickers follow these rules:
+The three server lookups follow these rules:
 
 - **Manage Server first.** `requireManagedGuild` runs before the cache, the
   database or Discord is asked, so nobody can use the bot to look into a server
   they do not manage. Without the permission the answer is 403.
-- **Server-side only.** The browser calls `/api/server/:guildId/roles` and
-  `/api/server/:guildId/members?q=`; the token never leaves the server and is
-  never part of an error message.
+- **Server-side only.** The browser calls `/api/server/:guildId/roles`,
+  `/api/server/:guildId/members?q=` and `/api/server/:guildId/djs`; the token
+  never leaves the server and is never part of an error message.
 - **Little data.** A role is its id, name and colour. A member is an id, a name
   and an avatar address; everything else Discord sends is dropped.
 - **Bounded.** A search is 1 to 32 characters and returns at most 10 people.
-  Roles are cached for 60 seconds and searches for 30. After a 429 no further
-  call is made until the time Discord gave has passed.
+  Roles are cached for 60 seconds and searches for 30. Members by id are looked
+  up only for the saved DJs (at most 50, three at a time) and cached for 5
+  minutes, including those who are not in the server. After a 429 no further
+  call is made until the time Discord gave has passed, and after a 401 or 403
+  none for a minute.
 
-A saved DJ is shown by name only when our own database has a play by that person
-in that server. Otherwise the page shows the id. Naming every id would let a
-manager type any id and learn whether that person uses this service.
+A saved DJ is named from our own database only when that person has played
+something in that server. Naming every id would let a manager type any id and
+learn whether that person uses this service. Everyone else is looked up in
+Discord. A manager can therefore save an id to learn whether that person is in
+their own server, and their name and avatar there, but nothing about other
+servers. If Discord cannot answer, the page shows the id.
 
 This is a genuine widening of what a compromise of the web deployment would
 reach: that token can control the bot, not merely read the database. It is

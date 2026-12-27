@@ -33,6 +33,7 @@ const fetchMock = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>(
 const save = vi.fn<(changes: UpdateGuildSettingsInput) => Promise<ActionResult>>();
 let roles: () => Promise<Response>;
 let search: (url: string) => Promise<Response>;
+let djs: () => Promise<Response>;
 
 beforeAll(() => {
   Element.prototype.hasPointerCapture = () => false;
@@ -50,7 +51,11 @@ beforeAll(() => {
 beforeEach(() => {
   roles = () => ok([{ id: ROLE, name: 'DJs', color: null }]);
   search = () => ok([{ id: DJ, name: 'Ada', avatar: null }]);
-  fetchMock.mockImplementation((url) => (url.includes('/roles') ? roles() : search(url)));
+  djs = () => ok([]);
+  fetchMock.mockImplementation((url) => {
+    if (url.includes('/roles')) return roles();
+    return url.endsWith('/djs') ? djs() : search(url);
+  });
   save.mockResolvedValue({ status: 'success', message: 'Settings saved' });
   vi.stubGlobal('fetch', fetchMock);
 });
@@ -442,6 +447,95 @@ describe('DJ members', () => {
     fireEvent.keyDown(box, { key: 'Escape' });
     await wait(0);
     expect(addButton()).toHaveFocus();
+  });
+});
+
+describe('saved DJs our database cannot name', () => {
+  const unnamed = (id: string) => ({ id, name: null, avatar: null });
+  const lookups = () => fetchMock.mock.calls.filter(([url]) => url.endsWith('/djs'));
+  const found = (id: string) => ({ id, status: 'member', name: 'Looked', avatar: null });
+
+  it('asks nothing when every saved DJ has a name', async () => {
+    view({ djUserIds: [DJ] }, [{ id: DJ, name: 'Ada', avatar: null }]);
+    await ready();
+    expect(lookups()).toHaveLength(0);
+  });
+
+  it('asks once, shows the answers and changes nothing else', async () => {
+    djs = () => ok([found(DJ), { id: GONE, status: 'left' }, { id: ROLE, status: 'unknown' }]);
+    const ids = [DJ, GONE, ROLE];
+    view({ djUserIds: ids }, ids.map(unnamed));
+    expect(await screen.findByRole('button', { name: 'Remove Looked' })).toBeInTheDocument();
+    await ready();
+    expect(lookups()).toHaveLength(1);
+    expect(lookups()[0]?.[0]).toBe('/api/server/g/djs');
+    expect(screen.getByText('Not in this server')).toBeInTheDocument();
+    expect(screen.getByText(GONE)).toBeInTheDocument();
+    expect(screen.getByText('Unknown member')).toBeInTheDocument();
+    expect(document.body).toHaveFocus();
+    expect(saveButton()).toHaveAttribute('aria-disabled', 'true');
+    move(70);
+    await submit();
+    // Somebody who left is still a saved DJ.
+    expect(save.mock.calls).toEqual([[{ defaultVolume: 70 }]]);
+    expect(screen.getByText('Not in this server')).toBeInTheDocument();
+  });
+
+  it('asks again when the unnamed saved ids change, and keeps earlier answers', async () => {
+    djs = () => ok([found(DJ)]);
+    view({ djUserIds: [DJ, GONE] }, [unnamed(DJ), unnamed(GONE)]);
+    await screen.findByRole('button', { name: 'Remove Looked' });
+    djs = () => fail('Slow down.');
+    fireEvent.click(screen.getByRole('button', { name: `Remove Unknown member ${GONE}` }));
+    expect(lookups()).toHaveLength(1);
+    await submit();
+    expect(save.mock.calls).toEqual([[{ djUserIds: [DJ] }]]);
+    expect(lookups()).toHaveLength(2);
+    expect(screen.getByRole('button', { name: 'Remove Looked' })).toBeInTheDocument();
+  });
+
+  it('leaves the chip as it was, silently, when the request fails', async () => {
+    djs = () => fail('Role and member names are not available right now.');
+    view({ djUserIds: [GONE] }, [unnamed(GONE)]);
+    await ready();
+    expect(lookups()).toHaveLength(1);
+    expect(screen.getByText('Unknown member')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(toasts.error).not.toHaveBeenCalled();
+  });
+
+  it('keeps a searched name through a save, and a Discard before adding again', async () => {
+    djs = () => ok([{ id: DJ, status: 'left' }]);
+    const screenView = view();
+    await ready();
+    vi.useFakeTimers();
+    const add = async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Add member' }));
+      const box = screen.getByRole('combobox', { name: 'Search members' });
+      fireEvent.change(box, { target: { value: 'ad' } });
+      await act(() => vi.advanceTimersByTimeAsync(250));
+      fireEvent.keyDown(box, { key: 'Enter' });
+      fireEvent.keyDown(box, { key: 'Escape' });
+    };
+    await add();
+    await submit();
+    // The page comes back from the server without a name for the new DJ.
+    screenView.rerender(
+      <ServerSettings
+        guildId="g"
+        settings={{ ...base, djUserIds: [DJ] }}
+        djUsers={[unnamed(DJ)]}
+        save={save}
+      />,
+    );
+    expect(screen.getByRole('button', { name: 'Remove Ada' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Remove Ada' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Discard' }));
+    expect(screen.getByRole('button', { name: 'Remove Ada' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Remove Ada' }));
+    await add();
+    expect(screen.getByRole('button', { name: 'Remove Ada' })).toBeInTheDocument();
+    expect(lookups()).toHaveLength(0);
   });
 });
 

@@ -6,10 +6,10 @@
  */
 import { Loader2 } from 'lucide-react';
 import { unstable_rethrow } from 'next/navigation';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { MemberPicker, type DjMember, type Member } from '@/components/dashboard/member-picker';
-import { RolePicker } from '@/components/dashboard/role-picker';
+import { fetchData, RolePicker } from '@/components/dashboard/role-picker';
 import { AutoSaveSwitch } from '@/components/ui/auto-save-switch';
 import { Button } from '@/components/ui/button';
 import { Field } from '@/components/ui/field';
@@ -17,9 +17,10 @@ import { NumberField } from '@/components/ui/number-field';
 import { Slider } from '@/components/ui/slider';
 import { toast } from '@/components/ui/toast';
 import { type ActionResult, errorResult } from '@/lib/action-result';
-import type { ServerDetail, UpdateGuildSettingsInput } from '@/lib/services/guilds';
+import type { nameSavedDjs, ServerDetail, UpdateGuildSettingsInput } from '@/lib/services/guilds';
 
 type Settings = ServerDetail['settings'];
+type Lookup = Awaited<ReturnType<typeof nameSavedDjs>>[number];
 
 /** The dashboard's ceiling. Discord's /volume allows more. */
 const SLIDER_MAX = 100;
@@ -67,6 +68,35 @@ function changesOf(draft: Draft, saved: Settings): UpdateGuildSettingsInput {
   return changes;
 }
 
+/**
+ * Asks Discord, through our server, who the unnamed saved DJs are: after mount
+ * and again when that set changes. A failure is silent, the id stays shown.
+ */
+function useDjLookup(guildId: string, unnamed: string): ReadonlyMap<string, Lookup> {
+  const [looked, setLooked] = useState<ReadonlyMap<string, Lookup>>(new Map());
+
+  useEffect(() => {
+    if (unnamed === '') return;
+    const controller = new AbortController();
+    fetchData<readonly Lookup[]>(`/api/server/${guildId}/djs`, controller.signal).then(
+      (found) => {
+        if (controller.signal.aborted) return;
+        // `unknown` never replaces an earlier answer.
+        const answered = found.filter((one) => one.status !== 'unknown');
+        setLooked(
+          (current) => new Map([...current, ...answered.map((one) => [one.id, one] as const)]),
+        );
+      },
+      () => undefined,
+    );
+    return () => {
+      controller.abort();
+    };
+  }, [guildId, unnamed]);
+
+  return looked;
+}
+
 export function ServerSettings({
   guildId,
   settings,
@@ -104,9 +134,22 @@ export function ServerSettings({
   const volume = draft.defaultVolume ?? Math.min(saved.defaultVolume, SLIDER_MAX);
   const djRoleId = draft.djRoleId === undefined ? saved.djRoleId : draft.djRoleId;
   const djUserIds = draft.djUserIds ?? saved.djUserIds;
-  const members = djUserIds.map(
-    (id) => picked.get(id) ?? djUsers.find((user) => user.id === id) ?? unknownMember(id),
+  const named = (id: string) =>
+    picked.get(id) ?? djUsers.find((user) => user.id === id && user.name !== null);
+  const looked = useDjLookup(
+    guildId,
+    saved.djUserIds
+      .filter((id) => !named(id))
+      .sort()
+      .join(),
   );
+  const members = djUserIds.map((id): DjMember => {
+    const known = named(id);
+    if (known) return known;
+    const found = looked.get(id);
+    if (found?.status === 'member') return found;
+    return { ...unknownMember(id), left: found?.status === 'left' };
+  });
 
   const leaveInput = () => form.current?.elements.namedItem('leaveMinutes') as HTMLInputElement;
 
