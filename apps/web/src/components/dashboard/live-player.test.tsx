@@ -60,9 +60,12 @@ describe('LivePlayer', () => {
     fireEvent.pointerUp(slider());
     fireEvent.blur(slider());
     expect(mocks.send.mock.calls).toEqual([[{ action: 'volume', volume: 90 }]]);
-    mocks.volume = 40;
-    rerender(player());
-    expect(slider()).toHaveValue('40');
+    // Applied; after that, somebody else's change shows.
+    for (const level of [90, 40]) {
+      mocks.volume = level;
+      rerender(player());
+      expect(slider()).toHaveValue(String(level));
+    }
   });
 
   it('shows the source and who asked only once they are known', () => {
@@ -168,5 +171,102 @@ describe('volume that does not take', () => {
     expect(vi.getTimerCount()).toBe(1);
     unmount();
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe('volume while the bot is catching up', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+  const move = (value: number) => fireEvent.change(slider(), { target: { value: String(value) } });
+  const letGo = () => fireEvent.pointerUp(slider());
+  const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+  const sent = () =>
+    mocks.send.mock.calls.map(([command]) => (command as { volume: number }).volume);
+
+  function start(volume: number) {
+    vi.useFakeTimers();
+    mocks.volume = volume;
+    const { rerender } = render(player());
+    return async (level: number) => {
+      mocks.volume = level;
+      rerender(player());
+      await pass(0);
+    };
+  }
+
+  it('keeps a held drag when an older change is applied, and sends it on release', async () => {
+    const bot = start(80);
+    move(150);
+    letGo();
+    await pass(0);
+    move(120);
+    await bot(150);
+    expect(slider()).toHaveValue('120');
+    letGo();
+    expect(sent()).toEqual([150, 120]);
+  });
+
+  it('counts eight quick arrow presses, however late the events are', async () => {
+    const bot = start(80);
+    for (let press = 1; press <= 8; press += 1) {
+      move(Number((slider() as HTMLInputElement).value) + 1);
+      fireEvent.keyUp(slider());
+      await pass(0);
+      if (press > 2) await bot(78 + press);
+    }
+    expect(sent().at(-1)).toBe(88);
+    await bot(87);
+    expect(slider()).toHaveValue('88');
+    await bot(88);
+    expect(slider()).toHaveValue('88');
+    await bot(30);
+    expect(slider()).toHaveValue('30');
+  });
+
+  it('sends the original level again while another is on its way', async () => {
+    const bot = start(80);
+    move(150);
+    letGo();
+    await pass(0);
+    move(80);
+    letGo();
+    expect(sent()).toEqual([150, 80]);
+    await bot(150);
+    expect(slider()).toHaveValue('80');
+    await bot(80);
+    await bot(60);
+    expect(slider()).toHaveValue('60');
+  });
+
+  it('sends a drag that ends where it began after the real level moved', async () => {
+    const bot = start(80);
+    move(100);
+    await bot(90);
+    move(80);
+    letGo();
+    expect(sent()).toEqual([80]);
+  });
+
+  it('shows changes by others once a drag ends on the real level', async () => {
+    const bot = start(80);
+    move(100);
+    move(80);
+    letGo();
+    expect(sent()).toEqual([]);
+    await bot(40);
+    expect(slider()).toHaveValue('40');
+  });
+
+  it('does not let the six seconds of one change reset the next drag', async () => {
+    start(80);
+    move(150);
+    letGo();
+    await pass(1_000);
+    move(120);
+    await pass(10_000);
+    expect(slider()).toHaveValue('120');
+    letGo();
+    expect(sent()).toEqual([150, 120]);
   });
 });

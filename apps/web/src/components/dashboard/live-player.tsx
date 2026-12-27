@@ -194,27 +194,67 @@ const VOLUME_WAIT_MS = 6_000;
 /** Sends once, when the thumb is let go, rather than on every step of a drag. */
 function VolumeSlider({ volume, send }: { volume: number; send: Room['send'] }) {
   const [draft, setDraft] = useState<number | null>(null);
-  /** Counts moves of the thumb, so an older command's answer changes nothing. */
-  const moves = useRef(0);
+  /** The level under a thumb or key that has not been let go. */
+  const moving = useRef<number | null>(null);
+  /** The last level asked for that the bot has not yet reported. */
+  const asked = useRef<number | null>(null);
+  /** Counts commands, so an older one's answer changes nothing. */
+  const sends = useRef(0);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
-  const newMove = () => {
-    moves.current += 1;
-    clearTimeout(timer.current);
-    return moves.current;
-  };
-  // The new level has come back from the bot: follow it again.
+
+  // A level from the bot shows unless the reader's own, newer one is still open.
   useEffect(() => {
-    setDraft(null);
+    if (asked.current === volume) {
+      asked.current = null;
+      clearTimeout(timer.current);
+    }
+    if (moving.current === null && asked.current === null) setDraft(null);
   }, [volume]);
   useEffect(
     () => () => {
-      newMove();
+      sends.current += 1;
+      clearTimeout(timer.current);
     },
     [],
   );
 
+  /** Refused, or not applied in time: show the real level again. */
+  const giveUp = () => {
+    asked.current = null;
+    if (moving.current === null) setDraft(null);
+  };
+
+  /**
+   * Not the slider's `onValueCommit`: that compares with where the thumb started,
+   * and stays silent when the real level has changed under it since.
+   */
+  const release = () => {
+    const next = moving.current;
+    if (next === null) return;
+    moving.current = null;
+    if (next === (asked.current ?? volume)) {
+      if (asked.current === null) setDraft(null);
+      return;
+    }
+    asked.current = next;
+    clearTimeout(timer.current);
+    const id = (sends.current += 1);
+    void send({ action: 'volume', volume: next }).then((accepted) => {
+      // Also nothing left to do if the bot has already reported the level.
+      if (id !== sends.current || asked.current === null) return;
+      if (!accepted) giveUp();
+      else timer.current = setTimeout(giveUp, VOLUME_WAIT_MS);
+    });
+  };
+
   return (
-    <div className="text-muted-foreground flex min-h-11 w-full items-center gap-3 md:ml-auto md:w-56">
+    <div
+      className="text-muted-foreground flex min-h-11 w-full items-center gap-3 md:ml-auto md:w-56"
+      onPointerUp={release}
+      onPointerCancel={release}
+      onKeyUp={release}
+      onBlur={release}
+    >
       <Volume2 aria-hidden className="size-5 shrink-0" />
       <Slider
         aria-label="Volume percent"
@@ -223,22 +263,8 @@ function VolumeSlider({ volume, send }: { volume: number; send: Room['send'] }) 
         suffix="%"
         value={draft ?? volume}
         onValueChange={(next) => {
-          newMove();
+          moving.current = next;
           setDraft(next);
-        }}
-        onValueCommit={(next) => {
-          if (next === volume) return;
-          const move = newMove();
-          void send({ action: 'volume', volume: next }).then((accepted) => {
-            if (move !== moves.current) return;
-            if (!accepted) setDraft(null);
-            else {
-              // Accepted but never applied: show the real level again.
-              timer.current = setTimeout(() => {
-                setDraft(null);
-              }, VOLUME_WAIT_MS);
-            }
-          });
         }}
       />
     </div>
