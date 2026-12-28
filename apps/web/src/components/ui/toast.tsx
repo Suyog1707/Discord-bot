@@ -221,6 +221,9 @@ export function Toaster() {
       <ol
         ref={stack}
         aria-label="Notifications"
+        // Announces nothing itself. Radix hides everything outside an open panel from
+        // screen readers except live regions, and Undo has to stay in reach.
+        aria-live="off"
         data-toaster
         className="z-60 pointer-events-none fixed inset-x-4 bottom-[calc(var(--bars,0px)+1rem)] mx-auto flex max-w-sm flex-col gap-2 md:left-auto md:right-4 md:mx-0 md:w-96"
         onPointerEnter={() => {

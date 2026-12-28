@@ -2,6 +2,7 @@ import { act, createEvent, fireEvent, render, screen } from '@testing-library/re
 import { describe, expect, it, vi } from 'vitest';
 
 import { Dialog, DialogContent, DialogTrigger } from './dialog';
+import { toast, Toaster } from './toast';
 
 describe('Dialog', () => {
   it('is named by its title and closes with the X, without Radix warnings', () => {
@@ -55,6 +56,33 @@ describe('Dialog', () => {
 
     fireEvent.pointerDown(screen.getByText('Elsewhere'), { button: 0, pointerType: 'mouse' });
     expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it('leaves a message and its Undo in reach of screen readers', () => {
+    render(
+      <>
+        <p>Behind</p>
+        <Toaster />
+        <Dialog>
+          <DialogTrigger>Edit</DialogTrigger>
+          <DialogContent title="Rename" />
+        </Dialog>
+      </>,
+    );
+    act(() => {
+      toast('Removed', { action: { label: 'Undo', onClick: vi.fn() } });
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    // By role leaves out what is hidden from screen readers.
+    expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Undo' })).toBeVisible();
+    act(() => {
+      toast('Later', { action: { label: 'Undo later', onClick: vi.fn() } });
+    });
+    expect(screen.getByRole('button', { name: 'Undo later' })).toBeVisible();
+    act(() => {
+      toast.dismiss();
+    });
   });
 
   it('stays open when the pressed toast is gone before Radix looks at the press', async () => {
