@@ -9,7 +9,20 @@ vi.mock('../../music/voice-context.js', () => ({
   requireVoiceContext: () => ({ guildId: 'guild', voiceChannelId: 'voice' }),
 }));
 
-async function browser() {
+interface Item {
+  spotifyId: string;
+  name: string;
+  owner: string | null;
+  trackCount: number | null;
+}
+const twelve = Array.from({ length: 12 }, (_, i): Item => ({
+  spotifyId: `p${String(i)}`,
+  name: `Playlist ${String(i)}`,
+  owner: 'Owner',
+  trackCount: 2,
+}));
+
+async function browser(playlists: readonly Item[] = twelve) {
   const collector = new EventEmitter();
   const player = {
     isPlaying: true,
@@ -42,15 +55,7 @@ async function browser() {
       spotify: {
         isConfigured: () => true,
         canReadTokens: () => true,
-        listPlaylists: () =>
-          Promise.resolve(
-            Array.from({ length: 12 }, (_, i) => ({
-              spotifyId: `p${String(i)}`,
-              name: `Playlist ${String(i)}`,
-              owner: 'Owner',
-              trackCount: 2,
-            })),
-          ),
+        listPlaylists: () => Promise.resolve(playlists),
         importItem: vi.fn(() =>
           Promise.resolve({
             changed: true,
@@ -110,10 +115,23 @@ async function browser() {
     });
     return component;
   }
-  return { click, client, player };
+  return { click, client, player, interaction };
 }
 
 describe('Spotify playlist components', () => {
+  it('gives no number of songs for Liked Songs, whose size is not known', async () => {
+    const { interaction, click } = await browser([
+      { spotifyId: 'p0', name: 'Liked Songs', owner: null, trackCount: null },
+      { spotifyId: 'p1', name: 'Road trip', owner: 'Owner', trackCount: 2 },
+    ]);
+    const shown = JSON.stringify(interaction.editReply.mock.calls);
+    expect(shown).toContain('Songs you saved');
+    expect(shown).toContain('by Owner · 2 tracks');
+    expect(shown).not.toMatch(/null|\b0 tracks/u);
+    const detail = JSON.stringify((await click('spl:select')).editReply.mock.calls);
+    expect(detail).toContain('Liked Songs');
+    expect(detail).not.toContain('Tracks');
+  });
   it('edits an already deferred dropdown without acknowledging it again', async () => {
     const { click } = await browser();
     const component = await click('spl:select');

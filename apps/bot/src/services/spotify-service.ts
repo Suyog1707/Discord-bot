@@ -124,7 +124,8 @@ interface RawTrack {
 export interface UserPlaylist {
   readonly spotifyId: string;
   readonly name: string;
-  readonly trackCount: number;
+  /** Null for Liked Songs, whose size Spotify does not list. */
+  readonly trackCount: number | null;
   readonly owner: string | null;
   readonly artworkUrl: string | null;
   readonly isPublic: boolean | null;
@@ -388,7 +389,7 @@ export class SpotifyService {
       {
         spotifyId: LIKED_SONGS_ID,
         name: 'Liked Songs',
-        trackCount: 0,
+        trackCount: null,
         owner: null,
         artworkUrl: null,
         isPublic: false,

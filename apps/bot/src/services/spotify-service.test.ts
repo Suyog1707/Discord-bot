@@ -251,7 +251,7 @@ describe('listPlaylists', () => {
     const playlists = await makeService().listPlaylists('123');
 
     // Liked Songs is always prepended.
-    expect(playlists[0]?.spotifyId).toBe('liked-songs');
+    expect(playlists[0]).toMatchObject({ spotifyId: 'liked-songs', trackCount: null });
     expect(playlists[1]).toMatchObject({
       spotifyId: 'p1',
       name: 'Road trip',

@@ -9,7 +9,6 @@
  */
 import {
   baseCustomId,
-  LIKED_SONGS_ID,
   NotFoundError,
   userErrorMessage,
   UpstreamError,
@@ -62,8 +61,7 @@ function pageView(items: readonly UserPlaylist[], page: number, botId: string) {
         .map((item, index) => {
           const number = page * PAGE_SIZE + index + 1;
           const owner = item.owner === null ? '' : ` · by ${item.owner}`;
-          const count =
-            item.spotifyId === LIKED_SONGS_ID ? '' : ` · ${String(item.trackCount)} tracks`;
+          const count = item.trackCount === null ? '' : ` · ${String(item.trackCount)} tracks`;
           return `**${String(number)}.** ${item.name}${count}${owner}`;
         })
         .join('\n'),
@@ -79,7 +77,10 @@ function pageView(items: readonly UserPlaylist[], page: number, botId: string) {
       slice.map((item) => ({
         label: clip(item.name),
         description: clip(
-          [item.owner === null ? null : `by ${item.owner}`, `${String(item.trackCount)} tracks`]
+          [
+            item.owner === null ? null : `by ${item.owner}`,
+            item.trackCount === null ? 'Songs you saved' : `${String(item.trackCount)} tracks`,
+          ]
             .filter((bit) => bit !== null)
             .join(' · '),
         ),
@@ -114,7 +115,9 @@ function detailView(item: UserPlaylist, botId: string) {
     .setColor(EMBED_COLOR)
     .setTitle(item.name)
     .addFields(
-      { name: 'Tracks', value: String(item.trackCount) || '—', inline: true },
+      ...(item.trackCount === null
+        ? []
+        : [{ name: 'Tracks', value: String(item.trackCount), inline: true }]),
       { name: 'Owner', value: item.owner ?? 'You', inline: true },
       {
         name: 'Visibility',
