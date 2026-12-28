@@ -190,8 +190,10 @@ export function LivePlayer({
 
 /** How long an accepted level may take to come back from the bot. */
 const VOLUME_WAIT_MS = 6_000;
+/** Key presses closer together than this go out as one command: each counts towards the limit. */
+const VOLUME_KEYS_MS = 300;
 
-/** Sends once, when the thumb is let go, rather than on every step of a drag. */
+/** Sends once, when the thumb is let go or the keys rest, not on every step. */
 function VolumeSlider({ volume, send }: { volume: number; send: Room['send'] }) {
   const [draft, setDraft] = useState<number | null>(null);
   /** The level under a thumb or key that has not been let go. */
@@ -201,6 +203,8 @@ function VolumeSlider({ volume, send }: { volume: number; send: Room['send'] }) 
   /** Counts commands, so an older one's answer changes nothing. */
   const sends = useRef(0);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  /** Runs while more key presses may follow. */
+  const keys = useRef<ReturnType<typeof setTimeout>>(undefined);
 
   // A level from the bot shows unless the reader's own, newer one is still open.
   useEffect(() => {
@@ -210,8 +214,12 @@ function VolumeSlider({ volume, send }: { volume: number; send: Room['send'] }) 
     }
     if (moving.current === null && asked.current === null) setDraft(null);
   }, [volume]);
+  const latest = useRef(release);
+  latest.current = release;
   useEffect(
     () => () => {
+      // The last presses still count when the page is left at once.
+      latest.current();
       sends.current += 1;
       clearTimeout(timer.current);
     },
@@ -228,7 +236,8 @@ function VolumeSlider({ volume, send }: { volume: number; send: Room['send'] }) 
    * Not the slider's `onValueCommit`: that compares with where the thumb started,
    * and stays silent when the real level has changed under it since.
    */
-  const release = () => {
+  function release() {
+    clearTimeout(keys.current);
     const next = moving.current;
     if (next === null) return;
     moving.current = null;
@@ -245,14 +254,19 @@ function VolumeSlider({ volume, send }: { volume: number; send: Room['send'] }) 
       if (!accepted) giveUp();
       else timer.current = setTimeout(giveUp, VOLUME_WAIT_MS);
     });
-  };
+  }
 
   return (
     <div
       className="text-muted-foreground flex min-h-11 w-full items-center gap-3 md:ml-auto md:w-56"
       onPointerUp={release}
       onPointerCancel={release}
-      onKeyUp={release}
+      onKeyUp={() => {
+        clearTimeout(keys.current);
+        keys.current = setTimeout(() => {
+          latest.current();
+        }, VOLUME_KEYS_MS);
+      }}
       onBlur={release}
     >
       <Volume2 aria-hidden className="size-5 shrink-0" />

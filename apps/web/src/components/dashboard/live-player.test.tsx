@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { LivePlayer } from './live-player';
@@ -207,12 +207,16 @@ describe('volume while the bot is catching up', () => {
     expect(sent()).toEqual([150, 120]);
   });
 
-  it('counts eight quick arrow presses, however late the events are', async () => {
+  const tap = () => {
+    move(Number((slider() as HTMLInputElement).value) + 1);
+    fireEvent.keyUp(slider());
+  };
+
+  it('counts arrow presses, however late the events are', async () => {
     const bot = start(80);
     for (let press = 1; press <= 8; press += 1) {
-      move(Number((slider() as HTMLInputElement).value) + 1);
-      fireEvent.keyUp(slider());
-      await pass(0);
+      tap();
+      await pass(300);
       if (press > 2) await bot(78 + press);
     }
     expect(sent().at(-1)).toBe(88);
@@ -222,6 +226,28 @@ describe('volume while the bot is catching up', () => {
     expect(slider()).toHaveValue('88');
     await bot(30);
     expect(slider()).toHaveValue('30');
+  });
+
+  it('sends many quick arrow presses as one command, far below the limit', async () => {
+    start(80);
+    for (let press = 1; press <= 60; press += 1) {
+      tap();
+      await pass(100);
+    }
+    expect(slider()).toHaveValue('140');
+    expect(sent()).toEqual([]);
+    await pass(300);
+    expect(sent()).toEqual([140]);
+  });
+
+  it('still sends quick presses when focus or the page is left at once', () => {
+    start(80);
+    tap();
+    fireEvent.blur(slider());
+    expect(sent()).toEqual([81]);
+    tap();
+    cleanup();
+    expect(sent()).toEqual([81, 82]);
   });
 
   it('sends the original level again while another is on its way', async () => {
