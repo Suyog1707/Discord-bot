@@ -1,4 +1,4 @@
-import { encodePlayerEvent, type PlayerEvent } from '@discord-music/shared';
+import { encodePlayerEvent, type PlayerEvent, type PlayerSnapshot } from '@discord-music/shared';
 import { describe, expect, it } from 'vitest';
 
 import { initialPlayerEvent } from './sse';
@@ -43,7 +43,7 @@ describe('initialPlayerEvent', () => {
   it('returns the retained snapshot for the requested room', () => {
     const event = eventFor('123');
 
-    expect(initialPlayerEvent(encodePlayerEvent(event), '123', ROOM)).toEqual(event);
+    expect(initialPlayerEvent(encodePlayerEvent(event), '123', ROOM, event.sentAt)).toEqual(event);
   });
 
   it('refuses a snapshot belonging to another guild', () => {
@@ -67,5 +67,31 @@ describe('initialPlayerEvent', () => {
 
   it('sends nothing when no state is retained', () => {
     expect(initialPlayerEvent(null, '123', ROOM)).toBeNull();
+  });
+
+  describe('position of a song that kept playing since the snapshot', () => {
+    const positionAfter = (elapsedMs: number, change: Partial<PlayerSnapshot> = {}) => {
+      const event = eventFor('123');
+      if (event.state === null) throw new Error('the fixture is playing');
+      const raw = encodePlayerEvent({ ...event, state: { ...event.state, ...change } });
+      return initialPlayerEvent(raw, '123', ROOM, event.sentAt + elapsedMs)?.state?.positionMs;
+    };
+    const stream = eventFor('123').state?.current;
+
+    it('moves on by the time that passed', () => {
+      expect(positionAfter(90_000)).toBe(91_000);
+    });
+
+    it('never passes the end of the song', () => {
+      expect(positionAfter(3_600_000)).toBe(261_000);
+    });
+
+    it('stays put while paused, for a livestream, and when the clock is behind', () => {
+      expect(positionAfter(90_000, { paused: true })).toBe(1000);
+      expect(positionAfter(90_000, stream ? { current: { ...stream, isStream: true } } : {})).toBe(
+        1000,
+      );
+      expect(positionAfter(-5000)).toBe(1000);
+    });
   });
 });

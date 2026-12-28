@@ -18,11 +18,17 @@ import { decodePlayerEvent, type PlayerEvent } from '@discord-music/shared';
  * mishandled upstream.
  *
  * On `null` the dashboard simply keeps whatever the page render gave it.
+ *
+ * The bot saves a snapshot only when something happens, so by now a playing
+ * song is further along than its saved position. Clients count on from the
+ * moment an event arrives; without the time since `sentAt` added here, the
+ * progress bar would jump back whenever a stream reconnects.
  */
 export function initialPlayerEvent(
   raw: string | null,
   guildId: string,
   voiceChannelId: string,
+  now: number = Date.now(),
 ): PlayerEvent | null {
   if (raw === null) return null;
 
@@ -32,5 +38,13 @@ export function initialPlayerEvent(
   // Both must match. The key already encodes the room, so a mismatch means
   // something is badly wrong; checking anyway keeps one room's state from
   // ever reaching another room's stream.
-  return event.guildId === guildId && event.voiceChannelId === voiceChannelId ? event : null;
+  if (event.guildId !== guildId || event.voiceChannelId !== voiceChannelId) return null;
+
+  const { state } = event;
+  if (state?.current == null || state.paused || state.current.isStream) return event;
+  const positionMs = Math.min(
+    state.positionMs + Math.max(now - event.sentAt, 0),
+    Math.max(state.current.durationMs, state.positionMs),
+  );
+  return { ...event, sentAt: now, state: { ...state, positionMs } };
 }
