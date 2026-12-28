@@ -21,6 +21,7 @@ import {
   z,
 } from '@discord-music/shared';
 
+import { isRefused, refuse } from '@/lib/discord/bot-refusals';
 import { discordAvatarUrl } from '@/lib/discord/cdn';
 import { getEnv } from '@/lib/env';
 import { getLogger } from '@/lib/logger';
@@ -37,8 +38,6 @@ const LOOKUP_MAX_IDS = 50;
 const LOOKUP_AT_ONCE = 3;
 /** For a whole batch of ids; whatever is not asked by then stays unknown. */
 const LOOKUP_DEADLINE_MS = 8_000;
-/** After a 401 or 403, long enough that refusals cannot add up to a block. */
-const REFUSED_PAUSE_MS = 60_000;
 const CACHE_TIMEOUT_MS = 1_000;
 /** Discord's JSON codes that mean the person is not there any more. */
 const GONE_CODES: ReadonlySet<number> = new Set([10007, 10013]);
@@ -107,9 +106,6 @@ const cachedLookupSchema = z.discriminatedUnion('status', [
 /** When each `lookup:guild` may call Discord again (this process only). */
 const pausedUntil = new Map<string, number>();
 let globalPausedUntil = 0;
-/** The same, after Discord refused us: `lookup:guild`, or everything. */
-const refusedUntil = new Map<string, number>();
-let globalRefusedUntil = 0;
 
 const inFlight = new Map<string, Promise<unknown>>();
 
@@ -384,23 +380,6 @@ function writeCache(
   withinCacheLimit(redis.set(key, JSON.stringify(value), 'EX', ttlSeconds)).catch(() => {
     // The cache never breaks the request.
   });
-}
-
-function isRefused(pauseKey: string): boolean {
-  return Math.max(globalRefusedUntil, refusedUntil.get(pauseKey) ?? 0) > Date.now();
-}
-
-/** A 401 is the token itself, so it stops everything; a 403 one server's lookup. */
-function refuse(pauseKey: string, status: 401 | 403): void {
-  const now = Date.now();
-  if (status === 401) {
-    globalRefusedUntil = now + REFUSED_PAUSE_MS;
-    return;
-  }
-  for (const [key, expires] of refusedUntil) {
-    if (expires <= now) refusedUntil.delete(key);
-  }
-  refusedUntil.set(pauseKey, now + REFUSED_PAUSE_MS);
 }
 
 /** Milliseconds until this lookup may call Discord again; zero or less if now. */

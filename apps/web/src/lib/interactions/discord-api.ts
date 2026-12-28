@@ -7,6 +7,7 @@ import 'server-only';
  * where somebody is standing, which only Discord knows, and how to say
  * something after the deferral has already gone out.
  */
+import { isRefused, refuse } from '@/lib/discord/bot-refusals';
 import { getLogger } from '@/lib/logger';
 
 const DISCORD_API = 'https://discord.com/api/v10';
@@ -43,6 +44,8 @@ export async function fetchVoiceChannelId(
   userId: string,
 ): Promise<VoiceLookup> {
   const logger = getLogger('interactions');
+  const pauseKey = `voice:${guildId}`;
+  if (isRefused(pauseKey)) return { kind: 'unknown' };
 
   try {
     const response = await fetch(`${DISCORD_API}/guilds/${guildId}/voice-states/${userId}`, {
@@ -53,6 +56,7 @@ export async function fetchVoiceChannelId(
     // 404 is the honest "they are not connected to anything" — the voice state
     // simply does not exist. Every other failure is ours or Discord's.
     if (response.status === 404) return { kind: 'not-in-voice' };
+    if (response.status === 401 || response.status === 403) refuse(pauseKey, response.status);
     if (!response.ok) {
       logger.warn(
         { status: response.status, guildId },
