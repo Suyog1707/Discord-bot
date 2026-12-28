@@ -1,100 +1,19 @@
-import { ArrowRight, History, ListMusic, Volume2 } from 'lucide-react';
+import { History, ListMusic } from 'lucide-react';
 import type { Metadata } from 'next';
 
-import { Cover } from '@/components/cover';
 import { Command, PageHeader } from '@/components/dashboard/page-header';
+import { PlayingNow } from '@/components/dashboard/playing-now';
 import { PlaylistCover } from '@/components/dashboard/playlist-cover';
-import { Equalizer } from '@/components/equalizer';
 import { AppLink } from '@/components/navigation/app-link';
 import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/ui/empty-state';
 import { TrackRow } from '@/components/ui/track-row';
-import { artworkFor } from '@/lib/artwork';
 import { data } from '@/lib/data';
 import { loadPage } from '@/lib/load-page';
 import type { OverviewPage } from '@/lib/services/overview';
-import type { LiveRoom } from '@/lib/services/rooms';
-import { artistName } from '@/lib/utils';
 
 export const metadata: Metadata = { title: 'Overview' };
 export const dynamic = 'force-dynamic';
-
-function roomHref(room: LiveRoom): string {
-  return `/dashboard/servers/${room.guildId}?room=${room.voiceChannelId}`;
-}
-
-function PlayingNow({ rooms }: { rooms: readonly LiveRoom[] }) {
-  const [first, ...rest] = rooms;
-  if (first === undefined) {
-    return (
-      <EmptyState icon={Volume2} title="Nothing is playing">
-        Start something with <Command>/play</Command> in a voice channel and it shows up here.
-      </EmptyState>
-    );
-  }
-  const track = first.state.current;
-  return (
-    <section
-      aria-label="Playing now"
-      className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)]"
-    >
-      <AppLink
-        href={roomHref(first)}
-        className="bg-card hover:bg-accent grid grid-cols-[6.5rem_minmax(0,1fr)] items-end gap-4 rounded-xl p-4 transition-colors sm:grid-cols-[minmax(0,13rem)_minmax(0,1fr)] sm:gap-6 sm:p-5"
-      >
-        <Cover
-          url={track === null ? null : artworkFor(track)}
-          uri={track?.uri}
-          size="medium"
-          className="h-auto w-full rounded-lg"
-        />
-        <span className="flex min-w-0 flex-col gap-1.5">
-          <span className="text-muted-foreground flex items-center gap-2 text-sm">
-            <Equalizer playing={!first.state.paused} />
-            <span className="truncate">
-              {first.name}, {first.guildName}
-            </span>
-          </span>
-          <span className="line-clamp-3 text-xl font-semibold leading-tight tracking-tight sm:text-3xl">
-            {track?.title}
-          </span>
-          <span className="text-muted-foreground truncate">
-            {track && artistName(track.author)}
-          </span>
-          <span className="mt-2 flex items-center gap-1.5 text-sm font-semibold">
-            Open room <ArrowRight aria-hidden className="size-4" />
-          </span>
-        </span>
-      </AppLink>
-      {rest.length > 0 && (
-        <ul className="flex flex-col justify-center gap-1">
-          {rest.slice(0, 3).map((room) => (
-            <li key={room.voiceChannelId}>
-              <AppLink
-                href={roomHref(room)}
-                className="hover:bg-accent flex items-center gap-3.5 rounded-lg p-2.5 transition-colors"
-              >
-                <Cover
-                  url={room.state.current === null ? null : artworkFor(room.state.current)}
-                  uri={room.state.current?.uri}
-                  size="small"
-                  className="size-14"
-                />
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate font-semibold">{room.state.current?.title}</span>
-                  <span className="text-muted-foreground block truncate text-sm">
-                    {room.name}, {room.guildName}
-                  </span>
-                </span>
-                <Equalizer playing={!room.state.paused} />
-              </AppLink>
-            </li>
-          ))}
-        </ul>
-      )}
-    </section>
-  );
-}
 
 function Stat({ value, label, href }: { value: number; label: string; href: string }) {
   return (
