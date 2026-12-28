@@ -1,8 +1,9 @@
 'use client';
 
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 
 import { Button } from '@/components/ui/button';
+import { reloadPage, shouldReload } from '@/lib/reload-once';
 
 /**
  * Route-segment error boundary.
@@ -18,10 +19,15 @@ export default function ErrorBoundary({
   error: Error & { digest?: string };
   reset: () => void;
 }) {
+  const [reloading, setReloading] = useState(() => shouldReload(error));
+
   useEffect(() => {
     // Client-side reporting hook; replaced by a real error sink in a later phase.
     console.error('Unhandled UI error:', error);
-  }, [error]);
+    if (reloading && !reloadPage()) setReloading(false);
+  }, [error, reloading]);
+
+  if (reloading) return null;
 
   return (
     <main className="mx-auto flex min-h-dvh max-w-lg flex-col items-center justify-center gap-4 px-6 text-center">

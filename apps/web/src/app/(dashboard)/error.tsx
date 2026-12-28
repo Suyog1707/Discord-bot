@@ -1,8 +1,9 @@
 'use client';
 
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 
 import { Button } from '@/components/ui/button';
+import { reloadPage, shouldReload } from '@/lib/reload-once';
 
 /**
  * A failed dashboard page, shown inside the shell so the sidebar and player
@@ -16,9 +17,14 @@ export default function DashboardError({
   error: Error & { digest?: string };
   reset: () => void;
 }) {
+  const [reloading, setReloading] = useState(() => shouldReload(error));
+
   useEffect(() => {
     console.error('Unhandled UI error:', error);
-  }, [error]);
+    if (reloading && !reloadPage()) setReloading(false);
+  }, [error, reloading]);
+
+  if (reloading) return null;
 
   return (
     <div className="mx-auto flex w-full max-w-lg flex-1 flex-col items-center justify-center gap-4 px-2 text-center">
