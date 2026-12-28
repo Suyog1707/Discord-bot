@@ -1,4 +1,12 @@
-import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from '@testing-library/react';
 import { StrictMode } from 'react';
 import { hydrateRoot } from 'react-dom/client';
 import { renderToString } from 'react-dom/server';
@@ -21,6 +29,7 @@ import {
   type TakeOutOutcome,
 } from './use-song-pages';
 
+import { ScrollToTop } from '@/components/navigation/scroll-to-top';
 import { Toaster } from '@/components/ui/toast';
 
 const song = (title: string): FavoriteRow => ({
@@ -690,6 +699,13 @@ describe('a long list left and opened again', () => {
       restore={restore}
     />
   );
+  beforeEach(() => {
+    // Leaving a short list forgets the one an earlier test left.
+    setup([]);
+    cleanup();
+    window.scrollTo(0, 0);
+    scrollWindow(0);
+  });
   /** Loads the second page, then leaves for another page of the site. */
   const leave = async () => {
     fetchMock.mockImplementation(() => answer({ items: songs(51, 50), nextCursor: null }));
@@ -710,6 +726,89 @@ describe('a long list left and opened again', () => {
     render(view(songs(1, 50), 100));
     expect(height()).toBe('6000px');
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  /** As `leave`, after removing Song 55 there; the server answers when told to. */
+  const leaveAfterRemoving = async () => {
+    let finish = (): void => undefined;
+    takeOut.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = () => {
+            resolve({ status: 'done', undoToken: 'token' });
+          };
+        }),
+    );
+    fetchMock.mockImplementation(() => answer({ items: songs(51, 50), nextCursor: null }));
+    const first = render(view(songs(1, 50), 100));
+    scrollWindow(50 * 60);
+    await waitFor(() => {
+      expect(rowTitles()).toContain('Song 55');
+    });
+    press('Remove Song 55');
+    first.unmount();
+    fetchMock.mockClear();
+    return () =>
+      act(async () => {
+        finish();
+        await Promise.resolve();
+      });
+  };
+
+  it.each([
+    ['before', 100],
+    ['after', 99],
+  ])('keeps its length when Back comes %s the removal is in', async (when, total) => {
+    const finish = await leaveAfterRemoving();
+    if (when === 'after') await finish();
+    render(view(songs(1, 50), total));
+    if (when === 'before') await finish();
+    expect(height()).toBe('5940px');
+    scrollWindow(50 * 60);
+    expect(rowTitles()).toContain('Song 56');
+    expect(rowTitles()).not.toContain('Song 55');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each(['on the list', 'elsewhere'])('keeps its place for an Undo pressed %s', async (where) => {
+    const finish = await leaveAfterRemoving();
+    await finish();
+    const undo = async () => {
+      render(<Toaster />);
+      fireEvent.click(await screen.findByRole('button', { name: 'Undo' }));
+      await act(async () => {
+        await Promise.resolve();
+      });
+    };
+    if (where === 'elsewhere') {
+      await undo();
+      render(view(songs(1, 50), 100));
+    } else {
+      render(view(songs(1, 50), 99));
+      await undo();
+    }
+    expect(height()).toBe('6000px');
+    scrollWindow(50 * 60);
+    expect(rowTitles()).toContain('Song 55');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('goes back to its place after Back, when the page had to load again', async () => {
+    await leave();
+    const scrollTo = vi.fn();
+    vi.stubGlobal('scrollTo', scrollTo);
+    const byLink = render(view(songs(1, 50), 100));
+    const toPlace = { top: 3000, left: 0, behavior: 'instant' };
+    expect(scrollTo).not.toHaveBeenCalledWith(toPlace);
+    scrollWindow(50 * 60);
+    byLink.unmount();
+
+    render(<ScrollToTop />);
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    render(view(songs(1, 50), 100));
+    expect(scrollTo).toHaveBeenCalledWith(toPlace);
   });
 
   it('starts over when the server has other songs, so a removed one stays away', async () => {

@@ -1,7 +1,7 @@
 import { render } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { ScrollToTop } from './scroll-to-top';
+import { cameBackTo, ScrollToTop } from './scroll-to-top';
 
 let pathname = '/a';
 vi.mock('next/navigation', () => ({ usePathname: () => pathname }));
@@ -46,8 +46,14 @@ describe('ScrollToTop', () => {
     // Back within one page must not be taken for the next page's restore.
     open('/b?q=song', 'back');
     rerender(<ScrollToTop />);
+    expect(cameBackTo('/b')).toBe(true);
     open('/c');
     rerender(<ScrollToTop />);
     expect(scrollTo).toHaveBeenCalledOnce();
+    // Neither is a link to the page that Back had led to.
+    open('/b');
+    rerender(<ScrollToTop />);
+    expect(cameBackTo('/b')).toBe(false);
+    expect(scrollTo).toHaveBeenCalledTimes(2);
   });
 });

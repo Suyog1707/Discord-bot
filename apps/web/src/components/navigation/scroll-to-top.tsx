@@ -3,6 +3,14 @@
 import { usePathname } from 'next/navigation';
 import { useEffect, useLayoutEffect, useRef } from 'react';
 
+/** The page Back or forward led to, until the next page. */
+let restored: string | null = null;
+
+/** Whether the page at `path` was reached with Back or forward. */
+export function cameBackTo(path: string): boolean {
+  return restored === path;
+}
+
 /**
  * Opens every newly visited page at its top. Rendered once, in the root layout.
  *
@@ -18,11 +26,10 @@ import { useEffect, useLayoutEffect, useRef } from 'react';
 export function ScrollToTop(): null {
   const pathname = usePathname();
   const shown = useRef(pathname);
-  const restored = useRef<string | null>(null);
 
   useEffect(() => {
     const remember = () => {
-      restored.current = window.location.pathname;
+      restored = window.location.pathname;
     };
     window.addEventListener('popstate', remember);
     return () => {
@@ -34,9 +41,8 @@ export function ScrollToTop(): null {
   useLayoutEffect(() => {
     if (shown.current === pathname) return;
     shown.current = pathname;
-    const isRestored = restored.current === pathname;
-    restored.current = null;
-    if (isRestored || window.location.hash !== '') return;
+    if (restored !== pathname) restored = null;
+    if (restored !== null || window.location.hash !== '') return;
     window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
   }, [pathname]);
 
