@@ -1,7 +1,14 @@
 /**
  * Auth.js catch-all route: /api/auth/signin, /callback/discord, /session, etc.
- * All behaviour lives in `@/lib/auth`; this file only re-exports the handlers.
+ * All behaviour lives in `@/lib/auth`; this file only connects the handlers.
  */
-import { handlers } from '@/lib/auth';
+import type { NextRequest } from 'next/server';
 
-export const { GET, POST } = handlers;
+import { handlers } from '@/lib/auth';
+import { answerUsedCallback } from '@/lib/auth/used-callback';
+
+export async function GET(request: NextRequest): Promise<Response> {
+  return answerUsedCallback(request) ?? (await handlers.GET(request));
+}
+
+export const { POST } = handlers;
