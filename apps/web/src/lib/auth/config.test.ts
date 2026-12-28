@@ -6,7 +6,7 @@ interface AccountUpdate {
 }
 
 const updateMany = vi.hoisted(() => vi.fn((_args: AccountUpdate) => Promise.resolve({ count: 1 })));
-const userUpdate = vi.hoisted(() => vi.fn(() => Promise.resolve({})));
+const userUpdate = vi.hoisted(() => vi.fn((_args: unknown) => Promise.resolve({})));
 const createSession = vi.hoisted(() => vi.fn((_args: unknown) => Promise.resolve({})));
 
 vi.mock('@/lib/db', () => ({
@@ -43,9 +43,9 @@ const discordAccount = {
   scope: 'identify email guilds',
 };
 
-async function fireSignIn(account: unknown): Promise<void> {
+async function fireSignIn(account: unknown, profile?: unknown): Promise<void> {
   const events = buildAuthConfig().events;
-  await events?.signIn?.({ user: { id: 'user-1' }, account } as never);
+  await events?.signIn?.({ user: { id: 'user-1' }, account, profile } as never);
 }
 
 describe('signIn event: Discord token persistence', () => {
@@ -102,6 +102,58 @@ describe('signIn event: Discord token persistence', () => {
 
     await expect(fireSignIn(discordAccount)).resolves.toBeUndefined();
     expect(userUpdate).toHaveBeenCalled();
+  });
+});
+
+describe('signIn event: profile', () => {
+  beforeEach(() => {
+    userUpdate.mockClear();
+  });
+  const profile = {
+    id: '4242',
+    username: 'listener',
+    global_name: 'New name',
+    avatar: 'newhash',
+    email: 'new@example.com',
+    verified: true,
+    locale: 'en-GB',
+  };
+  const saved = () => userUpdate.mock.calls.map(([args]) => args);
+  const where = { id: 'user-1' };
+
+  it('refreshes the name, picture and email of a returning user', async () => {
+    await fireSignIn(discordAccount, profile);
+    expect(saved()).toEqual([
+      {
+        where,
+        data: {
+          username: 'listener',
+          globalName: 'New name',
+          avatar: 'https://cdn.discordapp.com/avatars/4242/newhash.png',
+          locale: 'en-GB',
+          lastLoginAt: expect.any(Date) as Date,
+        },
+      },
+      { where, data: { email: 'new@example.com', emailVerified: expect.any(Date) as Date } },
+    ]);
+  });
+
+  it('clears a display name that was removed on Discord', async () => {
+    await fireSignIn(discordAccount, { ...profile, global_name: null });
+    expect(saved()[0]).toMatchObject({ data: { globalName: null } });
+  });
+
+  it('keeps the rest and the sign-in when the email belongs to another user', async () => {
+    userUpdate.mockResolvedValueOnce({}).mockRejectedValueOnce(new Error('unique'));
+    await expect(fireSignIn(discordAccount, profile)).resolves.toBeUndefined();
+    expect(saved()[0]).toMatchObject({ data: { username: 'listener' } });
+  });
+
+  it('only records the login without a profile, or with one of another account', async () => {
+    await fireSignIn(discordAccount);
+    await fireSignIn(discordAccount, { ...profile, id: '1' });
+    const only = { where, data: { lastLoginAt: expect.any(Date) as Date } };
+    expect(saved()).toEqual([only, only]);
   });
 });
 

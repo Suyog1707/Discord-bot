@@ -28,6 +28,18 @@ import { signInDevice } from './sign-in-device';
 /** OAuth scopes: identity + email for the profile, guilds for the server list. */
 const DISCORD_SCOPES = ['identify', 'email', 'guilds'].join(' ');
 
+/** What this project's User model keeps of a Discord profile. */
+function userFields(profile: DiscordProfile) {
+  return {
+    username: profile.username,
+    globalName: profile.global_name,
+    avatar: discordAvatarUrl({ id: profile.id, avatar: profile.avatar }),
+    email: profile.email,
+    emailVerified: profile.verified ? new Date() : null,
+    locale: profile.locale,
+  };
+}
+
 /**
  * Config is built lazily (NextAuth accepts a factory) so importing this module
  * never validates env — the same constraint every server module here follows,
@@ -70,16 +82,7 @@ export function buildAuthConfig(request?: Pick<Request, 'headers'>): NextAuthCon
          * persists exactly these fields on first sign-in.
          */
         profile(profile: DiscordProfile) {
-          return {
-            id: profile.id,
-            discordId: profile.id,
-            username: profile.username,
-            globalName: profile.global_name,
-            avatar: discordAvatarUrl({ id: profile.id, avatar: profile.avatar }),
-            email: profile.email,
-            emailVerified: profile.verified ? new Date() : null,
-            locale: profile.locale,
-          };
+          return { id: profile.id, discordId: profile.id, ...userFields(profile) };
         },
       }),
     ],
@@ -93,7 +96,7 @@ export function buildAuthConfig(request?: Pick<Request, 'headers'>): NextAuthCon
       },
     },
     events: {
-      async signIn({ user, account }) {
+      async signIn({ user, account, profile }) {
         /**
          * Re-persist the Discord tokens on *every* sign-in.
          *
@@ -130,14 +133,30 @@ export function buildAuthConfig(request?: Pick<Request, 'headers'>): NextAuthCon
         }
 
         if (user.id === undefined) return;
+        // Auth.js saves the profile only when it creates the user, so a later
+        // name or picture (whose old link stops working) would never arrive.
+        const { email, emailVerified, ...rest } =
+          account?.provider === 'discord' && profile?.id === account.providerAccountId
+            ? userFields(profile as unknown as DiscordProfile)
+            : {};
         try {
           await getDb().user.update({
             where: { id: user.id },
-            data: { lastLoginAt: new Date() },
+            data: { ...omitUndefined(rest), lastLoginAt: new Date() },
           });
         } catch (error) {
-          // Telemetry only — a failed timestamp must never break sign-in.
-          logger.warn({ err: error, userId: user.id }, 'Failed to record lastLoginAt');
+          // A stale profile must never break sign-in.
+          logger.warn({ err: error, userId: user.id }, 'Failed to refresh the profile');
+        }
+        if (email === undefined) return;
+        try {
+          // On its own: emails are unique here, and another user may still hold this one.
+          await getDb().user.update({
+            where: { id: user.id },
+            data: { email, emailVerified: emailVerified ?? null },
+          });
+        } catch (error) {
+          logger.warn({ err: error, userId: user.id }, 'Failed to refresh the email');
         }
       },
       signOut(message) {
