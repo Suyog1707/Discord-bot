@@ -327,6 +327,17 @@ describe('DJ members', () => {
   const type = (box: HTMLElement, value: string) => fireEvent.change(box, { target: { value } });
   const wait = (ms = 250) => act(() => vi.advanceTimersByTimeAsync(ms));
 
+  it('shows the person icon when a saved picture no longer exists', async () => {
+    const avatar = 'https://cdn.discordapp.com/avatars/1/old.png';
+    const { container } = view({ djUserIds: [DJ] }, [{ id: DJ, name: 'Ada', avatar }]);
+    await ready();
+    const picture = container.querySelector('img');
+    if (picture === null) throw new Error('the picture is missing');
+    fireEvent.error(picture);
+    expect(container.querySelector('img')).toBeNull();
+    expect(screen.getByText('Ada')).toBeInTheDocument();
+  });
+
   it('keeps an unknown saved member until removed', async () => {
     view({ djUserIds: [GONE] }, [{ id: GONE, name: null, avatar: null }]);
     await ready();

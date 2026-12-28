@@ -27,9 +27,20 @@ const MAX_MEMBERS = 50;
 const MAX_QUERY = 32;
 const SEARCH_DELAY_MS = 250;
 
+/** The saved picture dates from the person's last sign-in, so it may be gone by now. */
 function Avatar({ url }: { url: string | null }) {
-  return url !== null ? (
-    <Image src={url} alt="" width={24} height={24} className="size-6 shrink-0 rounded-full" />
+  const [failed, setFailed] = useState<string | null>(null);
+  return url !== null && url !== failed ? (
+    <Image
+      src={url}
+      alt=""
+      width={24}
+      height={24}
+      className="size-6 shrink-0 rounded-full"
+      onError={() => {
+        setFailed(url);
+      }}
+    />
   ) : (
     <span className="bg-secondary flex size-6 shrink-0 items-center justify-center rounded-full">
       <UserRound aria-hidden className="text-muted-foreground size-3.5" />
