@@ -1,12 +1,24 @@
 // @vitest-environment node
-import { NotFoundError, UpstreamError, ValidationError } from '@discord-music/shared';
+import { Prisma } from '@discord-music/database';
+import {
+  ConflictError,
+  NotFoundError,
+  UpstreamError,
+  ValidationError,
+} from '@discord-music/shared';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { restoreDislikes, restoreFavorite, takeOutDislikes, takeOutFavorite } from './undo';
 
-const mocks = vi.hoisted(() => ({ queryRaw: vi.fn(), getReadyRedis: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  queryRaw: vi.fn(),
+  getReadyRedis: vi.fn(),
+  transaction: vi.fn(),
+}));
 
-vi.mock('@/lib/db', () => ({ getDb: () => ({ $queryRaw: mocks.queryRaw }) }));
+vi.mock('@/lib/db', () => ({
+  getDb: () => ({ $queryRaw: mocks.queryRaw, $transaction: mocks.transaction }),
+}));
 vi.mock('@/lib/redis', () => ({ getReadyRedis: mocks.getReadyRedis }));
 vi.mock('@/lib/logger', () => ({ getLogger: () => ({ warn: vi.fn() }) }));
 
@@ -60,4 +72,21 @@ describe('removing without a working Redis', () => {
     }
     expect(mocks.getReadyRedis).not.toHaveBeenCalled();
   });
+});
+
+it('asks to try again, and keeps the token, when the wait for the user row is too long', async () => {
+  const redis = { get: vi.fn(() => Promise.resolve('[]')), del: vi.fn() };
+  mocks.getReadyRedis.mockResolvedValue(redis);
+  mocks.transaction.mockRejectedValue(
+    new Prisma.PrismaClientKnownRequestError('Transaction already closed', {
+      code: 'P2028',
+      clientVersion: 'x',
+    }),
+  );
+  for (const restore of [restoreFavorite, restoreDislikes]) {
+    const restored = restore('u', 'a'.repeat(32));
+    await expect(restored).rejects.toBeInstanceOf(ConflictError);
+    await expect(restored).rejects.toThrow('Try again in a moment.');
+  }
+  expect(redis.del).not.toHaveBeenCalled();
 });

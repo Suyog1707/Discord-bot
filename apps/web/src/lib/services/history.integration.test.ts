@@ -716,6 +716,43 @@ describe.runIf(url !== undefined)('history and analytics against PostgreSQL', ()
     await expect(db.favoriteTrack.count({ where: { userId: user } })).resolves.toBe(500);
   });
 
+  it('asks to try an Undo again when another change holds the user too long', async () => {
+    const user = await newUser();
+    const { id } = await db.favoriteTrack.create({
+      data: {
+        userId: user,
+        identifier: 'x',
+        title: 't',
+        author: 'a',
+        durationMs: 1,
+        source: 'YOUTUBE',
+      },
+    });
+    const token = (await takeOutFavorite(user, id)).undoToken ?? '';
+    let release = (): void => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let locked = (): void => undefined;
+    const isLocked = new Promise<void>((resolve) => {
+      locked = resolve;
+    });
+    const other = db.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM users WHERE id = ${user} FOR UPDATE`;
+        locked();
+        await held;
+      },
+      { timeout: 20_000 },
+    );
+    await isLocked;
+    await expect(restoreFavorite(user, token)).rejects.toThrow('Try again in a moment.');
+    release();
+    await other;
+    await restoreFavorite(user, token);
+    await expect(db.favoriteTrack.count({ where: { userId: user } })).resolves.toBe(1);
+  }, 20_000);
+
   it('works without Redis, whether it is unset, failing or silent', async () => {
     const guild = await newGuild();
     mocks.servers = [{ discordId: `d-${guild}`, botPresent: true, name: 'a' }];

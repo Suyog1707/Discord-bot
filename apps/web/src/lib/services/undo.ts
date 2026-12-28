@@ -10,8 +10,16 @@ import 'server-only';
  */
 import { randomBytes } from 'node:crypto';
 
-import { DISLIKES_MAX_PER_USER, Prisma, type MusicSource } from '@discord-music/database';
 import {
+  DISLIKES_MAX_PER_USER,
+  isLockTimeoutError,
+  limitLockWait,
+  Prisma,
+  TRANSACTION_LIMITS,
+  type MusicSource,
+} from '@discord-music/database';
+import {
+  ConflictError,
   LIMITS,
   NotFoundError,
   redisKey,
@@ -175,16 +183,26 @@ export async function takeOutFavorite(
 /**
  * `run` while holding the user's row, so that restores arriving together cannot
  * each count the same free room. It also holds back other inserts for them,
- * whose foreign key needs the row.
+ * whose foreign key needs the row. The wait for it is bounded.
  */
-function withUserLocked<T>(
+async function withUserLocked<T>(
   userId: string,
   run: (tx: Prisma.TransactionClient) => Promise<T>,
 ): Promise<T> {
-  return getDb().$transaction(async (tx) => {
-    await tx.$queryRaw(Prisma.sql`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`);
-    return run(tx);
-  });
+  try {
+    return await getDb().$transaction(async (tx) => {
+      await limitLockWait(tx);
+      await tx.$queryRaw(Prisma.sql`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`);
+      return run(tx);
+    }, TRANSACTION_LIMITS);
+  } catch (error) {
+    if (!isLockTimeoutError(error)) throw error;
+    // Nothing was written and the token is kept. "Try again" also gives the message its button.
+    throw new ConflictError(
+      'Another change of yours is still being saved. Try again in a moment.',
+      { cause: error },
+    );
+  }
 }
 
 /** The cap the bot's `/favorite add` enforces. */

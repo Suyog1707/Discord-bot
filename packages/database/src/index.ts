@@ -11,9 +11,12 @@ export {
   disconnectPrisma,
   getPrismaClient,
   isForeignKeyError,
+  isLockTimeoutError,
   isRecordNotFoundError,
   isUniqueConstraintError,
+  limitLockWait,
   pingDatabase,
+  TRANSACTION_LIMITS,
   withUserLock,
   type CreatePrismaClientOptions,
 } from './client.js';
