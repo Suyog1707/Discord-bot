@@ -521,3 +521,7 @@ compose network.
 The security model is unchanged: the gateway still requires `X-Origin-Secret`,
 and only Vercel knows it. The auth key is only needed for the first login; the
 node state lives in the `tailscale-state` volume.
+
+`serve.json` also serves port 8443 for another project, CineVerse, whose router
+(`cineverse-router`) is on the same Docker network. Keep that entry: without it,
+CineVerse loses its database connection when this container restarts.

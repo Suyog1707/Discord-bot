@@ -1,9 +1,12 @@
 {
-  "TCP": { "443": { "HTTPS": true } },
+  "TCP": { "443": { "HTTPS": true }, "8443": { "HTTPS": true } },
   "Web": {
     "${TS_CERT_DOMAIN}:443": {
       "Handlers": { "/": { "Proxy": "http://web-gateway:8080" } }
+    },
+    "${TS_CERT_DOMAIN}:8443": {
+      "Handlers": { "/": { "Proxy": "http://cineverse-router:4280" } }
     }
   },
-  "AllowFunnel": { "${TS_CERT_DOMAIN}:443": true }
+  "AllowFunnel": { "${TS_CERT_DOMAIN}:443": true, "${TS_CERT_DOMAIN}:8443": true }
 }
